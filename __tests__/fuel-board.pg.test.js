@@ -131,6 +131,39 @@ run('the fuel board (PostgreSQL)', () => {
         expect([none.status, none.body.code]).toEqual([409, 'NOBODY_SELLS_IT']);
     });
 
+    test('a bulk price covers exactly the active sellers seen in the editor, even when the count is unchanged', async () => {
+        const third = await station('Osu');
+        await say(one, 'PETROL', { isAvailable: false, priceGhs: '15' });
+        await say(two, 'PETROL', { isAvailable: true, priceGhs: '16' });
+        await say(third, 'PETROL', { isAvailable: true, priceGhs: '17' });
+        await w.db.businessLocation.update({ where: { id: two.id }, data: { isActive: false } });
+        const price = (expectedStationIds) => w.put(owner, '/fuel/grades/PETROL/price', { priceGhs: '14.75', expectedStationIds });
+        const audits = () => w.db.auditLog.count({ where: { action: 'FUEL_PRICE_CHANGED_EVERYWHERE', targetId: biz.id } });
+        for (const ids of [[one.id, two.id], [one.id], [one.id, two.id, third.id]]) {
+            const res = await price(ids);
+            expect([res.status, res.body.code]).toEqual([409, 'STATION_SET_CHANGED']);
+        }
+        expect(await audits()).toBe(0);
+        const prices = async () => {
+            const rows = await w.db.fuelBoardEntry.findMany({ where: { locationId: { in: [one.id, two.id, third.id] } } });
+            return Object.fromEntries(rows.map((row) => [row.locationId, Number(row.priceGhs)]));
+        };
+        expect(await prices()).toEqual({ [one.id]: 15, [two.id]: 16, [third.id]: 17 });
+        const ok = await price([third.id, one.id]);
+        expect([ok.status, ok.body.changed]).toEqual([200, 2]);
+        expect(await prices()).toEqual({ [one.id]: 14.75, [two.id]: 16, [third.id]: 14.75 });
+        expect(await audits()).toBe(1);
+    });
+
+    test('an invalid station list never falls back to changing every price', async () => {
+        await say(one, 'PETROL', { isAvailable: true, priceGhs: '15' });
+        for (const expectedStationIds of [null, one.id, [], [''], [1], [one.id, one.id]]) {
+            const res = await w.put(owner, '/fuel/grades/PETROL/price', { priceGhs: '14.75', expectedStationIds });
+            expect([res.status, res.body.code]).toEqual([400, 'STATION_SET_INVALID']);
+        }
+        expect((await list()).stations.find((s) => s.id === one.id).board[0].priceGhs).toBe('15.00');
+    });
+
     test('only with the right, only in the own business, only for a fuel station', async () => {
         const without = await w.staff(biz, ['orders.view']);
         expect((await say(one, 'PETROL', { isAvailable: true }, without)).status).toBe(403);
