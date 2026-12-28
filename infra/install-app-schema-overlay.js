@@ -82,6 +82,7 @@ const APP_MIGRATIONS = Object.freeze([
     { name: '20261227210000_shop_acceptance', created: ['BusinessOrder', 'awaitingShop'] },
     { name: '20261228090000_expense_notes', created: ['BusinessExpenseNote'] },
     { name: '20261228120000_invoice_due_date', created: ['BusinessInvoice', 'dueDate'] },
+    { name: '20261228180000_ride_parcel_requests', created: ['ParcelRequest'] },
     { name: '20261229090000_content_hide', created: ['ContentHide'] },
     { name: '20261230090000_fuel_board', created: ['FuelBoardEntry'] },
     { name: '20261230120000_shop_news', created: ['BusinessFollower', 'newsOff'] },
