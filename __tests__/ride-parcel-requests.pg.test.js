@@ -34,6 +34,56 @@ run('Ride parcel requests through intake (PostgreSQL)', () => {
         ...request, parcelRequestId: request.id, weightKg: 2.3, priceGhs: '10.50', ...over,
     });
 
+    test('tied timestamps, cancellation at the boundary and foreign cursors keep both lists scoped', async () => {
+        const createdAt = new Date();
+        const ids = Array.from({ length: 103 }, () => randomUUID()).sort();
+        await w.db.parcelRequest.createMany({ data: ids.map(id => ({
+            ...body, id, requestId: randomUUID(), userId: sender.id, createdAt,
+            senderName: 'Akosua', senderPhone: '+233241234567',
+        })) });
+        const first = (await w.get(owner, desk)).body;
+        expect(first.requests.map(r => r.id)).toEqual(ids.slice(0, 100));
+        expect((await w.delete(sender, mine + '/' + ids[99])).body.request.status).toBe('CANCELLED');
+        const next = '?cursor=' + encodeURIComponent(first.nextCursor);
+        const second = (await w.get(owner, desk + next)).body;
+        expect(second.requests.map(r => r.id)).toEqual(ids.slice(100));
+        expect(second.nextCursor).toBeNull();
+        expect((await w.get(owner, desk + next + '&tripId=other')).body.requests).toEqual([]);
+        const other = await w.company('Other');
+        expect((await w.get(other.owner, desk + next)).body.requests).toEqual([]);
+        const history = (await w.get(sender, mine)).body;
+        const older = '?cursor=' + encodeURIComponent(history.nextCursor);
+        const last = (await w.get(sender, mine + older)).body;
+        expect([...history.requests, ...last.requests].map(r => r.id)).toEqual(ids.reverse());
+        expect(last.nextCursor).toBeNull();
+        expect((await w.get(other.owner, mine + older)).body.requests).toEqual([]);
+        expect((await w.get(sender, mine + '?cursor=bad')).status).toBe(400);
+        expect((await w.get(owner, desk + '?cursor=a&cursor=b')).status).toBe(400);
+    });
+
+    test('only the operator and cargo managers hear of new and withdrawn requests, once per change', async () => {
+        const manager = await w.staff(biz, ['transit.cargo.manage']);
+        await w.staff(biz, ['transit.cargo.view']);
+        await w.staff((await w.company('Elsewhere')).biz, ['transit.cargo.manage']);
+        w.notices.length = 0;
+        const [request] = await Promise.all([submit(), submit()]);
+        expect(request.businessProfileId).toBeUndefined();
+        const url = mine + '/' + request.id;
+        expect((await w.delete(sender, url)).status).toBe(200);
+        expect((await w.delete(sender, url)).status).toBe(200);
+        expect(w.notices).toHaveLength(4);
+        for (const title of ['New parcel request', 'Parcel request cancelled']) {
+            const notices = w.notices.filter(n => n.title === title);
+            expect(notices.map(n => n.userId).sort()).toEqual([owner.id, manager.id].sort());
+            for (const notice of notices) {
+                expect(notice.actionPayload).toMatchObject({ businessId: biz.id, opens: 'TRIP', tripId: trip.id, parcelQueue: '1' });
+                for (const field of ['senderName', 'receiverName', 'senderPhone', 'receiverPhone', 'description']) {
+                    expect(JSON.stringify(notice)).not.toContain(request[field]);
+                }
+            }
+        }
+    });
+
     test('search offers parcel requests only for eligible departures even without a seat', async () => {
         const { search } = require('../services/transitSearchService');
         await w.db.transitTrip.update({ where: { id: trip.id }, data: { availableSeats: 0 } });
