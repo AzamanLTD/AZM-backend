@@ -74,7 +74,15 @@ run('ride trip settlement and report (PostgreSQL)', () => {
     async function seed() {
         seq += 1;
         const tag = `${stamp}-${seq}`;
-        const user = (p) => db.user.create({ data: { username: `st-${p}-${tag}`, email: `st-${p}-${tag}@t.test`, password: 'x', kycStatus: 'VERIFIED' } });
+        // Other suites restart User IDs without recycling the cedi ledger.
+        // Reserve a fresh sequence value rather than inheriting an old wallet.
+        const user = async (p) => {
+            let id;
+            do {
+                [{ id }] = await db.$queryRaw`SELECT nextval(pg_get_serial_sequence('"User"', 'id'))::int AS id`;
+            } while (await db.ledgerAccount.findUnique({ where: { code: `ghs:user:${id}:liability` } }));
+            return db.user.create({ data: { id, username: `st-${p}-${tag}`, email: `st-${p}-${tag}@t.test`, password: 'x', kycStatus: 'VERIFIED' } });
+        };
         const owner = await user('o');
         const mother = await user('m');
         const student = await user('s');

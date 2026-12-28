@@ -264,9 +264,20 @@ async function book(prisma, { businessProfileId, bizId, startsAt, partySize, not
     const end = new Date(start.getTime() + BOOKING_MINUTES * 60000);
     const day = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate()));
 
+    const cleanNote = typeof note === 'string' && note.trim() ? note.trim().slice(0, 300) : null;
     const created = await prisma.$transaction(async (tx) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`table-booking:${biz.id}`}))`;
         if (fromGuest) {
+            // A lost response or a double tap must not take the next free table.
+            // Staff can still record separate parties with identical details.
+            const prior = await tx.tableBooking.findFirst({
+                where: {
+                    businessProfileId: biz.id, customerId: by.customerId, status: 'BOOKED',
+                    startsAt: start, partySize, note: cleanNote, ...(locationId ? { locationId } : {}),
+                },
+                orderBy: { createdAt: 'asc' },
+            });
+            if (prior) return { row: prior, label: (await labelsFor(tx, [prior])).get(prior.tableId), replayed: true };
             const upcoming = await tx.tableBooking.count({
                 where: { businessProfileId: biz.id, customerId: by.customerId, status: 'BOOKED', startsAt: { gt: now } },
             });
@@ -293,6 +304,8 @@ async function book(prisma, { businessProfileId, bizId, startsAt, partySize, not
         if (tableId) {
             table = tables.find((t) => t.id === tableId) || null;
             if (!table) throw fail('TABLE_NOT_FOUND', 'Table not found.', 404);
+            if (seatsOf(table) < partySize) throw fail('TABLE_TOO_SMALL', `${table.label} seats only ${seatsOf(table)}. Choose a larger table.`, 409);
+            if (start < openUntil && open.has(table.id)) throw fail('TABLE_NOT_CLEARED', `${table.label} still has an open bill.`, 409);
             if (busy.some((b) => b.tableId === table.id)) throw fail('TABLE_BOOKED', `${table.label} is booked then.`, 409);
         } else {
             table = pickTable({ tables, busy, partySize, start, end, openTableIds: open, openUntil });
@@ -310,7 +323,7 @@ async function book(prisma, { businessProfileId, bizId, startsAt, partySize, not
                 partySize,
                 startsAt: start,
                 endsAt: end,
-                note: typeof note === 'string' && note.trim() ? note.trim().slice(0, 300) : null,
+                note: cleanNote,
                 createdById: fromGuest ? by.customerId : by?.staffId ?? null,
                 // Staff who write a booking down have said yes to it.
                 ...(fromGuest ? {} : { confirmedAt: now, confirmedById: by?.staffId ?? null }),
@@ -319,6 +332,7 @@ async function book(prisma, { businessProfileId, bizId, startsAt, partySize, not
         return { row, label: table.label };
     }, { timeout: 15000 });
     const view = bookingView(created.row, { tableLabel: created.label });
+    if (created.replayed) return { ...view, replayed: true };
     announce(created.row, 'BOOKED');
     return view;
 }

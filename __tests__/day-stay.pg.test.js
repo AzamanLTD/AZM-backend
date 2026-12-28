@@ -343,7 +343,7 @@ run('rooms for the day and the weekend switch (real PostgreSQL)', () => {
         expect((await quote(h, `day=${day(3)}`)).body.rooms.find((r) => r.roomId === third.id)).toMatchObject({ bookable: false, reason: 'BOOKED' });
     });
 
-    test('G6: two guests ask for the same day at once', async () => {
+    test.each(['DAY', 'NIGHT'])('G6: two guests ask for the same room at once (%s)', async (stay) => {
         const h = await dayHotel();
         const room = await h.room('101', { dayPriceGhs: '120.00' });
         const controller = require('../controllers/hotelMarketplaceController');
@@ -351,11 +351,16 @@ run('rooms for the day and the weekend switch (real PostgreSQL)', () => {
             const res = { statusCode: 200, locals: {}, status(c) { this.statusCode = c; return this; }, json(body) { resolve({ status: this.statusCode, body }); return this; } };
             controller.createHotelReservation({
                 app: w.app, user, params: { bizId: h.profile.bizId }, headers: {}, get: () => undefined, query: {},
-                body: { roomId: room.id, stay: 'DAY', day: day(3) },
+                body: stay === 'DAY' ? { roomId: room.id, stay, day: day(3) }
+                    : { roomId: room.id, stay, checkInDate: day(3), checkOutDate: day(4) },
             }, res).catch(reject);
         });
-        const answers = await Promise.all([call(await w.person('ama')), call(await w.person('kofi'))]);
+        const guests = [await w.person('ama'), await w.person('kofi')];
+        const answers = await Promise.all(guests.map(call));
         expect(answers.map((r) => r.status).sort()).toEqual([201, 409]);
+        const winner = answers.findIndex(r => r.status === 201);
+        const retry = await call(guests[winner]);
+        expect(retry.body.reservation.id).toBe(answers[winner].body.reservation.id);
         expect(await w.db.reservation.count({ where: { businessProfileId: h.profile.id, status: 'PENDING' } })).toBe(1);
     });
 });
