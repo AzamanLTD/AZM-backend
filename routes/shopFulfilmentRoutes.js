@@ -143,6 +143,14 @@ staff.post('/shop/orders/:orderId/stage/back', requirePermission(['orders.manage
     res.json({ success: true, order });
 }));
 
+staff.post('/shop/orders/:orderId/courier', requirePermission(['orders.manage']), handle(async (req, res) => {
+    const order = await service.chooseCourier(prismaOf(req), {
+        businessProfileId: req.businessProfileId, orderId: req.params.orderId,
+        courier: req.body?.courier, previous: req.body?.previous,
+    });
+    res.json({ success: true, order });
+}));
+
 staff.post('/shop/orders/:orderId/branch', requirePermission(['orders.manage']), handle(async (req, res) => {
     const order = await service.setBranch(prismaOf(req), {
         businessProfileId: req.businessProfileId, orderId: req.params.orderId, locationId: req.body?.locationId,
