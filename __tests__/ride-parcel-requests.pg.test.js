@@ -34,6 +34,28 @@ run('Ride parcel requests through intake (PostgreSQL)', () => {
         ...request, parcelRequestId: request.id, weightKg: 2.3, priceGhs: '10.50', ...over,
     });
 
+    test('operator limits apply on search, request and inspection including walk-ins', async () => {
+        const path = '/transit/parcel-limits';
+        const viewer = await w.staff(biz, ['transit.cargo.view']);
+        const manager = await w.staff(biz, ['transit.cargo.manage']);
+        const limits = { maxSize: 'SMALL', maxWeightKg: 2, allowFragile: false };
+        expect((await w.put(viewer, path, limits)).status).toBe(403);
+        expect((await w.put(manager, path, { ...limits, maxWeightKg: 0 })).status).toBe(400);
+        expect((await w.put(manager, path, limits)).body.parcelLimits).toEqual(limits);
+        expect((await w.get(owner, path)).body.parcelLimits).toEqual(limits);
+        const { search } = require('../services/transitSearchService');
+        const result = await search(w.db, { date: trip.departureAt.toISOString().slice(0, 10), businessProfileId: biz.id });
+        expect(result.departures.find(d => d.id === trip.id).parcelLimits).toEqual(limits);
+        for (const [patch, code] of [[{ size: 'MEDIUM' }, 'SIZE'], [{ weightKg: 2.01 }, 'WEIGHT'], [{ fragile: true }, 'FRAGILE']]) {
+            expect((await w.post(sender, mine, { ...body, ...patch })).body.code).toBe('PARCEL_' + code + '_LIMIT');
+        }
+        const request = await submit();
+        expect((await intake(request)).body.code).toBe('PARCEL_WEIGHT_LIMIT');
+        expect((await w.post(owner, '/transit/cargo', { ...request, priceGhs: '10.50', size: 'LARGE' })).body.code).toBe('PARCEL_SIZE_LIMIT');
+        expect(await w.db.cargoParcel.count({ where: { transitTripId: trip.id } })).toBe(0);
+        expect((await intake(request, { weightKg: 2 })).body.success).toBe(true);
+    });
+
     const decline = (request, actor = owner, reason = 'SIZE') =>
         w.post(actor, desk + '/' + request.id + '/decline', { reason });
 
