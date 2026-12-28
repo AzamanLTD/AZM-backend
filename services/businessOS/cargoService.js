@@ -131,6 +131,9 @@ async function addParcel(prisma, { businessProfileId, body, actor }) {
     for (let tries = 0; ; tries += 1) {
         try {
             const parcel = await prisma.$transaction(async (tx) => {
+                if (body.parcelRequestId === undefined) {
+                    await require('./parcelLimits').enforce(tx, businessProfileId, { ...data, size: body.size });
+                }
                 const requestId = body.parcelRequestId === undefined ? null :
                     await require('./parcelRequests').claim(tx, businessProfileId, body.parcelRequestId, data);
                 const row = await tx.cargoParcel.create({ data: { ...data, waybillNumber: newWaybill() }, include: { transitTrip: TRIP } });

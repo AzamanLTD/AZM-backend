@@ -75,6 +75,7 @@ describe('parcel price in cedis', () => {
             },
             cargoParcelEvent: { create: jest.fn(async ({ data }) => data) },
         });
+        prisma.$queryRaw = jest.fn(async () => [{ category: 'LOGISTICS', businessMeta: null }]);
         prisma.user.findMany = jest.fn(async () => []);
         prisma.$transaction = jest.fn(async (work) => work(prisma));
         return { prisma, created };

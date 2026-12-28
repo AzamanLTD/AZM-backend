@@ -140,6 +140,7 @@ const departureView = (trip, now) => {
         id: trip.id,
         businessProfileId: trip.businessProfileId,
         ...tripBranding(trip),
+        parcelLimits: require('./businessOS/parcelLimits').read(trip.businessProfile?.businessMeta),
         routeName: trip.routeName,
         origin: trip.origin,
         destination: trip.destination,

@@ -73,6 +73,7 @@ async function create(db, userId, body, app) {
         }
         const trip = await lockTrip(tx, fields.transitTripId);
         if (!open(trip)) fail(409, 'TRIP_CLOSED', 'Choose an available departure.');
+        await require('./parcelLimits').enforce(tx, trip.businessProfileId, fields);
         const senderName = text(user.displayName?.trim() || user.username, 120);
         const row = await tx.parcelRequest.create({ data: { userId, requestId, senderName, senderPhone, ...fields }, include });
         return { row, changed: true };
@@ -171,6 +172,7 @@ async function claim(tx, businessProfileId, requestId, data) {
         ['senderName', 'receiverName', 'description', 'fragile'].some(k => data[k] !== row[k])) {
         fail(409, 'PARCEL_REQUEST_MISMATCH', 'Check the original contacts and parcel details before intake.');
     }
+    await require('./parcelLimits').enforce(tx, businessProfileId, { ...data, size: row.size });
     const changed = await tx.parcelRequest.updateMany({ where: { id, declinedAt: null, acceptedAt: null, cancelledAt: null }, data: { acceptedAt: new Date() } });
     if (!changed.count) closed();
     return id;
