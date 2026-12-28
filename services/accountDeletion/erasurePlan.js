@@ -224,6 +224,7 @@ const CLASSIFICATION = Object.freeze({
     OrderTracking: LS(['deliveryAddress'], 'the delivery address on a tracking record is blanked; the tracking and its times stay'),
     VehiclePaper: L(ACTION.RETAIN_SHARED, 'the end dates and sealed photos of a vehicle\'s papers belong to the business that runs it'),
     BusinessExpenseNote: L(ACTION.RETAIN_SHARED, 'who wrote an expense and the sealed photo of its paper belong to the books of the business'),
+    ParcelRequest: L(ACTION.ERASE, 'pre-intake requests and recipient contact details, separate from waybills'),
     CargoParcel: L(ACTION.RETAIN_SHARED, 'a parcel and its waybill are the carrier\'s record of the journey, shared by sender and receiver'),
     CargoParcelEvent: LS(['actor'], 'the steps a parcel took stay with the parcel and the actor name is replaced by the opaque reference'),
     VehicleRepairReceipt: L(ACTION.RETAIN_SHARED, 'the sealed workshop receipt belongs to the business service record'),
@@ -310,6 +311,7 @@ const byUser = (col) => (u) => ({ [col]: u });
 // The statements, in the order they run. `where` is a function of the user id.
 const STATEMENTS = Object.freeze([
     // ── deleted ──
+    del('parcelRequest', 'parcelRequest', byUser('userId')),
     del('refreshToken', 'refreshToken', byUser('userId')),
     del('accountEvent', 'accountEvent', byUser('userId')),
     del('pastUsername', 'pastUsername', byUser('userId')),

@@ -165,6 +165,8 @@ const REGISTRY = {
     'outsidePaymentRoutes.js|POST|/:kind/:id/refund/sent': R(CLASS.NON_VALUE, 'records that the business sent money back outside Azaman; no balance change'),
     'outsidePaymentRoutes.js|POST|/:kind/:id/refund/received': R(CLASS.NON_VALUE, 'records that the customer has that money; no balance change'),
     'outsidePaymentRoutes.js|POST|/:kind/:id/refund/missing': R(CLASS.NON_VALUE, 'records that the customer does not have that money; no balance change'),
+    'marketplaceRoutes.js|POST|/transit/parcel-requests': R(CLASS.NON_VALUE, 'requests parcel inspection without issuing a waybill, charging the sender or holding funds'),
+    'marketplaceRoutes.js|DELETE|/transit/parcel-requests/:id': R(CLASS.NON_VALUE, 'cancels an open request before intake without a refund or release of funds'),
     'businessDirectMessageRoutes.js|POST|/send': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSRoutes.js|POST|/employees/my-ewa-request': R(CLASS.NON_VALUE, 'creates an EWA request record; the payout is POST /ewa/withdraw'),
     'businessOSRoutes.js|POST|/employees/shifts/:shiftId/request-swap': R(CLASS.NON_VALUE, NON_VALUE_REASON),

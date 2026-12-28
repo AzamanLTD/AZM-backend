@@ -525,6 +525,10 @@ const parcelAnswer = (read) => async (req, res) => {
         return res.status(500).json({ success: false, message: 'Could not open your parcels. Try again.' });
     }
 };
+const parcelRequests = require('../services/businessOS/parcelRequests');
+exports.requestParcel = parcelAnswer(async (db, req) => ({ request: await parcelRequests.create(db, req.user.id, req.body || {}) }));
+exports.parcelRequests = parcelAnswer(async (db, req) => ({ requests: await parcelRequests.mine(db, req.user.id) }));
+exports.cancelParcelRequest = parcelAnswer(async (db, req) => ({ request: await parcelRequests.cancel(db, req.user.id, req.params.id) }));
 exports.myParcels = parcelAnswer(async (db, req) => ({ parcels: await require('../services/businessOS/cargoService').myParcels(db, { userId: req.user.id }) }));
 exports.myParcel = parcelAnswer(async (db, req) => ({ parcel: await require('../services/businessOS/cargoService').myParcel(db, { userId: req.user.id, parcelId: req.params.id }) }));
 

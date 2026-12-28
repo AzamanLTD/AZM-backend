@@ -131,7 +131,10 @@ async function addParcel(prisma, { businessProfileId, body, actor }) {
     for (let tries = 0; ; tries += 1) {
         try {
             const parcel = await prisma.$transaction(async (tx) => {
+                const requestId = body.parcelRequestId === undefined ? null :
+                    await require('./parcelRequests').claim(tx, businessProfileId, body.parcelRequestId, data);
                 const row = await tx.cargoParcel.create({ data: { ...data, waybillNumber: newWaybill() }, include: { transitTrip: TRIP } });
+                if (requestId) await tx.parcelRequest.update({ where: { id: requestId }, data: { parcelId: row.id } });
                 await note(tx, row, { step: 'CREATED', actor });
                 return row;
             });

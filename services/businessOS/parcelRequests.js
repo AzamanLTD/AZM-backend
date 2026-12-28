@@ -1,0 +1,102 @@
+'use strict';
+
+// A request reserves neither a seat nor space. The carrier takes custody only
+// when it inspects the package and issues a waybill in cargoService.addParcel.
+const { OPEN_STATUSES, canRequestParcel: open } = require('../transitSearchService');
+const { normalizeE164, hashPhone } = require('../identity/phoneHash');
+const fail = (statusCode, code, message) => { throw Object.assign(new Error(message), { statusCode, code }); };
+const invalid = () => fail(400, 'INVALID_PARCEL_REQUEST', 'Check the parcel details and recipient phone.');
+const closed = () => fail(409, 'PARCEL_REQUEST_CLOSED', 'This request is no longer open. Refresh the list.');
+const text = (v, limit) => {
+    if (typeof v !== 'string' || !v.trim() || v.length > limit || /[\x00-\x1f]/.test(v)) invalid();
+    return v.trim();
+};
+function phone(raw) {
+    const normalized = typeof raw === 'string' && /^\+?[0-9 ().-]{9,30}$/.test(raw.trim()) && normalizeE164(raw);
+    return normalized && /^\+[1-9]\d{8,14}$/.test(normalized) && (!normalized.startsWith('+233') || /^\+233[235]\d{8}$/.test(normalized)) ? normalized : null;
+}
+const tripFields = { origin: true, destination: true, departureAt: true, status: true,
+    businessProfile: { select: { isSuspended: true, isPausedByOwner: true, category: true, isVerified: true } },
+    vehicle: { select: { isActive: true } } };
+const include = { transitTrip: { select: tripFields } };
+function view(row) {
+    const { id, transitTripId, senderName, senderPhone, receiverName, receiverPhone, description, size, weightKg, fragile, transitTrip } = row;
+    const { origin, destination, departureAt } = transitTrip;
+    return { id, transitTripId, senderName, senderPhone, receiverName, receiverPhone, description, size, weightKg, fragile,
+        origin, destination, departureAt, status: row.acceptedAt ? 'ACCEPTED' : row.cancelledAt ? 'CANCELLED' : open(transitTrip) ? 'REQUESTED' : 'EXPIRED' };
+}
+async function lockTrip(tx, id) {
+    await tx.$queryRawUnsafe('SELECT "id" FROM "TransitTrip" WHERE "id" = $1 FOR UPDATE', id);
+    return tx.transitTrip.findUnique({ where: { id }, select: { ...tripFields, businessProfileId: true } });
+}
+async function create(db, userId, body) {
+    const { size, weightKg, fragile } = body;
+    const requestId = text(body.requestId, 36).toLowerCase();
+    const receiverPhone = phone(body.receiverPhone);
+    if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(requestId) || !receiverPhone ||
+        !['SMALL', 'MEDIUM', 'LARGE'].includes(size) || !Number.isFinite(weightKg) || weightKg <= 0 || weightKg > 5000 ||
+        typeof fragile !== 'boolean') invalid();
+    const fields = { size, weightKg, fragile, receiverPhone, transitTripId: text(body.transitTripId, 100),
+        description: text(body.description, 300), receiverName: text(body.receiverName, 120) };
+    return db.$transaction(async tx => {
+        // Serialize client retries, including concurrent submissions against different trips.
+        await tx.$queryRawUnsafe('SELECT "id" FROM "User" WHERE "id" = $1 FOR UPDATE', userId);
+        const prior = await tx.parcelRequest.findUnique({ where: { userId_requestId: { userId, requestId } }, include });
+        if (prior) {
+            if (Object.keys(fields).some(k => fields[k] !== prior[k])) fail(409, 'REQUEST_ID_CONFLICT', 'These details changed. Start a new request.');
+            return view(prior);
+        }
+        const user = await tx.user.findUnique({ where: { id: userId }, select: {
+            displayName: true, username: true, phoneVerified: true, phoneNumber: true, phoneHash: true, isDeleted: true,
+        } });
+        const senderPhone = phone(user?.phoneNumber);
+        if (!senderPhone || user.isDeleted || !user.phoneVerified || user.phoneHash !== hashPhone(senderPhone)) {
+            fail(403, 'PHONE_VERIFICATION_REQUIRED', 'Verify your phone before sending a parcel.');
+        }
+        const trip = await lockTrip(tx, fields.transitTripId);
+        if (!open(trip)) fail(409, 'TRIP_CLOSED', 'Choose an available departure.');
+        const senderName = text(user.displayName?.trim() || user.username, 120);
+        return view(await tx.parcelRequest.create({ data: { userId, requestId, senderName, senderPhone, ...fields }, include }));
+    });
+}
+async function mine(db, userId) {
+    return (await db.parcelRequest.findMany({ where: { userId }, include, orderBy: { createdAt: 'desc' }, take: 100 })).map(view);
+}
+async function waiting(db, businessProfileId, tripId) {
+    if (!businessProfileId) fail(403, 'BUSINESS_REQUIRED', 'Select a business.');
+    const rows = await db.parcelRequest.findMany({
+        where: { ...(tripId != null && { transitTripId: text(tripId, 100) }), cancelledAt: null, acceptedAt: null,
+            transitTrip: { businessProfileId, departureAt: { gt: new Date() }, status: { in: OPEN_STATUSES },
+                vehicle: { isActive: true } } },
+        include, orderBy: { createdAt: 'asc' }, take: 100,
+    });
+    return rows.filter(r => open(r.transitTrip)).map(view);
+}
+async function cancel(db, userId, id) {
+    return db.$transaction(async tx => {
+        const row = await tx.parcelRequest.findFirst({ where: { id, userId }, include });
+        if (!row) fail(404, 'PARCEL_REQUEST_NOT_FOUND', 'Request not found.');
+        if (row.cancelledAt) return view(row);
+        if (row.acceptedAt || !open(row.transitTrip)) closed();
+        const cancelledAt = new Date();
+        const changed = await tx.parcelRequest.updateMany({ where: { id, userId, acceptedAt: null, cancelledAt: null }, data: { cancelledAt } });
+        if (!changed.count) closed();
+        return view({ ...row, cancelledAt });
+    });
+}
+async function claim(tx, businessProfileId, requestId, data) {
+    const id = text(requestId, 100);
+    const trip = await lockTrip(tx, data.transitTripId);
+    if (!open(trip) || trip.businessProfileId !== businessProfileId) closed();
+    const row = await tx.parcelRequest.findFirst({ where: { id, transitTripId: data.transitTripId, acceptedAt: null, cancelledAt: null } });
+    if (!row) closed();
+    if (data.priceGhs == null || data.priceUsdc != null || data.senderUserId !== row.userId ||
+        phone(data.senderPhone) !== row.senderPhone || phone(data.receiverPhone) !== row.receiverPhone ||
+        ['senderName', 'receiverName', 'description', 'fragile'].some(k => data[k] !== row[k])) {
+        fail(409, 'PARCEL_REQUEST_MISMATCH', 'Check the original contacts and parcel details before intake.');
+    }
+    const changed = await tx.parcelRequest.updateMany({ where: { id, acceptedAt: null, cancelledAt: null }, data: { acceptedAt: new Date() } });
+    if (!changed.count) closed();
+    return id;
+}
+module.exports = { create, mine, waiting, cancel, claim };

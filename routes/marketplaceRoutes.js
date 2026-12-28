@@ -122,6 +122,9 @@ router.get('/transit/trips/:id/quote', protect, ctrl.quoteTripSeats);
 router.post('/transit/bookings/:id/checkin', protect, ctrl.transitCheckIn);
 router.delete('/transit/bookings/:id', protect, ctrl.cancelTransitBooking);
 // Parcels sent by, or on their way to, the signed-in person.
+router.post('/transit/parcel-requests', protect, ctrl.requestParcel);
+router.get('/transit/parcel-requests', protect, ctrl.parcelRequests);
+router.delete('/transit/parcel-requests/:id', protect, ctrl.cancelParcelRequest);
 router.get('/transit/parcels', protect, ctrl.myParcels);
 router.get('/transit/parcels/:id', protect, ctrl.myParcel);
 

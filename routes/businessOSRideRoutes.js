@@ -154,6 +154,12 @@ module.exports = function register(router, requirePermission, getBusinessProfile
     };
 
     // ?tripId= ?status= ?waybill= (a scanned or typed number)
+    router.get('/transit/parcel-requests', runCargo, (req, res, next) => {
+        res.set('Cache-Control', 'private, no-store');
+        next();
+    }, route(async (req, { prisma, businessProfileId }) => ({
+        requests: await require('../services/businessOS/parcelRequests').waiting(prisma, businessProfileId, req.query.tripId),
+    })));
     router.get('/transit/cargo', seeCargo, route(async (req, { prisma, businessProfileId }) => ({
         parcels: await cargo.listParcels(prisma, { businessProfileId, tripId: req.query.tripId, status: req.query.status, waybill: req.query.waybill }),
     })));

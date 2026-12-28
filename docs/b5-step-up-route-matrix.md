@@ -10,7 +10,7 @@ every mutation route (POST/PUT/PATCH/DELETE) in `routes/*.js` whose path
 matches a money term, plus an explicit list of value-moving routes whose paths
 carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 
-**Measured population: 170 in-scope routes.**
+**Measured population: 172 in-scope routes.**
 
 | class | count | meaning |
 |---|---|---|
@@ -19,7 +19,7 @@ carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 | CUSTOMER_EXEMPT | 3 | moves value; step-up not required, economic reason recorded |
 | BUSINESS | 17 | KYB-scoped business operator on their own business |
 | OPERATOR | 21 | admin/operator action — separate operator authorisation, never customer step-up |
-| NON_VALUE | 84 | matches a money term, moves no value |
+| NON_VALUE | 86 | matches a money term, moves no value |
 | WEBHOOK | 4 | provider callback; never customer-gated |
 
 `whenStepUpEnforced(...)` is a no-op unless `STEP_UP_ENFORCEMENT=on`.
@@ -148,7 +148,7 @@ separate operator authorisation.
 | `admin POST /withdrawals/:id/reject` | operator/admin action — needs separate operator authorisation, never customer step-up |
 | `admin POST /withdrawals/:id/resolve-review` | operator/admin action — needs separate operator authorisation, never customer step-up |
 
-## 6. Non-value matches (84)
+## 6. Non-value matches (86)
 
 | route | reason |
 |---|---|
@@ -208,6 +208,8 @@ separate operator authorisation.
 | `groupChat POST /:id/susu/cancel` | does not move value |
 | `groupChat POST /:id/susu/initiate` | starts a susu cycle; contributions are scheduler-driven |
 | `groupChat POST /:id/susu/vouch` | does not move value |
+| `marketplace POST /transit/parcel-requests` | requests parcel inspection without issuing a waybill, charging the sender or holding funds |
+| `marketplace DELETE /transit/parcel-requests/:id` | cancels an open request before intake without a refund or release of funds |
 | `notification POST /trigger/deposit-success` | notification trigger |
 | `notification POST /trigger/trade-started` | notification trigger |
 | `orderBook DELETE /orders/:id` | cancels an order and releases its own reservation |

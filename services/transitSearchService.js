@@ -119,6 +119,13 @@ const tripBranding = (trip) => ({
     } : null,
 });
 
+// Parcel intake is independent of passenger seats. Recheck before writing.
+const canRequestParcel = (trip, now = new Date()) => Boolean(
+    trip && new Date(trip.departureAt) > now && OPEN_STATUSES.includes(trip.status) &&
+    trip.vehicle?.isActive && trip.businessProfile?.category === 'LOGISTICS' &&
+    trip.businessProfile.isVerified && !trip.businessProfile.isSuspended && !trip.businessProfile.isPausedByOwner
+);
+
 /** One departure as the app shows it. */
 const departureView = (trip, now) => {
     const seats = seatState(trip);
@@ -145,14 +152,15 @@ const departureView = (trip, now) => {
         departsInMins: Math.round((dep.getTime() - now.getTime()) / 60000),
         seats,
         fare: fares.fareSummary(trip),
+        parcelRequestsOpen: canRequestParcel(trip, now),
         bookable,
         notBookableReason,
     };
 };
 
 const _include = {
-    businessProfile: { select: operatorSelect },
-    vehicle: { select: { type: true, make: true, model: true, imageUrl: true, color: true, capacity: true, seatMap: { select: { layout: true } } } },
+    businessProfile: { select: { ...operatorSelect, category: true, isVerified: true, isSuspended: true, isPausedByOwner: true } },
+    vehicle: { select: { isActive: true, type: true, make: true, model: true, imageUrl: true, color: true, capacity: true, seatMap: { select: { layout: true } } } },
 };
 
 /**
@@ -252,4 +260,4 @@ const places = async (prisma, { q, now = new Date() }) => {
     return { places: list };
 };
 
-module.exports = { tripBranding, operatorSelect, search, days, places, seatState, departureView, dayStart, OPEN_STATUSES, MAX_STRIP_DAYS };
+module.exports = { canRequestParcel, tripBranding, operatorSelect, search, days, places, seatState, departureView, dayStart, OPEN_STATUSES, MAX_STRIP_DAYS };
