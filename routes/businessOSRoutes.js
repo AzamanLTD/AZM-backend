@@ -185,6 +185,18 @@ router.use(protect, protectActive);
 // A user tagged as an active employee can access these without owning a business.
 // ═══════════════════════════════════════════════════════════════════════════
 
+// Personal shift snapshot. Never fall back to another job on an invalid header.
+router.get('/employees/work/brief', wrap(async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    const { shiftBrief } = require('../services/businessOS/shiftBrief');
+    const result = await shiftBrief(getPrisma(req), {
+        userId: req.user?.id,
+        businessProfileId: requestedBusinessIdOf(req),
+        shiftId: req.query.shiftId,
+    });
+    res.json({ success: true, ...result });
+}));
+
 router.get('/employees/my-workplaces', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
     const workplaces = await listWorkplaces(getPrisma(req), req.user.id);
