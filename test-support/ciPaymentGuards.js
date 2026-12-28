@@ -30,15 +30,25 @@ async function main() {
         url.port !== '5432' || url.pathname !== '/azm_test' || url.search !== '?schema=public') {
         throw new Error('Payment guard setup requires the disposable Actions database');
     }
+    await applyPaymentGuards(url);
+}
+
+// Called only after db push on a new test database. Isolated financial suites
+// create their own databases and cannot inherit the main workflow's trigger.
+async function applyPaymentGuards(url) {
+    if (process.env.NODE_ENV !== 'test' || !/^\/azm_[a-z0-9_]+$/.test(url.pathname)) {
+        throw new Error('Payment guards require an Azaman test database');
+    }
     const { Client } = require('pg');
     const client = new Client({ connectionString: url.href });
     await client.connect();
     try {
         await client.query(paymentGuardsSql());
+        await require('../infra/lib/verifyPaymentParticipants').verifyPaymentParticipants(client);
     } finally {
         await client.end();
     }
 }
 
 if (require.main === module) main().catch((err) => { console.error(err.message); process.exitCode = 1; });
-module.exports = { paymentGuardsSql };
+module.exports = { paymentGuardsSql, applyPaymentGuards };
