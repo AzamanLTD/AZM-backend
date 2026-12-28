@@ -182,7 +182,9 @@
           "sha256": "8ebb71eead6787c44dfd8fc369842246a44077bb853860b13ac66a9e68c98362",
           "bytes": 36822
         }
-      ]
+      ],
+      "bytes": 635118,
+      "manifestSha256": "bffaf3dca62cf8bbaa5fa2729056dff90f1e2cd16421aaac7f002d9da94c95e3"
     },
     {
       "id": "resistance-dog",
@@ -344,7 +346,9 @@
           "sha256": "7cb09ec8d735bb02ab0effb280ec6a82dd33e45ac2701e35fc88c08e2442753d",
           "bytes": 14556
         }
-      ]
+      ],
+      "bytes": 342104,
+      "manifestSha256": "00a3d8b1d2529aa896a7f30e2f75c478f34d2f62386ff322b5f64e2ee1473836"
     }
   ]
 }
