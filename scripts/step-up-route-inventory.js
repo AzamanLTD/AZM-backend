@@ -165,6 +165,7 @@ const REGISTRY = {
     'outsidePaymentRoutes.js|POST|/:kind/:id/refund/sent': R(CLASS.NON_VALUE, 'records that the business sent money back outside Azaman; no balance change'),
     'outsidePaymentRoutes.js|POST|/:kind/:id/refund/received': R(CLASS.NON_VALUE, 'records that the customer has that money; no balance change'),
     'outsidePaymentRoutes.js|POST|/:kind/:id/refund/missing': R(CLASS.NON_VALUE, 'records that the customer does not have that money; no balance change'),
+    'businessOSRideRoutes.js|POST|/transit/parcel-requests/:id/decline': R(CLASS.NON_VALUE, 'cargo managers decline a pending request before intake without issuing a waybill, charging the sender or moving funds'),
     'marketplaceRoutes.js|POST|/transit/parcel-requests': R(CLASS.NON_VALUE, 'requests parcel inspection without issuing a waybill, charging the sender or holding funds'),
     'marketplaceRoutes.js|DELETE|/transit/parcel-requests/:id': R(CLASS.NON_VALUE, 'cancels an open request before intake without a refund or release of funds'),
     'businessDirectMessageRoutes.js|POST|/send': R(CLASS.NON_VALUE, NON_VALUE_REASON),

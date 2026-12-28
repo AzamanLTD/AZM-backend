@@ -154,6 +154,13 @@ module.exports = function register(router, requirePermission, getBusinessProfile
     };
 
     // ?tripId= ?status= ?waybill= (a scanned or typed number)
+    router.post('/transit/parcel-requests/:id/decline', runCargo, route(async (req, { prisma, businessProfileId }) => {
+        req.res.set('Cache-Control', 'private, no-store');
+        const request = await require('../services/businessOS/parcelRequests').decline(prisma, {
+            businessProfileId, actorId: req.user.id, id: req.params.id, reason: req.body?.reason, app: req.app,
+        });
+        return { request };
+    }));
     router.get('/transit/parcel-requests', runCargo, (req, res, next) => {
         res.set('Cache-Control', 'private, no-store');
         next();
