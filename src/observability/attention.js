@@ -65,8 +65,6 @@ const QUEUES = [
             const [count] = await limited(prisma, [prisma.businessProfile.count({ where: { kybStatus: 'PENDING', ...REAL_BUSINESS } })]);
             return { count, oldestAt: null };
         } },
-    { key: 'vendors', label: 'Vendor applications', permission: 'users.view',
-        read: (prisma) => oldest(prisma, 'vendorApplication', { status: { in: ['PENDING', 'UNDER_REVIEW'] } }) },
     { key: 'susu', label: 'Susu incidents', permission: null,
         read: (prisma) => oldest(prisma, 'adminWarRoomAlert', { acknowledgedAt: null }) },
     { key: 'deletions', label: 'Account deletions past their date', permission: 'users.view',

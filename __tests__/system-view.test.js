@@ -148,6 +148,7 @@ describe('GET /system-health/attention', () => {
         const res = await get(serve(fakePrisma({ counts: { withdrawal: 1, trade: 2 } })), '/attention', 4);
         expect(res.status).toBe(200);
         const items = byKey(res);
+        expect(items).not.toHaveProperty('vendors');
         expect(items.withdrawals).toMatchObject({ allowed: true, count: 1, stuck: 1, oldestAt: OLDEST.toISOString() });
         expect(items.tradeDisputes).toMatchObject({ count: 2 });
         expect(items.reconciliation).toMatchObject({ count: 3, stuckDeposits: 1 });

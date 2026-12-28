@@ -230,7 +230,7 @@ router.get("/users/:id/detail", requireEffectivePermission('users.view'), async 
                 banStatus: true, banUntil: true, strikeCount: true, cancellationAbuseCount: true,
                 availableBalance: true, escrowLockedBalance: true, azmBalance: true, disputeEscrowBalance: true,
                 tradesCompleted: true, completionRate: true, positiveReviews: true, negativeReviews: true,
-                vendorLevel: true, vendorXp: true, loyaltyTier: true, withdrawalRiskTier: true,
+                loyaltyTier: true, withdrawalRiskTier: true,
                 loginStreak: true, lastLoginAt: true, createdAt: true, isOnline: true, lastSeenAt: true,
                 country: true, phoneNumber: true, phoneVerified: true, azamanId: true, displayName: true, bio: true,
                 totalVolumeUsdc: true, totalProfitUsdc: true, currentStreak: true, longestStreak: true,

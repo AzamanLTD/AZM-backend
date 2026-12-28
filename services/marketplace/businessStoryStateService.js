@@ -21,9 +21,10 @@
 //                                     // timestamp
 //   }
 //
-// PRIVACY: only booleans and a timestamp leave the server — never story
-// contents, media URLs, viewer lists, viewer identities or any private
-// metadata. The unseen signal is computed from the existing StoryView model
+// PRIVACY: listing and detail cards expose only booleans and a timestamp.
+// The signed-in Following rail alone may include latestMediaUrl and
+// latestExpiresAt. Neither the worker nor the viewers are disclosed.
+// The unseen signal is computed from the existing StoryView model
 // so the existing view privacy semantics (StoryView rows only exist when
 // the viewer actually viewed) apply unchanged.
 //
@@ -33,15 +34,27 @@
 // those stories.
 // =============================================================================
 
-async function attachStoryState(prisma, businessRows, viewerId) {
+async function attachStoryState(prisma, businessRows, viewerId, { followingPreview = false } = {}) {
     if (!Array.isArray(businessRows) || businessRows.length === 0) return businessRows;
     const bizIds = businessRows.map(r => (typeof r === 'string' ? r : r.id)).filter(Boolean);
 
     // Query 1: all ACTIVE stories on this page, newest per business.
     const now = new Date();
+    const preview = followingPreview && Number.isSafeInteger(viewerId) && viewerId > 0;
     const activeStories = await prisma.story.findMany({
-        where: { businessProfileId: { in: bizIds }, expiresAt: { gt: now }, hiddenAt: null },
-        select: { id: true, businessProfileId: true, createdAt: true },
+        where: {
+            businessProfileId: { in: bizIds }, expiresAt: { gt: now }, hiddenAt: null,
+            // The person may have unfollowed since the page was read.
+            ...(preview && {
+                audience: null,
+                createdAt: { lte: now },
+                businessProfile: { isSuspended: false, followers: { some: { customerId: viewerId } } },
+            }),
+        },
+        select: {
+            id: true, businessProfileId: true, createdAt: true,
+            ...(preview && { mediaUrl: true, expiresAt: true }),
+        },
     });
 
     const stateByBiz = new Map();
@@ -50,10 +63,12 @@ async function attachStoryState(prisma, businessRows, viewerId) {
         allActiveIds.push(s.id);
         let st = stateByBiz.get(s.businessProfileId);
         if (!st) {
-            st = { hasActiveStory: true, hasUnseenStory: viewerId == null ? null : false, latestStoryAt: s.createdAt, activeIds: [] };
+            st = { hasUnseenStory: viewerId == null ? null : false, latest: s, activeIds: [] };
             stateByBiz.set(s.businessProfileId, st);
         }
-        if (s.createdAt > st.latestStoryAt) st.latestStoryAt = s.createdAt;
+        // Match the story feed's tie-breaker without sorting the page.
+        if (s.createdAt > st.latest.createdAt ||
+            (+s.createdAt === +st.latest.createdAt && s.id > st.latest.id)) st.latest = s;
         st.activeIds.push(s.id);
     }
 
@@ -78,7 +93,11 @@ async function attachStoryState(prisma, businessRows, viewerId) {
         row.storyState = st ? {
             hasActiveStory: true,
             hasUnseenStory: st.hasUnseenStory,
-            latestStoryAt: st.latestStoryAt.toISOString(),
+            latestStoryAt: st.latest.createdAt.toISOString(),
+            ...(preview && st.latest.mediaUrl && st.latest.expiresAt > new Date() && {
+                latestMediaUrl: st.latest.mediaUrl,
+                latestExpiresAt: st.latest.expiresAt.toISOString(),
+            }),
         } : {
             hasActiveStory: false,
             hasUnseenStory: viewerId == null ? null : false,

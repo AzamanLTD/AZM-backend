@@ -55,7 +55,7 @@ describeOrSkip('Login streak is recorded on token refresh, not just /login', () 
     });
 
     test('setup: register + login establishes day-1 streak', async () => {
-        const reg = await request(app).post('/api/auth/register').send(creds);
+        const reg = await request(require('./helpers/legacyAccounts').registration(app)).post('/api/auth/register').send(creds);
         expect([200, 201]).toContain(reg.statusCode);
 
         const login = await request(app).post('/api/auth/login').send({ email: creds.email, password: creds.password });

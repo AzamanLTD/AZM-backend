@@ -106,7 +106,9 @@ describe('POST /api/auth/login', () => {
         const { app } = world([KWAME]);
         const res = await login(app, '/login', KWAME.email);
         expect(res.status).toBe(200);
-        const { email, ...fields } = KWAME;
+        const { email, vendorLevel, ...fields } = KWAME;
+        expect(vendorLevel).toBe('GOLD');
+        expect(res.body.user).not.toHaveProperty('vendorLevel');
         expect(res.body.user).toEqual({ id: 100, email, ...fields, loginStreak: 1 });
     });
 

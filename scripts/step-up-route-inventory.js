@@ -201,7 +201,6 @@ const REGISTRY = {
     'businessRoutes.js|POST|/invoices/:invoiceId/mark-paid': R(CLASS.NON_VALUE, 'records a payment the shop took itself; no balance change'),
     'businessRoutes.js|POST|/invoices/:invoiceId/undo-paid': R(CLASS.NON_VALUE, 'takes back that record; no balance change'),
     'chatRoutes.js|POST|/send': R(CLASS.NON_VALUE, NON_VALUE_REASON),
-    'chatUploadRoutesExtended.js|POST|/vendor-docs': R(CLASS.NON_VALUE, 'file upload'),
     'conversationRoutes.js|POST|/:conversationId/messages/:messageId/dispute-escrow': R(CLASS.NON_VALUE, 'flags a dispute; no balance change'),
     'friendRoutes.js|POST|/request': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'friendRoutes.js|PUT|/request/:id/accept': R(CLASS.NON_VALUE, NON_VALUE_REASON),

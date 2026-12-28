@@ -18,7 +18,6 @@ const { Prisma } = require('@prisma/client');
 const ledger = require('../services/ledgerService');
 const _exact = (n) => (n instanceof Prisma.Decimal ? n.toFixed(8) : Number(n).toFixed(8));
 const { PUSH_FIELDS, pushTo } = require('../services/notificationChoices');
-const gamification = require('../services/vendorGamificationService');
 const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('../utils/pagination');
 const { resolveFeeProfile } = require('../services/feeProfileService');
 const { audit } = require('../utils/audit');
@@ -1169,17 +1168,6 @@ exports.disputeTrade = async (req, res) => {
 // =============================================================================
 // 6. SUBMIT TRADE REVIEW
 //
-// Phase I4 (2026-05-25): Vendor XP/achievement scan deferred off the request
-// path via setImmediate after the HTTP response flushes. Mirrors the Phase I3
-// pattern in services/p2p.service.js completeTrade. The review row + the
-// reviewee's positiveReviews/negativeReviews counter still update atomically
-// inside the transaction (this is what the FE waits to render). The XP +
-// achievement scan now runs in its own transaction post-flush via
-// gamificationService.processReviewGamification, which emits the same
-// gamification_update socket event the FE used to receive after the response.
-//
-// `gamification` field is kept in the immediate response body (always null
-// now) for forward-compat with any caller that still destructures it.
 // =============================================================================
 exports.submitReview = async (req, res) => {
     const prisma = req.app.get('prisma');
@@ -1199,8 +1187,6 @@ exports.submitReview = async (req, res) => {
         else if (reviewerId === trade.vendorId) revieweeId = trade.userId;
         else return res.status(403).json({ success: false, message: 'You are not a part of this trade.' });
 
-        // Atomic part: review row + reviewee review-count counter only.
-        // Vendor XP / achievement scan is deferred (see setImmediate below).
         const review = await prisma.$transaction(async (tx) => {
             const created = await tx.review.create({
                 data: { isPositive, comment, tradeId: trade.id, reviewerId, revieweeId }
@@ -1215,59 +1201,7 @@ exports.submitReview = async (req, res) => {
 
             return created;
         });
-
-        // Whether the reviewee qualifies for vendor gamification — only
-        // when the buyer is reviewing the vendor (XP rewards are vendor-only
-        // by design; buyers do not have an XP/level surface).
-        const shouldRunVendorGamification = revieweeId === trade.vendorId;
-
-        // Respond immediately. The FE only waits on review create + counter
-        // bump (status 201). XP / achievement-unlock arrive via the
-        // `gamification_update` socket event a few ms after this response
-        // flushes — same surface the FE already used to receive these
-        // updates from when this code was inline.
-        res.status(201).json({
-            success:      true,
-            review,
-            gamification: null
-        });
-
-        // Deferred: XP + achievement scan + socket emit. Runs after the
-        // response flushes via setImmediate so a slow gamification path
-        // can never delay the FE's "Thanks for reviewing!" snackbar.
-        // Errors are caught and logged inside processReviewGamification —
-        // the review row is already committed, gamification failures are
-        // non-fatal and forward-only on the next review or trade.
-        if (shouldRunVendorGamification) {
-            setImmediate(async () => {
-                try {
-                    const gamResult = await gamification.processReviewGamification(prisma, {
-                        revieweeId,
-                        isPositive,
-                        tradeId: trade.id
-                    });
-
-                    if (gamResult) {
-                        const io = req.app.get('socketio');
-                        if (io) {
-                            io.to(`user_${revieweeId}`).emit('gamification_update', {
-                                type:            'REVIEW_RECEIVED',
-                                isPositive,
-                                xp:              gamResult.xpResult,
-                                newAchievements: gamResult.newAchievements || []
-                            });
-                        }
-                    }
-                    // processReviewGamification already logs internally,
-                    // so we don't double-log on the gamResult === null case.
-                } catch (deferredErr) {
-                    logger.error(
-                        `[submitReview.deferred] tradeId=${trade.id} revieweeId=${revieweeId} ` +
-                        `unexpected error: ${deferredErr.message}`
-                    );
-                }
-            });
-        }
+        res.status(201).json({ success: true, review });
     } catch (error) {
         if (error.code === 'P2002')
             return res.status(400).json({ success: false, message: 'You have already reviewed this trade.' });

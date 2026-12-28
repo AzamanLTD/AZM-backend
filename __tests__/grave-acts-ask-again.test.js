@@ -38,7 +38,6 @@ test.each([
     ['adminRoutes.js', 'post', '/kyc/approve'],
     ['kycRoutes.js', 'post', '/admin/override'],
     ['proofOfResidencyRoutes.js', 'post', '/:userId/review'],
-    ['vendorStatsRoutes.js', 'post', '/applications/:id/review'],
     ['adminRoutes.js', 'post', '/business-kyb/:bizId/approve'],
     // where money goes
     ['adminRoutes.js', 'post', '/shop-accounts/:business/:revision/approve'],
@@ -56,6 +55,11 @@ test.each([
     expect(at).toBeLessThan(chain.length - 1);
     const right = chain.findIndex((fn) => fn.adminRight);
     if (right >= 0) expect(at).toBeGreaterThan(right);
+});
+
+test('the retired vendor review action cannot be invoked even on the legacy router', () => {
+    expect(() => chainOf('vendorStatsRoutes.js', 'post', '/applications/:id/review'))
+        .toThrow('vendorStatsRoutes.js has no post /applications/:id/review');
 });
 
 test('sign-in tokens are made in one place, which names the door', () => {

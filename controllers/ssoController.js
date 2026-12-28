@@ -344,7 +344,6 @@ exports.ssoLogin = async (req, res) => {
                 kycStatus: user.kycStatus || 'UNVERIFIED',
                 availableBalance: user.availableBalance || 0.0,
                 azmBalance: user.azmBalance || 0.0,
-                vendorLevel: user.vendorLevel || 'BRONZE',
                 loyaltyTier: user.loyaltyTier || 'STANDARD',
                 onboardingCompleted: user.onboardingCompleted || false,
                 selectedTheme: user.selectedTheme || 'dark',
