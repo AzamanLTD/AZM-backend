@@ -596,7 +596,12 @@ async function mine(prisma, who, { page = 0, now = Date.now() }) {
 /** After the commit: notices, and the live events old and new apps listen to. */
 async function announce(app, { what, adapter, bill, business, payment, lost = [] }) {
     await tellThoseWhoLost(app, lost);
-    if (what === 'CONFIRMED') adapter.changed(app, bill, business);
+    if (what === 'CONFIRMED') {
+        adapter.changed(app, bill, business);
+        const tabId = bill.kind === 'TABLE' ? bill.id
+            : bill.kind === 'TABLE_SHARE' && bill.settled?.fullyPaid ? bill.tab.id : null;
+        if (tabId) await require('../ownerActivity').activity(app?.get?.('prisma'), 'dineInTab', tabId, app);
+    }
     await tell(app, { what, bill, business, payment, state: stateOf(bill, payment) });
 }
 

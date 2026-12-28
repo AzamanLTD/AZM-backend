@@ -33,6 +33,62 @@ test.each(cases)('%s %s requires a paid completed customer journey', async (sour
     if (source === 'dineInTab') expect(await check({ reservationId: 'stay' })).toBeFalsy();
 });
 
+test.each([['PAID', 'MOMO'], ['PAID', 'BANK'], ['CLOSED', 'SPLIT'], ['CLOSED', 'CASH']])(
+    'Eat counts a fully settled %s %s tab but never a transfer to a room', async (status, paymentMethod) => {
+        const tab = { currency: 'GHS', customerId: 9, grandTotalGhs: 10, status, paymentMethod,
+            businessProfile: { category: 'FOOD_BEVERAGE', isTesting: false } };
+        const check = patch => purchase({ dineInTab: { findUnique: async () => ({ ...tab, ...patch }) } }, 'dineInTab', 't');
+        expect(await check({})).toBe('Eat');
+        expect(await check({ status: 'FINALIZED' })).toBeNull();
+        expect(await check({ paymentMethod: 'ROOM' })).toBeNull();
+        expect(await check({ reservationId: 'hotel' })).toBeNull();
+    });
+
+test.each([['reservation', 'HOSPITALITY', 'CHECKED_OUT', 'Stay'], ['transitBooking', 'LOGISTICS', 'COMPLETED', 'Ride']])(
+    '%s requires the whole fare or room payment after the journey', async (source, category, status, label) => {
+        const row = { businessProfileId: 'shop', customerId: 8, currency: 'GHS', amountGhs: 15, status,
+            businessProfile: { category, isTesting: false } };
+        const entry = { type: 'INCOME', currency: 'GHS', amountGhs: 15, id: 'entry' };
+        const proof = { business: 'shop', payer: 8, status: 'CONFIRMED' };
+        const db = {
+            [source]: { findUnique: async () => row },
+            outsidePayment: { findUnique: async () => proof },
+            businessLedgerEntry: { findFirst: jest.fn(async () => entry), findUnique: jest.fn(async () => null) },
+        };
+        const check = () => purchase(db, source, 'booking');
+        expect(await check()).toBe(label);
+        expect(db.businessLedgerEntry.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+            where: { businessProfileId: 'shop', sourceType: label === 'Ride' ? 'SEAT_OUTSIDE' : 'STAY_OUTSIDE',
+                sourceId: 'booking', reversalOfId: null },
+        }));
+        row.status = 'CONFIRMED';
+        expect(await check()).toBeNull();
+        row.status = status;
+        proof.refundState = 'SENT';
+        expect(await check()).toBeNull();
+        proof.refundState = null;
+        proof.status = 'WAITING';
+        expect(await check()).toBeNull();
+        proof.status = 'CONFIRMED';
+        db.businessLedgerEntry.findUnique.mockResolvedValueOnce({ id: 'reversed' });
+        expect(await check()).toBeNull();
+        entry.amountGhs = 10;
+        expect(await check()).toBeNull();
+        if (label !== 'Stay') return;
+        row.depositGhs = 5;
+        expect(await check()).toBe('Stay');
+        db.businessLedgerEntry.findFirst.mockResolvedValue(null);
+        const tab = { id: 'tab', status: 'PAID', paymentMethod: 'CASH', businessProfileId: 'shop',
+            currency: 'GHS', grandTotalGhs: 20 };
+        db.dineInTab = { findUnique: async () => tab };
+        db.dineInTabItem = { findMany: async () => [{ name: 'Breakfast' }] };
+        expect(await check()).toBeNull();
+        db.dineInTabItem.findMany = async () => [{ name: 'Room 1 · 2 nights' }];
+        expect(await check()).toBe('Stay');
+        tab.paymentMethod = null;
+        expect(await check()).toBeNull();
+    });
+
 (process.env.TEST_DATABASE_URL ? describe : describe.skip)('owner delivery', () => {
     const db = new PrismaClient();
     const announce = jest.fn();

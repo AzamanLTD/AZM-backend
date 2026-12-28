@@ -1122,7 +1122,9 @@ const completeTransitBooking = async (prisma, { bookingId, now = Date.now() } = 
             booking: await tx.transitBooking.findUnique({ where: { id: bookingId }, include }),
         };
     });
-    if (committed.release) await require('./ownerActivity').activity(prisma, 'transitBooking', bookingId);
+    if (!committed.alreadyCompleted && (committed.release || !committed.booking?.escrowId)) {
+        await require('./ownerActivity').activity(prisma, 'transitBooking', bookingId);
+    }
     return committed;
 };
 
