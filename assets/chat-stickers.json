@@ -1,0 +1,350 @@
+{
+  "schemaVersion": 1,
+  "packs": [
+    {
+      "id": "boys-club",
+      "version": 1,
+      "name": "Boys Club",
+      "source": "bundled",
+      "stickers": [
+        {
+          "id": "boys-club-01",
+          "name": "Laughing till I cry",
+          "legacyPath": "assets/stickers/packs/BoysClub-01.tgs",
+          "sha256": "4b033c54a182a4d3cb6dd415c642d070268a356f7397614daeb14d20bf0d8539",
+          "bytes": 20180
+        },
+        {
+          "id": "boys-club-02",
+          "name": "Big kiss",
+          "legacyPath": "assets/stickers/packs/BoysClub-02.tgs",
+          "sha256": "1a270b949a09a96cbcdf9d3d6b13327b2be788dafe07a0ab00b0d4ec92f39d9a",
+          "bytes": 10162
+        },
+        {
+          "id": "boys-club-03",
+          "name": "Thumbs up",
+          "legacyPath": "assets/stickers/packs/BoysClub-03.tgs",
+          "sha256": "36550a35b56afe4d3abd8b32c685766e3bc3cabed8dadb6ff5de852009f64739",
+          "bytes": 15355
+        },
+        {
+          "id": "boys-club-04",
+          "name": "Nervous",
+          "legacyPath": "assets/stickers/packs/BoysClub-04.tgs",
+          "sha256": "874d1a2a313816c6eb7a89846f6d2f142b31031a62a83c51cab7946668a674da",
+          "bytes": 24364
+        },
+        {
+          "id": "boys-club-05",
+          "name": "Having a drink",
+          "legacyPath": "assets/stickers/packs/BoysClub-05.tgs",
+          "sha256": "c80438cd32db4391d008dcf17ee1b9a825eb340fdc1c3507351d6e978ef39a83",
+          "bytes": 33557
+        },
+        {
+          "id": "boys-club-06",
+          "name": "Listening",
+          "legacyPath": "assets/stickers/packs/BoysClub-06.tgs",
+          "sha256": "9fde3431c13aa589e28074a2c50b453e8426f635ef093ce68f043b4a1a3a5b90",
+          "bytes": 14180
+        },
+        {
+          "id": "boys-club-08",
+          "name": "Love",
+          "legacyPath": "assets/stickers/packs/BoysClub-08.tgs",
+          "sha256": "e3cb061f145de525b50956d7593c6d7205362d6ec6a9aa576eb1664089a2db22",
+          "bytes": 20200
+        },
+        {
+          "id": "boys-club-09",
+          "name": "Thinking",
+          "legacyPath": "assets/stickers/packs/BoysClub-09.tgs",
+          "sha256": "416886bedb96b1175f984a0e3798acd62489a56f5e52bb56d36d9d31802fdbbd",
+          "bytes": 12064
+        },
+        {
+          "id": "boys-club-10",
+          "name": "Time out",
+          "legacyPath": "assets/stickers/packs/BoysClub-10.tgs",
+          "sha256": "f0c3d6460a0148be56c4491dfcddfe8d39d30559ceda446eea86f90896e89d95",
+          "bytes": 12020
+        },
+        {
+          "id": "boys-club-11",
+          "name": "Good night",
+          "legacyPath": "assets/stickers/packs/BoysClub-11.tgs",
+          "sha256": "ca315ec567d673ecda824f1e327f1acc12c2b1ef6e0c1350979fb4c08782861b",
+          "bytes": 8915
+        },
+        {
+          "id": "boys-club-13",
+          "name": "Not impressed",
+          "legacyPath": "assets/stickers/packs/BoysClub-13.tgs",
+          "sha256": "71b23c8742ebb3bf96e4053bc04be4c51eea29328242a0d4393ce6715a2c40ab",
+          "bytes": 15108
+        },
+        {
+          "id": "boys-club-14",
+          "name": "Oh really",
+          "legacyPath": "assets/stickers/packs/BoysClub-14.tgs",
+          "sha256": "be89bd98cad6b543b30b02ff9000377d373e848f48d90b7e8ebf7d9c4fe484b7",
+          "bytes": 22814
+        },
+        {
+          "id": "boys-club-15",
+          "name": "Feeling sick",
+          "legacyPath": "assets/stickers/packs/BoysClub-15.tgs",
+          "sha256": "a4fc00c9a7ea05f0e0d70ca4ec46157ab4a07c544299a8dac6b3d5ec3b038857",
+          "bytes": 46563
+        },
+        {
+          "id": "boys-club-16",
+          "name": "Crying",
+          "legacyPath": "assets/stickers/packs/BoysClub-16.tgs",
+          "sha256": "efcf136395384dbd9ef81bff534ca217d0a3f220934776ec4f4f2cc7e2e3b25d",
+          "bytes": 19913
+        },
+        {
+          "id": "boys-club-17",
+          "name": "Hug",
+          "legacyPath": "assets/stickers/packs/BoysClub-17.tgs",
+          "sha256": "ff795dc9c4a9784029b0fdfa6e69257e7d86d14bf0338d7400a08503119210b8",
+          "bytes": 29049
+        },
+        {
+          "id": "boys-club-19",
+          "name": "Rich",
+          "legacyPath": "assets/stickers/packs/BoysClub-19.tgs",
+          "sha256": "d51f8284eb4ae1f1653e1fb4331dce2f935a14ef0e4a6f6b4afa479244a93e72",
+          "bytes": 37416
+        },
+        {
+          "id": "boys-club-22",
+          "name": "Asleep",
+          "legacyPath": "assets/stickers/packs/BoysClub-22.tgs",
+          "sha256": "b6f1e45d49e54334d8c74f93c22348cc3117fa9c8f2ae69eceda4fd5b41bbe29",
+          "bytes": 49755
+        },
+        {
+          "id": "boys-club-23",
+          "name": "Fainting",
+          "legacyPath": "assets/stickers/packs/BoysClub-23.tgs",
+          "sha256": "bd407fb3307c5b4cad809ee0a53be865551d46b578fe7baddb1b8a15124f2efd",
+          "bytes": 44558
+        },
+        {
+          "id": "boys-club-24",
+          "name": "What",
+          "legacyPath": "assets/stickers/packs/BoysClub-24.tgs",
+          "sha256": "70a72d36ef2d0c79417d0aca836e33b49bfe692599df6b013d87d0f6d288e276",
+          "bytes": 31536
+        },
+        {
+          "id": "boys-club-25",
+          "name": "Adoring",
+          "legacyPath": "assets/stickers/packs/BoysClub-25.tgs",
+          "sha256": "acd658b5b9ea720b7ce5fd18a43b7e1a7f25ba3436c101679d1c76b8dbbd20b8",
+          "bytes": 18238
+        },
+        {
+          "id": "boys-club-26",
+          "name": "Up to something",
+          "legacyPath": "assets/stickers/packs/BoysClub-26.tgs",
+          "sha256": "377f11be1812dd98696a8f93b546eb458a30f4d13a644d15c1e188858547d66c",
+          "bytes": 39878
+        },
+        {
+          "id": "boys-club-27",
+          "name": "Working",
+          "legacyPath": "assets/stickers/packs/BoysClub-27.tgs",
+          "sha256": "b403464701a8a25dcf8ecd0cf2146cea817afc5f1efecf4ea9eb383365e99036",
+          "bytes": 15748
+        },
+        {
+          "id": "boys-club-28",
+          "name": "Dressed up",
+          "legacyPath": "assets/stickers/packs/BoysClub-28.tgs",
+          "sha256": "f5fbaa7bd6bc21e1a86b245bcf2112311c7c27bfe14276fce6c60e44fbdefff7",
+          "bytes": 24295
+        },
+        {
+          "id": "boys-club-29",
+          "name": "Dizzy",
+          "legacyPath": "assets/stickers/packs/BoysClub-29.tgs",
+          "sha256": "b13ceda2ca57e64c2d00def9ccde4c7b063aa2ae9189a652a750bb48504b7971",
+          "bytes": 32428
+        },
+        {
+          "id": "boys-club-30",
+          "name": "Popcorn",
+          "legacyPath": "assets/stickers/packs/BoysClub-30.tgs",
+          "sha256": "8ebb71eead6787c44dfd8fc369842246a44077bb853860b13ac66a9e68c98362",
+          "bytes": 36822
+        }
+      ]
+    },
+    {
+      "id": "resistance-dog",
+      "version": 1,
+      "name": "Resistance Dog",
+      "source": "bundled",
+      "stickers": [
+        {
+          "id": "resistance-dog-01",
+          "name": "Ha ha",
+          "legacyPath": "assets/stickers/packs/ResistanceDog-01.tgs",
+          "sha256": "33c0ed930b6cc72060d780696745cace1d5544145fb39cce49f1a80d045bba39",
+          "bytes": 5960
+        },
+        {
+          "id": "resistance-dog-02",
+          "name": "Sending love",
+          "legacyPath": "assets/stickers/packs/ResistanceDog-02.tgs",
+          "sha256": "0c24fd2bb6832eb26e7c0402b5fce2474d917b8895e96a5e7424d86b16cc235a",
+          "bytes": 10851
+        },
+        {
+          "id": "resistance-dog-03",
+          "name": "Like",
+          "legacyPath": "assets/stickers/packs/ResistanceDog-03.tgs",
+          "sha256": "4f408eefd932c3fe713cd5c48e25a0bafcae984c8fdb3697c088c3a2d6efd93e",
+          "bytes": 6898
+        },
+        {
+          "id": "resistance-dog-04",
+          "name": "Scream",
+          "legacyPath": "assets/stickers/packs/ResistanceDog-04.tgs",
+          "sha256": "be929cc6ffb01791f51bf61d84dc900169a8f027f7d68dbb3434084e40324180",
+          "bytes": 38765
+        },
+        {
+          "id": "resistance-dog-05",
+          "name": "Hey",
+          "legacyPath": "assets/stickers/packs/ResistanceDog-05.tgs",
+          "sha256": "aa74de50996d40f3956660570e778b35536adf9a26b0eec9bd2297ed38a39b68",
+          "bytes": 13641
+        },
+        {
+          "id": "resistance-dog-06",
+          "name": "Taking it easy",
+          "legacyPath": "assets/stickers/packs/ResistanceDog-06.tgs",
+          "sha256": "7179225b3aab78400513e63bd681c7f2c7a3819a0e1ef765adb37d1acfc3e34b",
+          "bytes": 15845
+        },
+        {
+          "id": "resistance-dog-07",
+          "name": "Heart",
+          "legacyPath": "assets/stickers/packs/ResistanceDog-07.tgs",
+          "sha256": "05fc319e4cc947b5f22ca528b555d7ec5e4bcb6ad460953bcdd90282b4c649d4",
+          "bytes": 14741
+        },
+        {
+          "id": "resistance-dog-08",
+          "name": "OK",
+          "legacyPath": "assets/stickers/packs/ResistanceDog-08.tgs",
+          "sha256": "071617fe0d86d5b2a9a7bbd9ae51e285805e535b64c18b3e206ad4b28bcbdf15",
+          "bytes": 19776
+        },
+        {
+          "id": "resistance-dog-10",
+          "name": "Why so serious",
+          "legacyPath": "assets/stickers/packs/ResistanceDog-10.tgs",
+          "sha256": "fc20f39bfcf29fdfe0fa87042a1e0f27cb7c7be34b85a36f0ba91268fafc7144",
+          "bytes": 14220
+        },
+        {
+          "id": "resistance-dog-11",
+          "name": "This is fine",
+          "legacyPath": "assets/stickers/packs/ResistanceDog-11.tgs",
+          "sha256": "85e1e03034b61749d4dbbacdcb540a5338aba23f714d8107ec642dc0bd2e5dd6",
+          "bytes": 10400
+        },
+        {
+          "id": "resistance-dog-13",
+          "name": "Good",
+          "legacyPath": "assets/stickers/packs/ResistanceDog-13.tgs",
+          "sha256": "b1dc7f5151a02ef6f03d6655158f2ca0c5a8d24b66d3be4825b935106c2caa1a",
+          "bytes": 11035
+        },
+        {
+          "id": "resistance-dog-14",
+          "name": "Cheers",
+          "legacyPath": "assets/stickers/packs/ResistanceDog-14.tgs",
+          "sha256": "9c29a6673c30ac0f24bacd08bc1cde5385678670a6d3f0160a447d035f64d5aa",
+          "bytes": 8970
+        },
+        {
+          "id": "resistance-dog-15",
+          "name": "Travelling",
+          "legacyPath": "assets/stickers/packs/ResistanceDog-15.tgs",
+          "sha256": "44398f40531f34d0572ff7944272ed864ef1334caff50ad7a706ef6438a35d17",
+          "bytes": 9380
+        },
+        {
+          "id": "resistance-dog-16",
+          "name": "Hmm",
+          "legacyPath": "assets/stickers/packs/ResistanceDog-16.tgs",
+          "sha256": "92cc582613147ef5149a238cae3361564d462ff98684d51a8646caad991e1618",
+          "bytes": 8189
+        },
+        {
+          "id": "resistance-dog-17",
+          "name": "Do it",
+          "legacyPath": "assets/stickers/packs/ResistanceDog-17.tgs",
+          "sha256": "3850054df4af694eff916b60d8cb5c301482c672086892836112d9d61c356c0b",
+          "bytes": 52527
+        },
+        {
+          "id": "resistance-dog-18",
+          "name": "Not today",
+          "legacyPath": "assets/stickers/packs/ResistanceDog-18.tgs",
+          "sha256": "1ff40ad382fd3417ea34c5b18c9fe0f6588380c6424be00bdcc81fd9db4bc468",
+          "bytes": 8302
+        },
+        {
+          "id": "resistance-dog-19",
+          "name": "Call me",
+          "legacyPath": "assets/stickers/packs/ResistanceDog-19.tgs",
+          "sha256": "7496469b8f961f6a1c96173212f4334e0dd0ded17bd94a8b52216eb7bfee964f",
+          "bytes": 9900
+        },
+        {
+          "id": "resistance-dog-20",
+          "name": "Feeling strong",
+          "legacyPath": "assets/stickers/packs/ResistanceDog-20.tgs",
+          "sha256": "94795c7e04466c65d9daa5f2bfd1696c19e30a19d0f146441016abe09e386e75",
+          "bytes": 13234
+        },
+        {
+          "id": "resistance-dog-21",
+          "name": "Wow",
+          "legacyPath": "assets/stickers/packs/ResistanceDog-21.tgs",
+          "sha256": "63d20f313c9e47f6a0aa77c163c359f42e1b5eb835b6cfbe7b4f79c3c80fe3af",
+          "bytes": 16819
+        },
+        {
+          "id": "resistance-dog-23",
+          "name": "Knock knock",
+          "legacyPath": "assets/stickers/packs/ResistanceDog-23.tgs",
+          "sha256": "c60854abb8d449d1c6813cfd5e59a178056f3f73d2014b19ec162e2b445b05f5",
+          "bytes": 18456
+        },
+        {
+          "id": "resistance-dog-24",
+          "name": "Let's go",
+          "legacyPath": "assets/stickers/packs/ResistanceDog-24.tgs",
+          "sha256": "72bed1b7b3d456e8fba86f1bfc9949b169b82b953b90731c1fc2c08ada4d805b",
+          "bytes": 19639
+        },
+        {
+          "id": "resistance-dog-25",
+          "name": "Looking out",
+          "legacyPath": "assets/stickers/packs/ResistanceDog-25.tgs",
+          "sha256": "7cb09ec8d735bb02ab0effb280ec6a82dd33e45ac2701e35fc88c08e2442753d",
+          "bytes": 14556
+        }
+      ]
+    }
+  ]
+}

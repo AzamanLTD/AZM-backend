@@ -37,6 +37,8 @@ const upload = multer({
 // ── Routes ───────────────────────────────────────────────────────────────────
 
 // 1. Read-only history (banned users keep access)
+// The literal catalogue path must precede the trade ID wildcard.
+router.get('/stickers', protect, require('../controllers/chatStickerCatalogue'));
 router.get('/:tradeId',  protect,       chatController.getChatHistory);
 
 // 2. Send text message (write — gated)
