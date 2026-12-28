@@ -128,6 +128,7 @@ staff.post('/shop/orders/:orderId/stage', requirePermission(['orders.manage']), 
         businessProfileId: req.businessProfileId,
         orderId: req.params.orderId,
         stage: req.body?.stage,
+        expectedCourier: req.body?.expectedCourier,
         actorId: req.user.id,
         onMoved: (moved) => setImmediate(() => notices.stageReached(req.app, moved, moved.businessProfile?.businessName)),
     });
