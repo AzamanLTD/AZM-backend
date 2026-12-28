@@ -159,6 +159,7 @@ exports.assign = handle('assign', async (req, res, prisma) => {
         businessProfileId: req.businessProfileId,
         tabId: req.params.tabId,
         waiterUserId: body.waiterUserId,
+        expectedWaiterUserId: body.expectedWaiterUserId,
         actorId: req.user.id,
     });
     res.json({ success: true, table });

@@ -163,6 +163,39 @@ run('the fuel board (PostgreSQL)', () => {
         expect((await w.put(person, '/fuel/grades/PETROL/price', { priceGhs: '15' })).status).toBe(403);
     });
 
+    test('a business-wide orders assignment cannot widen a station-specific fuel grant', async () => {
+        const person = await w.staff(biz, ['fuel.board.manage']);
+        const assign = async (key, permission, locationId) => {
+            const role = await w.db.businessRole.create({ data: { businessProfileId: biz.id, key, label: key, permissions: [permission] } });
+            return w.db.employeeRoleAssignment.create({ data: { employeeId: person.employee.id, businessProfileId: biz.id, roleId: role.id, locationId } });
+        };
+        await assign('orders', 'orders.view', null);
+        const pump = await assign('pump', 'fuel.board.manage', two.id);
+        const entries = async () => [
+            (await w.get(person, '/employees/me')).body.employee.effectivePermissions,
+            (await w.get(person, '/api/business/me')).body.access.permissions,
+        ];
+        await w.db.businessEmployee.update({ where: { id: person.employee.id }, data: { permissions: [] } });
+        for (const rights of await entries()) expect(rights).toEqual(['fuel.board.manage']);
+        await w.db.businessEmployee.update({ where: { id: person.employee.id }, data: { permissions: ['orders.view'] } });
+        for (const rights of await entries()) expect(rights).toEqual(expect.arrayContaining(['orders.view', 'fuel.board.manage']));
+        await w.db.businessEmployee.update({ where: { id: person.employee.id }, data: { permissions: ['orders.view', 'fuel.board.manage'] } });
+        expect(await list(person)).toMatchObject({ everyStation: false, stations: [{ id: two.id }] });
+        expect((await say(two, 'PETROL', { isAvailable: true, priceGhs: '14' }, person)).status).toBe(200);
+        expect((await say(one, 'PETROL', { priceGhs: '16' }, person)).status).toBe(403);
+        expect((await w.put(person, '/fuel/grades/PETROL/price', { priceGhs: '17' })).status).toBe(403);
+        await w.db.employeeRoleAssignment.update({ where: { id: pump.id }, data: { revokes: ['fuel.board.manage'] } });
+        for (const rights of await entries()) {
+            expect(rights).toContain('orders.view');
+            expect(rights).not.toContain('fuel.board.manage');
+        }
+        expect((await w.get(person, '/fuel/stations')).status).toBe(403);
+        expect((await say(two, 'PETROL', { priceGhs: '18' }, person)).status).toBe(403);
+        const stations = (await list()).stations;
+        expect(stations.find(s => s.id === one.id).board).toHaveLength(0);
+        expect(stations.find(s => s.id === two.id).board[0].priceGhs).toBe('14.00');
+    });
+
     test('a driver sees the board on the map and never who wrote it', async () => {
         // A town of its own: the stations of the other tests stand elsewhere.
         await w.db.businessLocation.update({ where: { id: one.id }, data: { latitude: 9.4, longitude: -0.8 } });

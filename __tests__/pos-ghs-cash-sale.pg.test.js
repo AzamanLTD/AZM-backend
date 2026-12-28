@@ -433,6 +433,45 @@ run('till cash sale in native GHS (real PostgreSQL)', () => {
     });
 
     // ── idempotency ──────────────────────────────────────────────────────────
+    test('a storefront checkout and a till compete for the same last unit', async () => {
+        const { owner, profile } = await seed();
+        const buyer = await db.user.create({ data: {
+            username: `${USER}-buyer${seq}`, email: `buyer-${seq}@t.test`, password: 'x',
+        } });
+        const product = await seedProduct(profile, owner, { name: 'Final unit', priceGhs: '5.00', stockQty: 1 });
+        const shop = express();
+        shop.use(express.json());
+        shop.set('prisma', db);
+        shop.set('logger', { error() {}, warn() {}, info() {} });
+        shop.use((req, res, next) => { req.user = { id: buyer.id }; next(); });
+        const path = '/:businessProfileId/checkout';
+        // Use the real checkout boundary and reservation trigger with a local buyer.
+        for (const router of [require('../routes/storefrontCheckoutIntegrityRoutes'), require('../routes/storefrontRoutes')]) {
+            const layer = router.stack.find((l) => l.route?.path === path && l.route.methods.post);
+            shop.post(path, layer.route.stack.at(-1).handle);
+        }
+        const items = [{ productId: product.id, quantity: 1 }];
+        const till = new PosOrderService(db);
+        const sale = () => till.createOrder({
+            businessProfileId: profile.id, actorId: owner.id, items, paymentMethod: 'CASH',
+            cashGiven: '5.00', idempotencyKey: `till-${seq}-online-race`,
+        });
+        const [online, counter] = await Promise.allSettled([
+            request(shop).post(`/${profile.id}/checkout`).send({ items }), sale(),
+        ]);
+        expect(online.status).toBe('fulfilled');
+        const soldAtTill = counter.status === 'fulfilled';
+        if (!soldAtTill) expect(counter.reason.code).toBe('POS_INSUFFICIENT_STOCK');
+        expect(online.value.status).toBe(soldAtTill ? 409 : 201);
+        if (soldAtTill) {
+            expect(online.value.body.code).toBe('INSUFFICIENT_STOCK');
+            expect((await sale()).order.id).toBe(counter.value.order.id);
+        }
+        expect(await snapshot(profile)).toEqual({
+            orders: 1, lines: 1, ledger: soldAtTill ? 1 : 0, stock: { 'Final unit': 0 },
+        });
+    });
+
     test('a repeat with the same key replays the committed sale in cedis and records nothing twice', async () => {
         const { owner, profile } = await seed({ taxPercent: '15' });
         const kelewele = await seedProduct(profile, owner, { name: 'Kelewele', priceGhs: '0.10', stockQty: 10 });

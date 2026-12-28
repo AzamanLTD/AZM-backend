@@ -323,7 +323,11 @@ async function release(prisma, { businessProfileId, tabId, userId }) {
 }
 
 // restaurant.floor.assign: give the table to a waiter (or to nobody: null).
-async function assign(prisma, { businessProfileId, tabId, waiterUserId, actorId }) {
+async function assign(prisma, { businessProfileId, tabId, waiterUserId, expectedWaiterUserId, actorId }) {
+    // Null means the manager saw a free table. Only legacy clients omit the field.
+    if (expectedWaiterUserId != null && (!Number.isInteger(expectedWaiterUserId) || expectedWaiterUserId <= 0 || expectedWaiterUserId > 2147483647)) {
+        throw fail('INVALID_INPUT', 'expectedWaiterUserId must be a user id or null.');
+    }
     let target = null;
     if (waiterUserId != null) {
         target = Number(waiterUserId);
@@ -332,7 +336,14 @@ async function assign(prisma, { businessProfileId, tabId, waiterUserId, actorId 
             throw fail('NOT_A_WAITER', 'This person does not wait tables here.', 422);
         }
     }
-    return moveWaiter(prisma, { businessProfileId, tabId, toUserId: target, actorId });
+    try {
+        return await moveWaiter(prisma, { businessProfileId, tabId, toUserId: target, actorId, onlyFrom: expectedWaiterUserId });
+    } catch (err) {
+        if (err.code === 'TAB_HAS_WAITER' && expectedWaiterUserId !== undefined) {
+            throw fail('TABLE_ASSIGNMENT_CHANGED', 'The waiter changed. Check the table before assigning it again.', 409);
+        }
+        throw err;
+    }
 }
 
 const MAX_PARTY = 99;
