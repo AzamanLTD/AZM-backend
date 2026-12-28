@@ -268,6 +268,23 @@ const enrichAzamanIdSearch = async (prisma, { businessProfileId, result, now = D
     };
 };
 
+// Check membership both at lookup and after loading the manifest. A
+// cancellation between the reads must not expose an unrelated profile.
+const searchManifestByAzamanId = async (prisma, { businessProfileId, azamanId }) => {
+    const id = normalizeAzamanId(azamanId);
+    if (!businessProfileId || !/^AZM-\d{9}$/.test(id)) return null;
+    const customer = await prisma.user.findFirst({
+        where: {
+            azamanId: id,
+            transitBookings: { some: { businessProfileId, status: { in: BOARDABLE } } },
+        },
+        select: { id: true },
+    });
+    if (!customer) return null;
+    const result = await enrichAzamanIdSearch(prisma, { businessProfileId, result: { customer, reservations: [] } });
+    return result.transitBookings?.length ? result : null;
+};
+
 // =============================================================================
 // 3. BOARD BY ID CHECK — staff saw the passenger and their ID.
 //    The AZM-ID is sent back as the operator's confirmation that they
@@ -510,6 +527,7 @@ module.exports = {
     passengerCard,
     buildTripManifest,
     enrichAzamanIdSearch,
+    searchManifestByAzamanId,
     boardByIdCheck,
     confirmIdCheckBoarding,
     reportIdCheckBoarding,

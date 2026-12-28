@@ -56,3 +56,56 @@ describe('who checks guests in', () => {
         expect(await _checkInActor(db, req(31))).toEqual({ businessProfileId: 'bp-h', transit: true });
     });
 });
+
+describe('manifest staff passenger lookup', () => {
+    const { businessCheckIn } = require('../controllers/marketplaceController');
+    const customer = { id: 11, azamanId: 'AZM-000000123', displayName: 'Ama' };
+    const lookup = async (body, { permission = 'transit.manifests.manage', match = true, cancelled = false } = {}) => {
+        perm.resolveBusinessContext.mockResolvedValue({ businessProfileId: 'operator', isEmployee: true });
+        perm.resolvePermissions.mockResolvedValue([permission]);
+        const prisma = {
+            ...db,
+            user: {
+                findFirst: jest.fn().mockResolvedValue(match ? { id: 11 } : null),
+                findUnique: jest.fn().mockResolvedValue(customer),
+                findMany: jest.fn().mockResolvedValue([customer]),
+            },
+            transitBooking: {
+                findMany: jest.fn().mockResolvedValue(cancelled ? [] : [{ id: 'b', customerId: 11, status: 'CONFIRMED' }]),
+            },
+            transitBookingSeat: { findMany: jest.fn().mockResolvedValue([]) },
+        };
+        const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
+        await businessCheckIn({ ...req(31), body, app: { get: () => prisma } }, res);
+        return { prisma, status: res.status.mock.calls[0][0], result: res.json.mock.calls[0][0] };
+    };
+
+    test('a conductor sees only the selected operator’s active bookings and no reservations', async () => {
+        const { prisma, status, result } = await lookup({ azamanId: '123' });
+        expect(status).toBe(200);
+        const scope = { businessProfileId: 'operator', status: { in: ['CONFIRMED', 'IN_PROGRESS'] } };
+        expect(prisma.user.findFirst).toHaveBeenCalledWith({
+            where: { azamanId: customer.azamanId, transitBookings: { some: scope } }, select: { id: true },
+        });
+        expect(prisma.transitBooking.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { ...scope, customerId: 11 } }));
+        expect(result).toMatchObject({ success: true, reservations: [], customer, transitBookings: [{ id: 'b' }] });
+    });
+
+    test.each([{ match: false }, { cancelled: true }])('no customer details on a missing or cancelled booking %j', async options => {
+        const { status, result } = await lookup({ azamanId: '123' }, options);
+        expect(status).toBe(404);
+        expect(result).toEqual({ success: false, message: 'No matching passenger at this business.' });
+    });
+
+    test.each([{ token: 'guest' }, { reservationId: 'r' }])('no mixed guest access %j', async extra => {
+        const { status, prisma } = await lookup({ azamanId: '123', ...extra });
+        expect(status).toBe(403);
+        expect(prisma.user.findFirst).not.toHaveBeenCalled();
+    });
+
+    test('read-only manifest access does not grant check-in search', async () => {
+        const { status, prisma } = await lookup({ azamanId: '123' }, { permission: 'transit.manifests.view' });
+        expect(status).toBe(403);
+        expect(prisma.user.findFirst).not.toHaveBeenCalled();
+    });
+});
