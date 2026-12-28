@@ -113,6 +113,7 @@ run('stock for each size (PostgreSQL)', () => {
         const tee = await sized({ S: 0, M: 40, L: 2 });
         const res = await world.call(ama, 'get', `/storefront/${shop.biz.id}/products?limit=50`);
         const shown = (res.body.data?.products ?? []).find((one) => one.id === tee.id);
+        expect(shown.countedGroup).toBe('Size');
         expect(shown.stockBySize).toEqual([
             { name: 'S', soldOut: true, left: null }, { name: 'M', soldOut: false, left: null }, { name: 'L', soldOut: false, left: 2 },
         ]);
