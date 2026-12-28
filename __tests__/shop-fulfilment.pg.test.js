@@ -204,6 +204,7 @@ run('shop fulfilment (PostgreSQL)', () => {
         try {
             const initial = await service.staffOrder(prisma, args);
             expect(initial.courierOptions).toEqual([own, courier]);
+            await expectRefusal(service.moveStage(prisma, { ...args, stage: 'OUT_FOR_DELIVERY', expectedCourier: null }), 409, 'COURIER_REQUIRED');
             await expectRefusal(choose({ kind: 'COURIER', name: 'Unknown' }), 409, 'COURIER_UNAVAILABLE');
             await expectRefusal(choose({ ...own, secret: 'extra' }), 409, 'COURIER_UNAVAILABLE');
             const pickup = await checkout(kofi.id, cart());
@@ -223,7 +224,9 @@ run('shop fulfilment (PostgreSQL)', () => {
             expect(await legacy.getOrder(prisma, { orderId })).not.toHaveProperty('shopCourier');
             const history = await legacy.listOrdersForCustomer(prisma, { customerId: ama.id });
             expect(history.orders.find(order => order.id === orderId)).not.toHaveProperty('shopCourier');
-            const dispatch = () => service.moveStage(prisma, { ...args, stage: 'OUT_FOR_DELIVERY', actorId: owner.id });
+            const dispatch = (expectedCourier = backup) => service.moveStage(prisma, { ...args, stage: 'OUT_FOR_DELIVERY', actorId: owner.id, expectedCourier });
+            await expectRefusal(dispatch(null), 409, 'ORDER_CHANGED');
+            await expectRefusal(dispatch(saved.courier), 409, 'ORDER_CHANGED');
             const reverse = () => service.stepBack(prisma, { ...args, from: 'OUT_FOR_DELIVERY', actorId: owner.id });
             const withoutBackup = { inHouse: backup.kind !== 'IN_HOUSE', couriers: backup.kind === 'IN_HOUSE' ? [courier.name] : [] };
             await service.writeStoreOptions(prisma, biz.id, { deliveryPlan: withoutBackup });
@@ -236,7 +239,8 @@ run('shop fulfilment (PostgreSQL)', () => {
             await expectRefusal(choose(saved.courier, backup), 409, 'ALREADY_SENT');
             await reverse();
             await choose(saved.courier, backup);
-            const sent = await dispatch();
+            await expectRefusal(dispatch(backup), 409, 'ORDER_CHANGED');
+            const sent = await dispatch(saved.courier);
             expect(sent.history).toMatchObject([
                 { step: 'OUT_FOR_DELIVERY', courier: backup }, { step: 'TAKEN_BACK' },
                 { step: 'OUT_FOR_DELIVERY', courier: saved.courier },

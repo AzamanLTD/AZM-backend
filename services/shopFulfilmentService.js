@@ -578,11 +578,16 @@ const sameCourier = (choice, input) => choice === input || Boolean(choice && inp
     choice.kind === input.kind && choice.name === input.name &&
     Object.keys(choice).length === Object.keys(input).length);
 
-async function configuredCourier(tx, businessProfileId, courier) {
+async function configuredCourier(tx, businessProfileId, courier, dispatch = false) {
     const [shop] = await tx.$queryRaw`SELECT "businessMeta", "isSuspended" FROM "BusinessProfile"
         WHERE "id" = ${businessProfileId} FOR SHARE`;
     if (!shop || shop.isSuspended) fail(409, 'STORE_SUSPENDED', 'This store is unavailable.');
-    const selected = courierOptions(staffOptions(shop)).find(option => sameCourier(option, courier));
+    const options = courierOptions(staffOptions(shop));
+    if (dispatch && courier == null) {
+        if (options.length) fail(409, 'COURIER_REQUIRED', 'Choose a delivery service before sending this order.');
+        return null;
+    }
+    const selected = options.find(option => sameCourier(option, courier));
     if (!selected) fail(409, 'COURIER_UNAVAILABLE', 'Refresh and choose an available delivery service.');
     return selected;
 }
@@ -699,7 +704,7 @@ function announceNewOrder(order) {
 }
 
 /** `onMoved(order)` is for the caller to tell the customer; called only by the request that moved it. */
-async function moveStage(prisma, { businessProfileId, orderId, stage, actorId = null, onMoved = null }) {
+async function moveStage(prisma, { businessProfileId, orderId, stage, expectedCourier = null, actorId = null, onMoved = null }) {
     const target = String(stage || '').trim().toUpperCase();
     if (!STAGES.includes(target) || target === 'HANDED_OVER') {
         fail(400, 'INVALID_STAGE', 'Choose accepted, packed, ready or out for delivery.');
@@ -710,6 +715,9 @@ async function moveStage(prisma, { businessProfileId, orderId, stage, actorId = 
         if (target === 'READY' && fulfilmentOf(order) === 'DELIVERY') fail(409, 'WRONG_STAGE_FOR_FULFILMENT', 'A delivery goes out for delivery, not ready for pickup.');
         if (target === 'OUT_FOR_DELIVERY' && fulfilmentOf(order) === 'PICKUP') fail(409, 'WRONG_STAGE_FOR_FULFILMENT', 'A pickup is ready for pickup, not out for delivery.');
         fail(409, 'STAGE_NOT_FORWARD', 'An order only moves forward.');
+    }
+    if (target === 'OUT_FOR_DELIVERY' && !sameCourier(order.shopCourier ?? null, expectedCourier)) {
+        fail(409, 'ORDER_CHANGED', 'Delivery changed. Refresh and check the delivery service before sending.');
     }
     return staffView(await claimStage(prisma, order, { to: target, step: target, actorId, onMoved }));
 }
@@ -723,8 +731,8 @@ async function claimStage(prisma, order, { to, step, actorId, onMoved }) {
     const tickets = require('./businessOS/orderTicketService');
     const { made, moved } = await prisma.$transaction(async (tx) => {
         const dispatch = step === 'OUT_FOR_DELIVERY';
-        const courier = dispatch && order.shopCourier != null
-            ? await configuredCourier(tx, order.businessProfileId, order.shopCourier) : null;
+        const courier = dispatch
+            ? await configuredCourier(tx, order.businessProfileId, order.shopCourier, true) : null;
         const claimed = await tx.businessOrder.updateMany({
             where: {
                 id: order.id, businessProfileId: order.businessProfileId, shopStage: order.shopStage, status: order.status,
