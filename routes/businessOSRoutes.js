@@ -5664,7 +5664,7 @@ router.patch('/retail/stock-counts/:id/items/:itemId', requirePermission('retail
     const { countedQty, systemQty, notes } = req.body;
     const item = await stockCounts.recordCountLine(getPrisma(req), {
         businessProfileId: bpId, countId: req.params.id, itemId: req.params.itemId,
-        countedQty, systemQty, notes, actor: req.user, ipAddress: req.ip,
+        countedQty, systemQty, expectedCountedQty: req.body.expectedCountedQty, notes, actor: req.user, ipAddress: req.ip,
     });
     res.json({ success: true, item });
 }));
@@ -5676,6 +5676,7 @@ router.post('/retail/stock-counts/:id/reconcile', requirePermission('retail.mana
     const bpId = await getBusinessProfileId(req);
     if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
     const stockCount = await stockCounts.reconcileStockCount(getPrisma(req), {
+        expectedLines: req.body?.expectedLines,
         businessProfileId: bpId, countId: req.params.id, actor: req.user, ipAddress: req.ip,
     });
     res.json({ success: true, stockCount });

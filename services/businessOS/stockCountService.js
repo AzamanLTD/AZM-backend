@@ -29,6 +29,7 @@ const { MAX_STOCK_QTY } = require('../productStockDisplay');
 const { refuseOneFigure } = require('../sizeStock');
 
 const refusal = (statusCode, message, code) => Object.assign(new Error(message), { statusCode, ...(code ? { code } : {}) });
+const reviewChanged = () => refusal(409, 'The count changed. Go back and review the latest figures before applying them.', 'STOCK_COUNT_REVIEW_CHANGED');
 const isCounted = (item) => item.countedQty !== null && item.countedQty !== undefined;
 
 /** A whole number of units, sent as a number or as its digits. */
@@ -84,7 +85,7 @@ async function listStockCounts(prisma, businessProfileId) {
 }
 
 /** Records, replaces or (with a null `countedQty`) takes back one line's count. */
-async function recordCountLine(prisma, { businessProfileId, countId, itemId, countedQty, systemQty, notes, actor, ipAddress }) {
+async function recordCountLine(prisma, { businessProfileId, countId, itemId, countedQty, systemQty, expectedCountedQty, notes, actor, ipAddress }) {
     const counted = countedQty === null || countedQty === undefined ? null : wholeUnits(countedQty, 'countedQty');
     const seen = systemQty === null || systemQty === undefined ? null : wholeUnits(systemQty, 'systemQty');
 
@@ -95,6 +96,7 @@ async function recordCountLine(prisma, { businessProfileId, countId, itemId, cou
         // r32/H: a reconciled count is a settled record. Counting into it
         // afterwards would diverge from the stock that was applied.
         if (count.status === 'RECONCILED') throw refusal(400, 'This stock count has already been reconciled.');
+        if (expectedCountedQty !== undefined && item.countedQty !== expectedCountedQty) throw reviewChanged();
         if (counted === null) {
             return tx.stockCountItem.update({ where: { id: itemId }, data: { countedQty: null, discrepancy: null, notes } });
         }
@@ -127,7 +129,7 @@ async function recordCountLine(prisma, { businessProfileId, countId, itemId, cou
 }
 
 /** Writes every counted figure to the products and closes the count: all of them, once, or none. */
-async function reconcileStockCount(prisma, { businessProfileId, countId, actor, ipAddress }) {
+async function reconcileStockCount(prisma, { businessProfileId, countId, expectedLines, actor, ipAddress }) {
     await prisma.$transaction(async (tx) => {
         // A second reconcile waits here, then finds the count closed.
         const count = await lockCount(tx, businessProfileId, countId);
@@ -135,6 +137,17 @@ async function reconcileStockCount(prisma, { businessProfileId, countId, actor, 
         if (count.status === 'RECONCILED') throw refusal(400, 'Already reconciled.');
 
         const items = (await tx.stockCountItem.findMany({ where: { stockCountId: countId } })).filter(isCounted);
+        // Legacy callers omit the review. An explicit empty review means
+        // no line was counted, so it must not apply a concurrent addition.
+        if (expectedLines !== undefined) {
+            if (!Array.isArray(expectedLines) || expectedLines.length !== items.length) throw reviewChanged();
+            const remaining = new Map(items.map((item) => [item.id, item]));
+            for (const line of expectedLines) {
+                const saved = remaining.get(line?.id);
+                if (!saved || saved.systemQty !== line.systemQty || saved.countedQty !== line.countedQty) throw reviewChanged();
+                remaining.delete(line.id);
+            }
+        }
         const held = await stockMovements.lockProducts(tx, businessProfileId, items.map((i) => i.productId));
         held.forEach(refuseOneFigure);
         stockMovements.assertCurrentCount(items, held);

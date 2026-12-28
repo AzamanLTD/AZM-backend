@@ -182,3 +182,45 @@ test.each([[{ countedQty: -1 }], [{ countedQty: 2.5 }], [{ countedQty: '7x' }], 
     expect((await s.line('i1', body)).body.code).toBe('INVALID_STOCK_COUNT');
     expect(s.state.items[0].countedQty).toBeNull();
 });
+
+test.each(['edit', 'add', 'clear'])('a second worker can %s a count, but the old review cannot apply it', async (change) => {
+    const s = shop();
+    await s.line('i1', { countedQty: 8 });
+    const expectedLines = [{ id: 'i1', systemQty: 10, countedQty: 8 }];
+    await s.line(change === 'add' ? 'i2' : 'i1', { countedQty: change === 'clear' ? null : 0 });
+    const res = await s.reconcile({ body: { expectedLines } });
+    expect([res.status, res.body.code]).toEqual([409, 'STOCK_COUNT_REVIEW_CHANGED']);
+    expect(s.state.count.status).toBe('OPEN');
+    expect(s.state.audits).toHaveLength(0);
+    expect([s.state.stock.p1.stockQty, s.state.stock.p2.stockQty]).toEqual([10, 5]);
+});
+
+test('a matching review includes zero and accepts any line order', async () => {
+    const s = shop();
+    await s.line('i1', { countedQty: 0 });
+    await s.line('i2', { countedQty: 5 });
+    const first = { id: 'i1', systemQty: 10, countedQty: 0 };
+    const second = { id: 'i2', systemQty: 5, countedQty: 5 };
+    for (const expectedLines of [null, [first, first], [first, {...second, systemQty: 2}]]) {
+        expect((await s.reconcile({ body: { expectedLines } })).status).toBe(409);
+    }
+    expect((await s.reconcile({ body: { expectedLines: [second, first] } })).status).toBe(200);
+    expect(s.state.stock.p1.stockQty).toBe(0);
+});
+
+test('removing a missing line cannot erase a newer count', async () => {
+    const s = shop();
+    await s.line('i1', { countedQty: 7 });
+    const res = await s.line('i1', { countedQty: null, expectedCountedQty: 8 });
+    expect(res.status).toBe(409);
+    expect(s.state.items[0].countedQty).toBe(7);
+});
+
+test('a previously empty shelf count cannot overwrite a recorded zero', async () => {
+    const s = shop();
+    expect((await s.line('i1', { countedQty: 0, expectedCountedQty: null })).status).toBe(200);
+    expect((await s.line('i1', { countedQty: 9, expectedCountedQty: null })).status).toBe(409);
+    expect(s.state.items[0].countedQty).toBe(0);
+    expect((await s.line('i1', { countedQty: 9, expectedCountedQty: 0 })).status).toBe(200);
+    expect(s.state.items[0].countedQty).toBe(9);
+});
