@@ -606,7 +606,13 @@ class BusinessDirectMessageService {
     // POST /my-thread/read: the caller has the chat with this business in front
     // of them. The app says so itself: reading the thread in the background is
     // not the same as the person seeing it.
-    async customerRead({ user, businessId }) {
+    async customerRead({ user, businessId, messageIds }) {
+        // Only older clients omit messageIds. Never let an empty or malformed
+        // acknowledgement fall back to marking the entire thread read.
+        if (messageIds !== undefined && (!Array.isArray(messageIds) || !messageIds.length || messageIds.length > PAGE_MAX
+            || messageIds.some((id) => typeof id !== 'string' || !id.trim()))) {
+            throw fail(400, 'INVALID_INPUT', `Provide between 1 and ${PAGE_MAX} message IDs.`);
+        }
         const conv = await this.prisma.businessConversation.findFirst({
             where: { businessProfileId: requireId(businessId, 'businessId'), channel: 'CUSTOMER_SUPPORT', participantBId: user.id },
             orderBy: { createdAt: 'asc' }, select: { conversationId: true },
@@ -615,6 +621,9 @@ class BusinessDirectMessageService {
             await this.prisma.message.updateMany({
                 where: {
                     conversationId: conv.conversationId, status: { not: 'read' },
+                    // IDs narrow this customer's own thread only. A newer reply
+                    // can arrive even in the same millisecond as a visible one.
+                    ...(messageIds === undefined ? {} : { id: { in: messageIds }, deletedAt: null }),
                     OR: [{ senderId: null }, { senderId: { not: user.id } }],
                 },
                 data: { status: 'read' },

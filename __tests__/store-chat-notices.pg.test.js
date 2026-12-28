@@ -138,6 +138,60 @@ run('messages between a customer and a shop', () => {
         expect(await unread()).toBe(0);
     });
 
+    const answerAndOpen = async (s, text) => {
+        const sent = await w.call(s.owner, 'post', '/direct-messages/send', { businessId: s.biz.id, userId: s.customer.id, text });
+        expect(sent.status).toBe(200);
+        const thread = await w.call(s.customer, 'get', `/direct-messages/my-thread?businessId=${s.biz.id}`);
+        return thread.body.messages.find((row) => row.senderType === 'business' && row.text === text).id;
+    };
+    const read = (s, messageIds) => w.call(s.customer, 'post', '/direct-messages/my-thread/read', {
+        businessId: s.biz.id, messageIds,
+    });
+
+    test('acknowledging the displayed reply preserves a later arrival and is safe to retry', async () => {
+        const s = await shopWithPeople();
+        await ask(s);
+        const first = await answerAndOpen(s, 'Yes');
+        const second = await answerAndOpen(s, 'In blue too');
+        const now = new Date();
+        await w.db.message.updateMany({ where: { id: { in: [first, second] } }, data: { createdAt: now } });
+        expect((await read(s, [first])).body).toEqual({ success: true, unreadCount: 1 });
+        expect((await read(s, [first])).body.unreadCount).toBe(1);
+        const inbox = await w.call(s.customer, 'get', '/direct-messages/my-inbox');
+        expect(inbox.body.conversations[0].unreadCount).toBe(1);
+        expect((await read(s, [second])).body.unreadCount).toBe(0);
+        await w.settle();
+    });
+
+    test('a supplied list cannot acknowledge another shop or another customer', async () => {
+        const s = await shopWithPeople();
+        const elsewhere = { ...await shopWithPeople(), customer: s.customer };
+        const neighbour = { ...s, customer: await w.user() };
+        for (const person of [s, elsewhere, neighbour]) expect((await ask(person)).status).toBe(200);
+        const here = await answerAndOpen(s, 'Here');
+        const otherShop = await answerAndOpen(elsewhere, 'Elsewhere');
+        const otherCustomer = await answerAndOpen(neighbour, 'Next door');
+        expect((await read(s, [otherShop, otherCustomer])).body.unreadCount).toBe(2);
+        expect((await read(s, [here, otherShop, otherCustomer])).body.unreadCount).toBe(1);
+        expect((await w.call(neighbour.customer, 'get', '/direct-messages/my-unread')).body.unreadCount).toBe(1);
+        expect((await read(elsewhere, [otherShop])).body.unreadCount).toBe(0);
+        await w.settle();
+    });
+
+    test('malformed read lists never invoke the legacy mark-all behavior', async () => {
+        const s = await shopWithPeople();
+        await ask(s);
+        const id = await answerAndOpen(s, 'One reply');
+        for (const invalid of [null, [], id, {}, [''], ['  '], [id, null], [42], Array(101).fill(id)]) {
+            const response = await read(s, invalid);
+            expect([response.status, response.body.code]).toEqual([400, 'INVALID_INPUT']);
+        }
+        expect((await w.call(s.customer, 'get', '/direct-messages/my-unread')).body.unreadCount).toBe(1);
+        const legacy = await w.call(s.customer, 'post', '/direct-messages/my-thread/read', { businessId: s.biz.id });
+        expect(legacy.body).toEqual({ success: true, unreadCount: 0 });
+        await w.settle();
+    });
+
     test('a refused message tells nobody', async () => {
         const s = await shopWithPeople();
         const other = await w.shop();
