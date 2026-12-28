@@ -40,7 +40,7 @@ beforeEach(() => {
     uploadToCloudinary.mockClear();
     created = [];
     // The owner has two businesses; 'first' is their default one.
-    const businesses = [{ id: 'first', userId: OWNER }, { id: 'second', userId: OWNER }, { id: 'other', userId: STRANGER }];
+    const businesses = [{ id: 'first', userId: OWNER }, { id: 'second', userId: OWNER, category: 'HOSPITALITY' }, { id: 'other', userId: STRANGER }];
     const staff = [
         { userId: PUBLISHER, businessProfileId: 'second', status: 'ACTIVE', role: 'MANAGER', permissions: ['marketing.publish'] },
         { userId: CLERK, businessProfileId: 'second', status: 'ACTIVE', role: 'CASHIER', permissions: ['marketing.view'] },
@@ -54,6 +54,7 @@ beforeEach(() => {
         businessProfile: { findFirst: find(businesses), findUnique: find(businesses) },
         businessEmployee: { findFirst: find(staff), findUnique: find(staff) },
         friendship: { findMany: async () => [] },
+        storyOffer: { findMany: async () => [] },
         story: { create: async ({ data }) => { created.push(data); return { id: created.length, ...data }; } },
     };
     app = express();
@@ -107,6 +108,66 @@ describe('a story in a business\'s name', () => {
         const res = await post(ADMIN, { linkedBizId: 'second' }, { headers: { 'x-role': 'ADMIN', 'x-scope': 'second' } });
         expect(res.status).toBe(403);
         expectNothingKept();
+    });
+});
+
+describe('a scheduled Stay listing', () => {
+    const schedule = () => ({
+        linkedBizId: 'second',
+        caption: 'Friday music #event',
+        eventStartsAt: new Date(Date.now() + 7 * 86400000).toISOString(),
+        eventEndsAt: new Date(Date.now() + 8 * 86400000).toISOString(),
+    });
+
+    test.each([
+        ['owner photo', OWNER, PNG],
+        ['publisher video', PUBLISHER, iso('isom')],
+    ])('%s keeps both event dates through upload, storage and response', async (_name, user, bytes) => {
+        const fields = schedule();
+        const res = await post(user, fields, { bytes });
+        expect(res.status).toBe(201);
+        expect(uploadToCloudinary).toHaveBeenCalledTimes(1);
+        expect(created).toEqual([expect.objectContaining({
+            userId: user, businessProfileId: 'second',
+            eventStartsAt: new Date(fields.eventStartsAt),
+            eventEndsAt: new Date(fields.eventEndsAt),
+            expiresAt: new Date(fields.eventEndsAt),
+        })]);
+        expect(res.body.story).toMatchObject({
+            eventStartsAt: fields.eventStartsAt, eventEndsAt: fields.eventEndsAt, expiresAt: fields.eventEndsAt,
+        });
+    });
+
+    test('a dated product share cannot silently become a personal story', async () => {
+        const res = await request(app).post('/api/stories').set('x-user', String(OWNER))
+            .field('productId', 'product').field('eventStartsAt', schedule().eventStartsAt);
+        expect(res.status).toBe(400);
+        expect(res.body.code).toBe('EVENT_FORMAT');
+        expectNothingKept();
+    });
+
+    test('a clerk cannot publish an event for the hotel', async () => {
+        const res = await post(CLERK, schedule());
+        expect(res.status).toBe(403);
+        expectNothingKept();
+    });
+
+    test('a different category cannot publish a scheduled Stay listing', async () => {
+        const res = await post(OWNER, { ...schedule(), linkedBizId: 'first' });
+        expect(res.status).toBe(400);
+        expect(res.body.code).toBe('EVENT_HOTEL');
+        expectNothingKept();
+    });
+
+    test('an unscheduled hotel post still lasts a day', async () => {
+        const before = Date.now();
+        const res = await post(PUBLISHER, { linkedBizId: 'second', caption: '#event Tonight' });
+        expect(res.status).toBe(201);
+        expect(res.body.story.eventStartsAt).toBeUndefined();
+        expect(res.body.story.eventEndsAt).toBeUndefined();
+        const expiry = Date.parse(res.body.story.expiresAt);
+        expect(expiry).toBeGreaterThanOrEqual(before + 86400000);
+        expect(expiry).toBeLessThanOrEqual(Date.now() + 86400000);
     });
 });
 

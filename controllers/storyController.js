@@ -67,6 +67,9 @@ exports.createStory = async (req, res) => {
         // Public-product validation lives in the service; a bad/private
         // product is a 400, never a server error.
         if (!req.file && req.body && req.body.productId && !req.body.offers) {
+            if (req.body.eventStartsAt !== undefined || req.body.eventEndsAt !== undefined) {
+                throw new StoryError(400, 'EVENT_FORMAT', 'A personal product share cannot schedule a hotel event.');
+            }
             try {
                 const story = await storyService.createFromProduct({
                     authorId: req.user.id,
@@ -105,7 +108,7 @@ exports.createStory = async (req, res) => {
             }
             return await answerPosted(req, res, await storyService.create({
                 authorId: await authorFor(req, linkedBizId), mediaUrl: chosen.picture, mediaType: 'IMAGE',
-                caption: req.body.caption, linkedBizId, ...(event ? { event } : {}), offers,
+                caption: req.body.caption, linkedBizId, offers,
             }));
         }
         const media = storyMediaFrom(req.file);
@@ -121,7 +124,7 @@ exports.createStory = async (req, res) => {
 
         const story = await storyService.create({
             authorId: await authorFor(req, linkedBizId), mediaUrl, mediaType,
-            caption: req.body.caption, linkedBizId,
+            caption: req.body.caption, linkedBizId, ...(event ? { event } : {}),
             durationSeconds: parseInt(req.body.durationSeconds, 10) || undefined, offers, ...(audience ? { audience } : {}),
         });
         await answerPosted(req, res, story);
