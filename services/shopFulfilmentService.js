@@ -185,6 +185,7 @@ const ORDER_SELECT = Object.freeze({
     shopAcceptedAt: true,
     shopStage: true,
     shopStageAt: true,
+    shopCourier: true,
     deliveryAddress: true,
     deliveryNotes: true,
     customerNotes: true,
@@ -215,6 +216,7 @@ function staffView(order) {
         fulfilment: fulfilmentOf(order),
         stage: order.shopStage || null,
         stageAt: order.shopStageAt || null,
+        courier: order.shopCourier ?? null,
         steps: stepsFor(order),
         nextStages: workable(order) ? nextStagesFor(order) : [],
         // The step a wrong tap goes back to; canStepBack until it is handed over.
@@ -262,6 +264,7 @@ const STORE_SELECT = Object.freeze({ id: true, businessName: true, isTesting: tr
 
 function customerView(order) {
     const view = staffView(order);
+    delete view.courier;
     delete view.customer;
     delete view.nextStages;
     for (const field of ['canHandOver', 'canStepBack', 'stageBefore', 'history', 'branchNeeded']) delete view[field];
@@ -553,7 +556,66 @@ async function loadOwnOrder(prisma, businessProfileId, orderId) {
 }
 
 /** One order as staff see it, whatever became of it. */
-const staffOrder = async (prisma, { businessProfileId, orderId }) => staffView(await loadOwnOrder(prisma, businessProfileId, orderId));
+function courierOptions(options) {
+    const plan = options.deliveryPlan;
+    if (!options.delivery || !plan) return [];
+    return [
+        ...(plan.inHouse ? [{ kind: 'IN_HOUSE' }] : []),
+        ...plan.couriers.map(name => ({ kind: 'COURIER', name })),
+    ];
+}
+
+async function staffOrder(prisma, { businessProfileId, orderId }) {
+    const order = await loadOwnOrder(prisma, businessProfileId, orderId);
+    const view = staffView(order);
+    if (order.fulfilment === 'DELIVERY' && order.shopStage !== 'OUT_FOR_DELIVERY' && workable(order) && !order.awaitingShop) {
+        view.courierOptions = courierOptions(await readStoreOptions(prisma, businessProfileId, true));
+    }
+    return view;
+}
+
+const sameCourier = (choice, input) => choice === input || Boolean(choice && input &&
+    choice.kind === input.kind && choice.name === input.name &&
+    Object.keys(choice).length === Object.keys(input).length);
+
+async function configuredCourier(tx, businessProfileId, courier) {
+    const [shop] = await tx.$queryRaw`SELECT "businessMeta", "isSuspended" FROM "BusinessProfile"
+        WHERE "id" = ${businessProfileId} FOR SHARE`;
+    if (!shop || shop.isSuspended) fail(409, 'STORE_SUSPENDED', 'This store is unavailable.');
+    const selected = courierOptions(staffOptions(shop)).find(option => sameCourier(option, courier));
+    if (!selected) fail(409, 'COURIER_UNAVAILABLE', 'Refresh and choose an available delivery service.');
+    return selected;
+}
+
+// A manual routing choice, never a dispatch or a change of fulfilment stage.
+async function chooseCourier(prisma, { businessProfileId, orderId, courier, previous }) {
+    if (!businessProfileId || !orderId || typeof orderId !== 'string' || orderId.length > 64) {
+        fail(404, 'ORDER_NOT_FOUND', 'Order not found.');
+    }
+    await prisma.$transaction(async tx => {
+        // Keep settings changes and two members choosing a rider in a consistent order.
+        const selected = await configuredCourier(tx, businessProfileId, courier);
+        await tx.$queryRaw`SELECT "id" FROM "BusinessOrder"
+            WHERE "id" = ${orderId} AND "businessProfileId" = ${businessProfileId} FOR UPDATE`;
+        const order = await tx.businessOrder.findFirst({
+            where: { id: orderId, businessProfileId, ...shopOrders() },
+            select: { status: true, shopCourier: true, shopStage: true, paymentMode: true,
+                fulfilment: true, awaitingShop: true, escrowId: true },
+        });
+        if (!order) fail(404, 'ORDER_NOT_FOUND', 'Order not found.');
+        assertWorkable(order);
+        if (order.fulfilment !== 'DELIVERY' || order.awaitingShop) {
+            fail(409, 'DELIVERY_REQUIRED', 'Choose a rider for an accepted delivery order.');
+        }
+        if (sameCourier(order.shopCourier, selected)) return;
+        if (order.shopStage === 'OUT_FOR_DELIVERY') {
+            fail(409, 'ALREADY_SENT', 'Take back the delivery step before changing the rider.');
+        }
+        if (!sameCourier(order.shopCourier, previous)) fail(409, 'ORDER_CHANGED', 'Delivery changed. Refresh and try again.');
+        await tx.businessOrder.update({ where: { id: orderId }, data: { shopCourier: selected } });
+    });
+    return staffOrder(prisma, { businessProfileId, orderId });
+}
 
 function assertWorkable(order) {
     if (order.isSuspendedStore) fail(409, 'STORE_SUSPENDED', 'This store is suspended.');
@@ -660,8 +722,15 @@ async function claimStage(prisma, order, { to, step, actorId, onMoved }) {
     const now = new Date();
     const tickets = require('./businessOS/orderTicketService');
     const { made, moved } = await prisma.$transaction(async (tx) => {
+        const dispatch = step === 'OUT_FOR_DELIVERY';
+        const courier = dispatch && order.shopCourier != null
+            ? await configuredCourier(tx, order.businessProfileId, order.shopCourier) : null;
         const claimed = await tx.businessOrder.updateMany({
-            where: { id: order.id, businessProfileId: order.businessProfileId, shopStage: order.shopStage, status: order.status },
+            where: {
+                id: order.id, businessProfileId: order.businessProfileId, shopStage: order.shopStage, status: order.status,
+                // A concurrent assignment must never be recorded as a different service.
+                ...(dispatch ? { fulfilment: 'DELIVERY', shopCourier: { equals: courier ?? Prisma.DbNull } } : {}),
+            },
             data: { shopStage: to, shopStageAt: to ? now : null },
         });
         if (claimed.count === 0) fail(409, 'ORDER_CHANGED', 'This order just changed. Refresh and try again.');
@@ -672,7 +741,7 @@ async function claimStage(prisma, order, { to, step, actorId, onMoved }) {
             if (offer) fail(409, 'PRICE_OFFERED', 'Wait for the customer to answer the price offer.');
             await require('./itemHold').acceptRequest(tx, order.id, order.businessProfileId);
         }
-        await tx.shopOrderStep.create({ data: { orderId: order.id, step, backTo: step === 'TAKEN_BACK' ? to : null, byId: actorId, createdAt: now } });
+        await tx.shopOrderStep.create({ data: { orderId: order.id, step, ...(courier ? { courier } : {}), backTo: step === 'TAKEN_BACK' ? to : null, byId: actorId, createdAt: now } });
         if (step === 'TAKEN_BACK') {
             const back = await tickets.takeBack(tx, order.id, to);
             if (back.started) fail(409, 'KITCHEN_STARTED', 'The kitchen has started on this order. Cancel the order if it is not wanted.');
@@ -909,6 +978,7 @@ module.exports = {
     moveStage,
     kitchenReady,
     stepBack,
+    chooseCourier,
     setBranch,
     handOver,
     customerOrder,

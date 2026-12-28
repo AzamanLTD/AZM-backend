@@ -306,7 +306,7 @@ const createGhsOrder = async (prisma, {
     return order;
 };
 
-const getOrder = async (prisma, { orderId }) => prisma.businessOrder.findUnique({ where: { id: orderId }, include: ORDER_INCLUDE });
+const getOrder = async (prisma, { orderId }) => prisma.businessOrder.findUnique({ where: { id: orderId }, omit: { shopCourier: true }, include: ORDER_INCLUDE });
 
 const listOrdersForBusiness = async (prisma, { businessProfileId, status, limit, cursor, customerId, productId, dateFrom, dateTo }) => {
     const take = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 50);
@@ -345,7 +345,7 @@ const listOrdersForCustomer = async (prisma, { customerId, status, limit, cursor
     const boundary = await _cursorBoundary(prisma, cursor, scope);
     const where = { ...scope };
     if (boundary) where.AND = [{ OR: [{ createdAt: { lt: boundary.createdAt } }, { createdAt: boundary.createdAt, id: { lt: boundary.id } }] }];
-    const rows = await prisma.businessOrder.findMany({ where, take: take + 1, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], include: { ...ORDER_INCLUDE, businessProfile: { select: { isTesting: true } } } });
+    const rows = await prisma.businessOrder.findMany({ where, take: take + 1, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], omit: { shopCourier: true }, include: { ...ORDER_INCLUDE, businessProfile: { select: { isTesting: true } } } });
     const hasMore = rows.length > take;
     // An order at one of Azaman's testing businesses says so (testingTag).
     const orders = (hasMore ? rows.slice(0, take) : rows)

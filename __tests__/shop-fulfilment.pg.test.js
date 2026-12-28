@@ -178,11 +178,81 @@ run('shop fulfilment (PostgreSQL)', () => {
         const pickupRow = await prisma.businessOrder.findUnique({ where: { id: pickup.body.data.order.id }, select: { fulfilment: true, deliveryAddress: true } });
         expect(pickupRow).toEqual({ fulfilment: 'PICKUP', deliveryAddress: null });
 
+        // Unassigned legacy orders do not need a delivery plan.
+        const sent = await service.moveStage(prisma, { businessProfileId: biz.id, orderId, stage: 'OUT_FOR_DELIVERY' });
+        expect(sent.history[0]).not.toHaveProperty('courier');
+        expect(sent.stage).toBe('OUT_FOR_DELIVERY');
+
         // A store that turned delivery off.
         await prisma.businessProfile.update({ where: { id: biz.id }, data: { businessMeta: { shopFulfilment: { delivery: false } } } });
         const off = await checkout(ama.id, cart({ fulfilment: 'DELIVERY', addressId: home.id }));
         expect(off).toMatchObject({ status: 409, body: { code: 'DELIVERY_UNAVAILABLE' } });
         await prisma.businessProfile.update({ where: { id: biz.id }, data: { businessMeta: {} } });
+    });
+
+    it('chooses only configured services and prevents competing assignments and customer leaks', async () => {
+        const home = await service.createAddress(prisma, ama.id, { line1: '13 West Rd' });
+        const res = await checkout(ama.id, cart({ fulfilment: 'DELIVERY', addressId: home.id }));
+        expect(res.status).toBe(201);
+        const orderId = res.body.data.order.id;
+        const args = { businessProfileId: biz.id, orderId };
+        const own = { kind: 'IN_HOUSE' };
+        const courier = { kind: 'COURIER', name: 'Parcel Desk' };
+        const choose = (choice, previous = null, extra = {}) =>
+            service.chooseCourier(prisma, { ...args, previous, courier: choice, ...extra });
+        await service.writeStoreOptions(prisma, biz.id, { deliveryPlan: { inHouse: true, couriers: [courier.name] } });
+        try {
+            const initial = await service.staffOrder(prisma, args);
+            expect(initial.courierOptions).toEqual([own, courier]);
+            await expectRefusal(choose({ kind: 'COURIER', name: 'Unknown' }), 409, 'COURIER_UNAVAILABLE');
+            await expectRefusal(choose({ ...own, secret: 'extra' }), 409, 'COURIER_UNAVAILABLE');
+            const pickup = await checkout(kofi.id, cart());
+            await expectRefusal(choose(own, null, { orderId: pickup.body.data.order.id }), 409, 'DELIVERY_REQUIRED');
+            await expectRefusal(choose(own, null, { orderId: 'missing' }), 404, 'ORDER_NOT_FOUND');
+            const results = await Promise.allSettled([choose(own), choose(courier)]);
+            expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1);
+            expect(results.find(r => r.status === 'rejected').reason.code).toBe('ORDER_CHANGED');
+            const saved = await service.staffOrder(prisma, args);
+            const backup = saved.courier.kind === 'IN_HOUSE' ? courier : own;
+            expect((await choose(saved.courier)).courier).toEqual(saved.courier);
+            expect((await choose(backup, saved.courier)).courier).toEqual(backup);
+            const mine = await service.customerOrder(prisma, { orderId, userId: ama.id });
+            expect(mine).not.toHaveProperty('courier');
+            expect(mine).not.toHaveProperty('courierOptions');
+            const legacy = require('../services/businessOrderService');
+            expect(await legacy.getOrder(prisma, { orderId })).not.toHaveProperty('shopCourier');
+            const history = await legacy.listOrdersForCustomer(prisma, { customerId: ama.id });
+            expect(history.orders.find(order => order.id === orderId)).not.toHaveProperty('shopCourier');
+            const dispatch = () => service.moveStage(prisma, { ...args, stage: 'OUT_FOR_DELIVERY', actorId: owner.id });
+            const reverse = () => service.stepBack(prisma, { ...args, from: 'OUT_FOR_DELIVERY', actorId: owner.id });
+            const withoutBackup = { inHouse: backup.kind !== 'IN_HOUSE', couriers: backup.kind === 'IN_HOUSE' ? [courier.name] : [] };
+            await service.writeStoreOptions(prisma, biz.id, { deliveryPlan: withoutBackup });
+            await expectRefusal(dispatch(), 409, 'COURIER_UNAVAILABLE');
+            expect((await service.staffOrder(prisma, args)).history).toEqual([]);
+            await service.writeStoreOptions(prisma, biz.id, { deliveryPlan: { inHouse: true, couriers: [courier.name] } });
+            const sends = await Promise.allSettled([dispatch(), dispatch()]);
+            expect(sends.filter(r => r.status === 'fulfilled')).toHaveLength(1);
+            expect((await service.staffOrder(prisma, args)).history).toMatchObject([{ step: 'OUT_FOR_DELIVERY', courier: backup }]);
+            await expectRefusal(choose(saved.courier, backup), 409, 'ALREADY_SENT');
+            await reverse();
+            await choose(saved.courier, backup);
+            const sent = await dispatch();
+            expect(sent.history).toMatchObject([
+                { step: 'OUT_FOR_DELIVERY', courier: backup }, { step: 'TAKEN_BACK' },
+                { step: 'OUT_FOR_DELIVERY', courier: saved.courier },
+            ]);
+            const customer = await service.customerOrder(prisma, { orderId, userId: ama.id });
+            expect(customer).not.toHaveProperty('history');
+            expect(JSON.stringify(customer)).not.toContain(courier.name);
+            await reverse();
+            await service.writeStoreOptions(prisma, biz.id, { delivery: false });
+            await expectRefusal(choose(saved.courier, backup), 409, 'COURIER_UNAVAILABLE');
+            await service.writeStoreOptions(prisma, biz.id, { delivery: true });
+            await prisma.businessOrder.update({ where: { id: orderId }, data: { status: 'CANCELLED' } });
+            await expectRefusal(choose(saved.courier, backup), 409, 'ORDER_CLOSED');
+        } finally {
+            await prisma.businessProfile.update({ where: { id: biz.id }, data: { businessMeta: {} } });
+        }
     });
 
     it('moves steps forward only, by the fulfilment, for its own business', async () => {

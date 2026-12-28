@@ -4,7 +4,7 @@
 // when it inspects the package and issues a waybill in cargoService.addParcel.
 const { OPEN_STATUSES, canRequestParcel: open } = require('../transitSearchService');
 const { normalizeE164, hashPhone } = require('../identity/phoneHash');
-const { tellBusiness } = require('../tellBusiness');
+const { tellBusiness, tellPerson } = require('../tellBusiness');
 const fail = (statusCode, code, message) => { throw Object.assign(new Error(message), { statusCode, code }); };
 const invalid = () => fail(400, 'INVALID_PARCEL_REQUEST', 'Check the parcel details and recipient phone.');
 const closed = () => fail(409, 'PARCEL_REQUEST_CLOSED', 'This request is no longer open. Refresh the list.');
@@ -24,7 +24,8 @@ function view(row) {
     const { id, transitTripId, senderName, senderPhone, receiverName, receiverPhone, description, size, weightKg, fragile, transitTrip } = row;
     const { origin, destination, departureAt } = transitTrip;
     return { id, transitTripId, senderName, senderPhone, receiverName, receiverPhone, description, size, weightKg, fragile,
-        origin, destination, departureAt, status: row.acceptedAt ? 'ACCEPTED' : row.cancelledAt ? 'CANCELLED' : open(transitTrip) ? 'REQUESTED' : 'EXPIRED' };
+        origin, destination, departureAt, ...(row.declinedAt && { declineReason: row.declineReason }),
+        status: row.declinedAt ? 'DECLINED' : row.acceptedAt ? 'ACCEPTED' : row.cancelledAt ? 'CANCELLED' : open(transitTrip) ? 'REQUESTED' : 'EXPIRED' };
 }
 async function lockTrip(tx, id) {
     await tx.$queryRawUnsafe('SELECT "id" FROM "TransitTrip" WHERE "id" = $1 FOR UPDATE', id);
@@ -72,6 +73,7 @@ async function create(db, userId, body, app) {
         }
         const trip = await lockTrip(tx, fields.transitTripId);
         if (!open(trip)) fail(409, 'TRIP_CLOSED', 'Choose an available departure.');
+        await require('./parcelLimits').enforce(tx, trip.businessProfileId, fields);
         const senderName = text(user.displayName?.trim() || user.username, 120);
         const row = await tx.parcelRequest.create({ data: { userId, requestId, senderName, senderPhone, ...fields }, include });
         return { row, changed: true };
@@ -109,20 +111,51 @@ async function waiting(db, businessProfileId, tripId, cursor) {
     if (!businessProfileId) fail(403, 'BUSINESS_REQUIRED', 'Select a business.');
     return page(db, {
         ...(tripId != null && { transitTripId: text(tripId, 100) }),
-        cancelledAt: null, acceptedAt: null,
+        cancelledAt: null, declinedAt: null, acceptedAt: null,
         transitTrip: { businessProfileId, departureAt: { gt: new Date() }, status: { in: OPEN_STATUSES },
             businessProfile: { category: 'LOGISTICS', isVerified: true, isSuspended: false, isPausedByOwner: false },
             vehicle: { isActive: true } },
     }, 'asc', cursor);
 }
+// Decisions are final. A retry can acknowledge the same decision without
+// broadcasting it twice or overwriting the original member of staff.
+async function decline(db, { businessProfileId, actorId, id, reason, app }) {
+    if (!businessProfileId || !actorId) fail(403, 'BUSINESS_REQUIRED', 'Select a business.');
+    if (!['SIZE', 'WEIGHT', 'CONTENTS', 'CAPACITY', 'OTHER'].includes(reason)) {
+        fail(400, 'INVALID_DECLINE_REASON', 'Choose why the parcel cannot travel.');
+    }
+    const { row, changed } = await db.$transaction(async tx => {
+        const scope = { id, transitTrip: { businessProfileId } };
+        const prior = await tx.parcelRequest.findFirst({ where: scope, select: { transitTripId: true } });
+        if (!prior) fail(404, 'REQUEST_NOT_FOUND', 'Parcel request unavailable.');
+        const trip = await lockTrip(tx, prior.transitTripId);
+        const row = await tx.parcelRequest.findFirst({ where: scope, include });
+        if (!row || !trip || row.transitTripId !== prior.transitTripId) closed();
+        if (row.declinedAt && row.declineReason === reason) return { row, changed: false };
+        if (row.acceptedAt || row.cancelledAt || row.declinedAt || !open(trip)) closed();
+        const data = { declinedAt: new Date(), declineReason: reason, declinedById: actorId };
+        const result = await tx.parcelRequest.updateMany({
+            where: { id, transitTripId: row.transitTripId, acceptedAt: null, cancelledAt: null, declinedAt: null }, data,
+        });
+        if (result.count !== 1) closed();
+        return { row: { ...row, ...data }, changed: true };
+    });
+    if (changed && app) await tellPerson(app, {
+        userId: row.userId, title: 'Parcel request declined',
+        body: 'Open your parcel requests to see why and choose another departure.',
+        payload: { action: 'OPEN_TRANSIT_TRIPS', route: '/marketplace/transit/my-trips' },
+    });
+    return view(row);
+}
+
 async function cancel(db, userId, id, app) {
     const result = await db.$transaction(async tx => {
         const row = await tx.parcelRequest.findFirst({ where: { id, userId }, include });
         if (!row) fail(404, 'PARCEL_REQUEST_NOT_FOUND', 'Request not found.');
         if (row.cancelledAt) return { row, changed: false };
-        if (row.acceptedAt || !open(row.transitTrip)) closed();
+        if (row.declinedAt || row.acceptedAt || !open(row.transitTrip)) closed();
         const cancelledAt = new Date();
-        const changed = await tx.parcelRequest.updateMany({ where: { id, userId, acceptedAt: null, cancelledAt: null }, data: { cancelledAt } });
+        const changed = await tx.parcelRequest.updateMany({ where: { id, userId, declinedAt: null, acceptedAt: null, cancelledAt: null }, data: { cancelledAt } });
         if (!changed.count) closed();
         return { row: { ...row, cancelledAt }, changed: true };
     });
@@ -132,15 +165,16 @@ async function claim(tx, businessProfileId, requestId, data) {
     const id = text(requestId, 100);
     const trip = await lockTrip(tx, data.transitTripId);
     if (!open(trip) || trip.businessProfileId !== businessProfileId) closed();
-    const row = await tx.parcelRequest.findFirst({ where: { id, transitTripId: data.transitTripId, acceptedAt: null, cancelledAt: null } });
+    const row = await tx.parcelRequest.findFirst({ where: { id, transitTripId: data.transitTripId, declinedAt: null, acceptedAt: null, cancelledAt: null } });
     if (!row) closed();
     if (data.priceGhs == null || data.priceUsdc != null || data.senderUserId !== row.userId ||
         phone(data.senderPhone) !== row.senderPhone || phone(data.receiverPhone) !== row.receiverPhone ||
         ['senderName', 'receiverName', 'description', 'fragile'].some(k => data[k] !== row[k])) {
         fail(409, 'PARCEL_REQUEST_MISMATCH', 'Check the original contacts and parcel details before intake.');
     }
-    const changed = await tx.parcelRequest.updateMany({ where: { id, acceptedAt: null, cancelledAt: null }, data: { acceptedAt: new Date() } });
+    await require('./parcelLimits').enforce(tx, businessProfileId, { ...data, size: row.size });
+    const changed = await tx.parcelRequest.updateMany({ where: { id, declinedAt: null, acceptedAt: null, cancelledAt: null }, data: { acceptedAt: new Date() } });
     if (!changed.count) closed();
     return id;
 }
-module.exports = { create, mine, waiting, cancel, claim };
+module.exports = { create, mine, waiting, cancel, decline, claim };
