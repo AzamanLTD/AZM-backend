@@ -11,7 +11,6 @@
  *   POST /api/chat/link-preview    — Fetch OpenGraph metadata for a URL
  *   POST /api/chat/business-upload — closed (410); business pictures go to
  *                                    /api/business/upload/image
- *   POST /api/chat/vendor-docs     — papers of a vendor application, kept privately
  */
 const express = require('express');
 const multer = require('multer');
@@ -217,12 +216,6 @@ router.post('/business-upload', (req, res) => res.status(410).json({
     success: false,
     message: 'This upload address is closed. Upload business pictures to /api/business/upload/image.',
 }));
-
-// ── POST /api/chat/vendor-docs ───────────────────────────────────────────────
-// The papers of a vendor application, kept privately like those sent to
-// POST /api/vendor/upload-docs (middleware/paperUpload.js).
-const { readPapers, savePapers } = require('../middleware/paperUpload');
-router.post('/vendor-docs', protect, readPapers, savePapers);
 
 module.exports = router;
 

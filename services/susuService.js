@@ -17,7 +17,7 @@
 //   3. Routes the pool to the cycle's payoutUserId.
 //
 // Trust score
-//   Initial: 100 + (vendorXp / 50) + min(loyaltyTier bonus, 25)
+//   Initial: 100 + min(loyaltyTier bonus, 25)
 //   Penalty for vouching for a defaulter: -25 (compounding) per default.
 // =============================================================================
 
@@ -80,7 +80,6 @@ class SusuService {
             where: { id: { in: memberUserIds } },
             select: {
                 id: true,
-                vendorXp: true,
                 loyaltyTier: true,
                 role: true,
                 strikeCount: true,
@@ -764,7 +763,7 @@ class SusuService {
 
     _initialTrustScore(user) {
         let score = DEFAULT_TRUST_SCORE;
-        score += Math.min(40, Math.floor((user.vendorXp || 0) / 50));
+        // Trading rewards are not evidence of repayment history.
         if (user.loyaltyTier === 'GOLD') score += 15;
         if (user.loyaltyTier === 'PLATINUM') score += 25;
         if (user.role === 'ADMIN') score += 50;

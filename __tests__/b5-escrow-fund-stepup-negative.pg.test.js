@@ -59,7 +59,7 @@ run('§B5 step-up mounts (real routes, enforcement ON in-process)', () => {
     // The digest is bound to the idempotency key, so a retry must REUSE the key.
     // A fixed key is how these tests compare two digests for the same action.
     const post = (path, body, token, password = PASSWORD, key) =>
-        request(app).post(path)
+        request(path === '/api/p2p/complete' ? require('./helpers/legacyAccounts').settlement(app) : app).post(path)
             .set('Authorization', `Bearer ${token}`)
             .set('Idempotency-Key', key || `b5-${Date.now()}-${Math.random().toString(36).slice(2)}`)
             .send({ ...body, password });

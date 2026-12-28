@@ -44,7 +44,7 @@ describeOrSkip('Auth flow (integration)', () => {
     });
 
     test('register creates a new user', async () => {
-        const res = await request(app).post('/api/auth/register').send(creds);
+        const res = await request(require('./helpers/legacyAccounts').registration(app)).post('/api/auth/register').send(creds);
         expect([200, 201]).toContain(res.statusCode);
         expect(res.body.success).toBe(true);
     });

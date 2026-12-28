@@ -132,12 +132,18 @@ run('the Azaman team (real PostgreSQL)', () => {
             const change = (user, role) => call(lead, 'post', `/api/admin/users/${user.id}/role`, { role, reason: 'Sells phones.' });
             expect((await change(helper, 'ADMIN')).body.code).toBe('USE_AZAMAN_TEAM');
             expect((await change(old, 'USER')).body.code).toBe('USE_AZAMAN_TEAM');
-            expect((await change(helper, 'VENDOR')).status).toBe(200);
-            expect((await kept('CHANGE_ROLE', helper.id))[0]).toMatchObject({ actorId: lead.id, metadata: { from: 'USER', to: 'VENDOR', reason: 'Sells phones.' } });
+            expect((await change(helper, 'VENDOR')).status).toBe(400);
+            expect(await db.user.findUnique({ where: { id: helper.id } })).toMatchObject({ role: 'USER' });
+            expect(await kept('CHANGE_ROLE', helper.id)).toHaveLength(0);
+            const legacy = await person({ role: 'VENDOR' });
+            expect((await change(legacy, 'USER')).status).toBe(200);
+            expect((await kept('CHANGE_ROLE', legacy.id))[0]).toMatchObject({ actorId: lead.id, metadata: { from: 'VENDOR', to: 'USER', reason: 'Sells phones.' } });
             // Before anybody leads it, it works as it always did, and is kept.
             await db.adminRoleAssignment.deleteMany({});
             expect((await change(helper, 'ADMIN')).status).toBe(200);
-            expect(await kept('CHANGE_ROLE', helper.id)).toHaveLength(2);
+            const recorded = await kept('CHANGE_ROLE', helper.id);
+            expect(recorded).toHaveLength(1);
+            expect(recorded[0]).toMatchObject({ actorId: lead.id, metadata: { from: 'USER', to: 'ADMIN' } });
         });
 
         test('a developer sees the servers and nothing about money or people', async () => {

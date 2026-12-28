@@ -65,14 +65,15 @@ test('full revocation closes both transports including older connections', async
     expect(wsBridge.closeUser.mock.calls[0][1](null)).toBe(true);
 });
 
-test.each(['BAN_24H', 'UNBAN', 'VENDOR', 'USER'])('only committed restrictions and changed roles disconnect the target (%s)', async action => {
+test.each(['BAN_24H', 'UNBAN', 'VENDOR', 'USER', 'RETIRE_VENDOR'])('only committed restrictions and changed roles disconnect the target (%s)', async action => {
     const { req, res, prisma, room, socketio, wsBridge } = setup();
-    const role = ['VENDOR', 'USER'].includes(action);
-    const changed = action === 'BAN_24H' || action === 'VENDOR';
+    const demoting = action === 'RETIRE_VENDOR';
+    const role = demoting || ['VENDOR', 'USER'].includes(action);
+    const changed = action === 'BAN_24H' || demoting;
     req.params = { id: '41' };
     req.effectiveAdminRole = 'SUPER_ADMIN';
-    req.body = role ? { role: action } : { action };
-    prisma.user.findUnique = async () => ({ id: 41, role: 'USER', username: 'tester' });
+    req.body = role ? { role: demoting ? 'USER' : action } : { action };
+    prisma.user.findUnique = async () => ({ id: 41, role: demoting ? 'VENDOR' : 'USER', username: 'tester' });
     prisma.$transaction.mockImplementation(fn => fn(prisma));
     socketio.to = () => ({ emit: jest.fn() });
     const get = req.app.get;
@@ -80,7 +81,11 @@ test.each(['BAN_24H', 'UNBAN', 'VENDOR', 'USER'])('only committed restrictions a
         sendNotification: async () => { throw new Error('offline'); },
     } : get(key);
     await (role ? changeUserRole : banUser)(req, res);
-    expect(res.status).toHaveBeenCalledWith(200);
+    expect(res.status).toHaveBeenCalledWith(action === 'VENDOR' ? 400 : 200);
+    if (action === 'VENDOR') {
+        expect(prisma.$transaction).not.toHaveBeenCalled();
+        expect(prisma.user.update).not.toHaveBeenCalled();
+    }
     expect(room.disconnectSockets).toHaveBeenCalledTimes(changed ? 1 : 0);
     expect(wsBridge.closeUser).toHaveBeenCalledTimes(changed ? 1 : 0);
     if (changed) {

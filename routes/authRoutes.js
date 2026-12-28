@@ -12,11 +12,14 @@ const pinSignInController = require('../controllers/pinSignInController');
 const { passwordResetLimiter, pinSignInLimiter, currentPasswordLimiter } = require('../middleware/rateLimitMiddleware');
 const authMiddleware = require('../middleware/authMiddleware.js');
 const { validate } = require('../middleware/validate');
-const { registerSchema, loginSchema } = require('../services/validation/authSchemas');
+const { loginSchema } = require('../services/validation/authSchemas');
 
 const { protect, adminOnly } = authMiddleware;
 
-router.post('/register', validate(registerSchema, 'authList'), authController.register);
+// Existing password accounts retain login and recovery. New members use SSO.
+router.post('/register', (_req, res) => res.status(403).json({
+    success: false, code: 'SSO_REQUIRED', message: 'Continue with Google or Apple to create an account.',
+}));
 router.post('/login', validate(loginSchema, 'authList'), authController.login);
 router.post('/sso', ssoController.ssoLogin);
 

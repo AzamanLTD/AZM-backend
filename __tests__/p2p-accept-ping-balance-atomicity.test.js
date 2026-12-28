@@ -1,6 +1,5 @@
 jest.mock('../src/config/logger', () => ({ warn: jest.fn(), error: jest.fn(), info: jest.fn() }));
 jest.mock('../services/journalIntegration', () => ({}));
-jest.mock('../services/vendorGamificationService', () => ({}));
 jest.mock('../utils/feeMath', () => ({}));
 
 const { acceptPing } = require('../services/p2p.service');

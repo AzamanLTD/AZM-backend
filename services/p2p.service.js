@@ -2,7 +2,6 @@
 // =============================================================================
 // AZAMAN V2 — P2P MECHANICS SERVICE
 // Phase 2.2: Ping System, Trade Adjustments, Strike Engine, Margin Split
-// Phase 3.0: Vendor Gamification Integration (XP, Streaks, Achievements)
 //
 // All balance mutations happen inside a single prisma.$transaction block.
 // No req/res here — pure business logic, consumed by p2p.controller.js.
@@ -18,7 +17,6 @@
 const logger = require('../src/config/logger');
 const { commitOperation } = require('../middleware/idempotency');
 
-const gamification = require('./vendorGamificationService');
 const { calculateFeeSplit } = require('../utils/feeMath');
 const { Prisma } = require('@prisma/client');
 const ledger = require('./ledgerService');
@@ -969,29 +967,6 @@ const completeTrade = async (prisma, { tradeId, releasedByUserId, adminOverride 
         // 7. Phase N: notifications moved post-commit — delivered by controller
         //    via notificationService (DB + socket + FCM pipeline).
 
-        // 8. VENDOR GAMIFICATION — Phase I3: deferred, NOT inside this transaction.
-        //    Previously the gamification engine ran here inside the $transaction
-        //    so XP / streak / level / achievement writes settled atomically with
-        //    the trade. That added 100-200ms (vendorGamificationService runs ~6
-        //    sequential Prisma writes plus an achievement scan) to every trade
-        //    complete request — a perf cost the audit flagged as a P2 in §15.
-        //
-        //    Phase I3 moves the gamification call out of the request path
-        //    entirely. The controller (p2p.controller.completeTrade) schedules
-        //    `processPostCompletionGamification` via setImmediate AFTER the
-        //    HTTP response goes out. Trade settlement remains atomic; XP /
-        //    streak / level / achievement updates run in their own transaction
-        //    a few ms later and reach the FE via the existing
-        //    `gamification_update` socket event.
-        //
-        //    Trade-off: a server crash between response and the setImmediate
-        //    firing leaves XP/streak un-applied for one trade. Acceptable —
-        //    vendor stats are recomputed from completed trades on next stats
-        //    fetch, and the gamification engine is idempotent on repeated
-        //    calls for the same trade (volume/profit increments would
-        //    double-count if reprocessed, so we don't auto-retry; the engine
-        //    moves forward from current state rather than replaying history).
-
         // §r42.1 WIRED CLAIM COMMIT — the settlement economics above and the
         // FinancialOperation COMMITTED transition commit or roll back
         // TOGETHER. The stored responseBody is the EXACT wire body the
@@ -1037,20 +1012,6 @@ const completeTrade = async (prisma, { tradeId, releasedByUserId, adminOverride 
         vendorPct,
         totalFeeUsdc,
         profitLog: result.profitLog,
-        // Phase I3: gamification field intentionally absent from immediate
-        // response. Controllers that previously read it will see undefined;
-        // FE consumers (none today, but kept for forward-compat) read the
-        // `gamification_update` socket event instead.
-        gamification: null,
-        // Phase I3: gamification inputs surfaced for the controller's
-        // setImmediate-deferred call to processPostCompletionGamification.
-        // Hoisted out of the trade row to avoid an extra Prisma read in
-        // the controller.
-        _gamificationInputs: {
-            vendorId:        trade.vendorId,
-            tradeVolumeUsdc: trade.amountCrypto,
-            vendorProfitUsdc: vendorCutUsdc
-        },
         // Phase N: notification data for post-commit delivery by controller
         _notifications: isSellAd
             ? [
@@ -1088,112 +1049,6 @@ const completeTrade = async (prisma, { tradeId, releasedByUserId, adminOverride 
     };
 };
 
-// =============================================================================
-// 5b. POST-COMPLETION GAMIFICATION (Phase I3)
-//     Runs the vendor gamification engine OUTSIDE the trade-complete
-//     transaction, scheduled via setImmediate from the controller after the
-//     HTTP response has been sent. Uses the regular `prisma` client (not a
-//     transaction) so each gamification write commits independently.
-//
-//     Returns the gamification engine's result (or null on failure) so the
-//     caller can emit the `gamification_update` socket event with the same
-//     shape the FE used to expect from the response body.
-//
-//     Phase N2: notifications moved post-commit via notificationService.
-// =============================================================================
-const NotificationService = require('./notificationService');
-
-const processPostCompletionGamification = async (prisma, {
-    tradeId,
-    vendorId,
-    tradeVolumeUsdc,
-    vendorProfitUsdc
-}) => {
-    try {
-        // Run the gamification engine in its own transaction so the XP +
-        // streak + level + achievement writes are atomic with each other
-        // (the engine reads-modifies-writes on the User row).
-        const gamificationResult = await prisma.$transaction(async (tx) => {
-            const result = await gamification.processTradeCompletion(
-                tx,
-                vendorId,
-                tradeVolumeUsdc,
-                vendorProfitUsdc
-            );
-
-            return result;
-        });
-
-        // Phase N2: fire level-up and achievement notifications post-commit
-        // via notificationService for full DB + socket + FCM delivery
-        if (gamificationResult) {
-            const io = global.socketIoInstance;
-            const notifSvc = new NotificationService(prisma, io);
-
-            const notifications = [];
-
-            if (gamificationResult.leveledUp) {
-                notifications.push({
-                    userId: vendorId,
-                    title: '🏆 Level Up!',
-                    body: `Congratulations! You've reached ${gamificationResult.level} level! (${gamificationResult.newXpTotal} XP)`,
-                    category: 'VENDOR_PRIORITY',
-                    actionPayload: {
-                        action: 'VIEW_VENDOR_STATS',
-                        newLevel: gamificationResult.level,
-                        previousLevel: gamificationResult.previousLevel
-                    }
-                });
-            }
-
-            if (gamificationResult.newAchievements && gamificationResult.newAchievements.length > 0) {
-                for (const a of gamificationResult.newAchievements) {
-                    notifications.push({
-                        userId: vendorId,
-                        title: `🎖️ Achievement Unlocked: ${a.name}`,
-                        body: `${a.description} (+${a.xpReward} XP)`,
-                        category: 'VENDOR_PRIORITY',
-                        actionPayload: {
-                            action: 'VIEW_ACHIEVEMENT',
-                            achievementId: a.achievementId,
-                            tier: a.tier
-                        }
-                    });
-                }
-            }
-
-            if (notifications.length > 0) {
-                setImmediate(() => {
-                    Promise.all(notifications.map(n => notifSvc.sendNotification(n)))
-                        .catch(err => logger.error({ err: err }, '[p2p.gamification] post-commit notif error'));
-                });
-            }
-
-            // Phase E1: Award AZM for achievements unlocked during trade completion
-            if (gamificationResult.newAchievements && gamificationResult.newAchievements.length > 0) {
-                const { AzmRewardService } = require('./azmRewardService');
-                const azmSvc = new AzmRewardService(prisma, io);
-                setImmediate(() => {
-                    Promise.all(
-                        gamificationResult.newAchievements.map(a =>
-                            azmSvc.rewardAchievementUnlock(vendorId, a.achievementId, a.name, a.tier)
-                        )
-                    ).catch(err => logger.error({ err: err }, '[p2p.gamification] AZM achievement reward error'));
-                });
-            }
-        }
-
-        return gamificationResult;
-    } catch (gamErr) {
-        logger.error(
-            `[p2p.processPostCompletionGamification] tradeId=${tradeId} vendorId=${vendorId} ` +
-            `non-fatal error: ${gamErr.message}`
-        );
-        return null;
-    }
-};
-
-// =============================================================================
 // EXPORTS
 // =============================================================================
 module.exports = {
@@ -1202,7 +1057,6 @@ module.exports = {
     markUnderpaid,
     flagOverpayment,
     completeTrade,
-    processPostCompletionGamification,
     // expose constants for tests / controller
     STRIKE_BAN_THRESHOLD,
     FALLBACK_UNDER_1K_ADMIN_PCT,

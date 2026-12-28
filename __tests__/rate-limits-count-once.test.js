@@ -78,9 +78,16 @@ describe('Phase 1 production registry', () => {
     let app;
     beforeAll(() => { ({ app } = buildRegistry({ launch: true })); });
 
+    test.each(['/p2p/complete', '/vendor/applications/a1/review', '/vendor/apply', '/ads/create'])(
+        'retirement takes precedence over payment phase for POST %s', async url => {
+            const result = await request(app).post('/api' + url).send({}).expect(403);
+            expect(result.body.code).toBe('FEATURE_RETIRED');
+        },
+    );
+
     test.each([
         '/wallet/withdraw', '/wallet/internal-transfer', '/escrow/fund', '/escrow/satisfy',
-        '/trades/initiate', '/trades/accept', '/p2p/complete', '/business-os/payroll/disburse',
+        '/trades/initiate', '/trades/accept', '/business-os/payroll/disburse',
         '/business-os/finance/payout', '/business-os/orders/1/refund',
         '/dine-in/tabs/1/pay', '/business/invoices/1/pay',
     ])('refuses POST %s before it reaches a retained handler', async url => {

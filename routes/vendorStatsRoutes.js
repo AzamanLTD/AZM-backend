@@ -1,17 +1,6 @@
-// routes/vendorStatsRoutes.js
-// =============================================================================
-// AZAMAN V3 — VENDOR STATS & GAMIFICATION ROUTES
-// Mounted at /api/vendor in server.js
-//
-// All routes require authentication (protect middleware).
-// The vendor check is soft — users can see their stats even if they haven't
-// formally become vendors yet (they just won't have much data).
-// =============================================================================
-
-const logger = require('../src/config/logger');
+// Historical document coverage only. This router is not mounted in the app.
 const express = require('express');
 const router = express.Router();
-const vendorStatsController = require('../controllers/vendorStatsController');
 const vendorApplicationController = require('../controllers/vendorApplicationController');
 const { protect } = require('../middleware/authMiddleware');
 const { isAdmin } = require('../middleware/adminMiddleware');
@@ -37,75 +26,6 @@ router.get('/application-status', protect, vendorApplicationController.getApplic
 // Each application carries the applicant's account (email, KYC status): it
 // needs users.view, as the admin user and KYB lists do, not just any admin.
 const { requireEffectivePermission } = require('../middleware/requireEffectivePermission');
-const { requireAdminProof } = require('../middleware/requireAdminProof');
 router.get('/applications', protect, isAdmin, requireEffectivePermission('users.view'), vendorApplicationController.listApplications);
-
-// Admin: Approve or reject an application
-// POST /api/vendor/applications/:id/review
-router.post('/applications/:id/review', protect, isAdmin, requireEffectivePermission('users.kyc_approve'), requireAdminProof(), vendorApplicationController.reviewApplication);
-
-// ── VENDOR STATS & GAMIFICATION ──────────────────────────────────────────────
-
-// 1. Get full gamified vendor profile
-//    GET /api/vendor/stats
-router.get('/stats', protect, vendorStatsController.getVendorStats);
-
-// 1b. Get quick vendor stats (lightweight — for floating pull-tab)
-//     GET /api/vendor/stats/quick
-router.get('/stats/quick', protect, vendorStatsController.getVendorStatsQuick);
-
-// 2. Get all achievements (earned + locked with progress hints)
-//    GET /api/vendor/achievements
-router.get('/achievements', protect, vendorStatsController.getAchievements);
-
-// 3. Get vendor leaderboard
-//    GET /api/vendor/leaderboard?metric=xp|volume|trades|profit|streak&limit=20
-router.get('/leaderboard', protect, vendorStatsController.getLeaderboard);
-
-// 4. Internal: Award XP for review (called after review submission)
-//    POST /api/vendor/xp/review
-//    Body: { vendorId, isPositive }
-router.post('/xp/review', protect, vendorStatsController.awardXpForReview);
-
-// 5. Get vendor analytics dashboard (Phase Q16)
-//    GET /api/vendor/analytics?period=7d|30d|90d
-const vendorAnalyticsController = require('../controllers/vendorAnalyticsController');
-router.get('/analytics', protect, vendorAnalyticsController.getVendorAnalytics);
-
-// 6. Get vendor verification badges (Phase Q13)
-//    GET /api/vendor/badges/:vendorId
-//    Public — anyone can see a vendor's trust badges (marketplace ad cards)
-router.get('/badges/:vendorId', async (req, res) => {
-    const prisma = req.app.get('prisma');
-    const { computeVendorBadges } = require('../services/vendorBadgeService');
-
-    try {
-        const vendorId = parseInt(req.params.vendorId, 10);
-        if (isNaN(vendorId)) {
-            return res.status(400).json({ success: false, message: 'Invalid vendor ID' });
-        }
-
-        const badges = await computeVendorBadges(prisma, vendorId);
-
-        return res.status(200).json({
-            success: true,
-            data: { vendorId, badges, count: badges.length },
-        });
-    } catch (error) {
-        logger.error({ err: error }, '[vendor.badges] error');
-        return res.status(500).json({ success: false, message: 'Failed to fetch badges' });
-    }
-});
-
-// 6. Get all badge definitions (Phase Q13)
-//    GET /api/vendor/badges
-//    Public — FE uses this to show all possible badges
-router.get('/badges', (req, res) => {
-    const { getAllBadgeDefinitions } = require('../services/vendorBadgeService');
-    return res.status(200).json({
-        success: true,
-        data: { badges: getAllBadgeDefinitions() },
-    });
-});
 
 module.exports = router;

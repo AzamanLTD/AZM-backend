@@ -543,15 +543,7 @@ exports.getPendingKyc = async (req, res) => {
 /**
  * 7. APPROVE KYC APPLICATION
  *
- * Phase K — bumps the user's tokenVersion in the same transaction as the
- * role flip USER -> VENDOR, and revokes every active refresh token. The
- * client's NEXT request hits `protect`, sees its access JWT's
- * `tokenVersion` claim is below the live row, gets a `TOKEN_STALE` 401,
- * tries `/api/auth/refresh` — but every refresh token is revoked too, so
- * that fails with `REFRESH_INVALID`, and the client is forced to log in
- * again. After the fresh login, the new JWT carries `role: 'VENDOR'` and
- * the matching new tokenVersion. The privilege change has propagated
- * exactly once, atomically.
+ * Verification refreshes the session without changing any roles.
  */
 exports.approveKyc = async (req, res) => {
     const prisma = req.app.get('prisma');
@@ -567,13 +559,6 @@ exports.approveKyc = async (req, res) => {
         if (!user) return res.status(404).json({ success: false, message: "User not found." });
         if (user.kycStatus !== 'PENDING') return res.status(400).json({ success: false, message: "User is not pending KYC review." });
 
-        // Run the role flip + the tokenVersion bump + refresh-token
-        // revocation as one atomic transaction. If any step fails, none
-        // of them apply. This is critical: a partial state where the
-        // role is VENDOR but the tokenVersion isn't bumped would leave
-        // an old-claim USER access token still able to act for up to
-        // 15 more minutes, blocking the vendor surface from activating.
-        //
         // Phase H12 BUGFIX (2026-05-27): atomic conditional flip on the
         // user.update so two admins approving simultaneously can't both
         // bump tokenVersion + fire two notifications. The standard
@@ -583,7 +568,6 @@ exports.approveKyc = async (req, res) => {
                 where: { id: targetId, kycStatus: 'PENDING' },
                 data: {
                     kycStatus: 'VERIFIED',
-                    role: 'VENDOR',
                     tokenVersion: { increment: 1 },
                 }
             });
@@ -606,7 +590,7 @@ exports.approveKyc = async (req, res) => {
         await _getNotificationService(req).sendNotification({
             userId: targetId,
             title: "KYC Approved",
-            body: "Congratulations! Your identity has been verified. You are now a Verified Vendor.",
+            body: "Your identity has been verified.",
             category: 'ADMIN_SYSTEM',
             actionPayload: { action: 'KYC_STATUS', status: 'VERIFIED' }
         });
@@ -617,17 +601,16 @@ exports.approveKyc = async (req, res) => {
         // should listen for this event in the auth-bound provider and
         // call POST /api/auth/refresh to get a new pair.
         io.to(`user_${userId}`).emit('session_refresh_required', {
-            reason: 'role_changed',
-            newRole: 'VENDOR',
+            reason: 'kyc_verified',
         });
 
-        res.status(200).json({ success: true, message: "KYC approved. User promoted to Vendor." });
+        res.status(200).json({ success: true, message: "KYC approved." });
 
         // Append-only audit trail (fire-and-forget — never fails the request).
         await audit(prisma, {
             actorId: req.user.id, actorName: req.user.username,
             action: 'APPROVE_KYC', targetType: 'USER', targetId: String(targetId),
-            metadata: { previousStatus: 'PENDING', newStatus: 'VERIFIED', newRole: 'VENDOR' },
+            metadata: { previousStatus: 'PENDING', newStatus: 'VERIFIED' },
             ipAddress: req.ip,
         });
         // Their sessions ended above. After the notice, so that it still arrives.
@@ -1046,7 +1029,6 @@ exports.getUsers = async (req, res) => {
                     completionRate: true,
                     availableBalance: true,
                     azmBalance: true,
-                    vendorLevel: true,
                     loyaltyTier: true,
                     loginStreak: true,
                     lastLoginAt: true,
@@ -1209,7 +1191,7 @@ exports.banUser = async (req, res) => {
 /**
  * 15. CHANGE USER ROLE
  *     POST /api/admin/users/:id/role
- *     Body: { role: 'USER' | 'VENDOR' | 'ADMIN' }
+ *     Body: { role: 'USER' | 'ADMIN' }
  */
 exports.changeUserRole = async (req, res) => {
     const prisma = req.app.get('prisma');
@@ -1223,7 +1205,7 @@ exports.changeUserRole = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Invalid user ID.' });
         }
 
-        const validRoles = ['USER', 'VENDOR', 'ADMIN'];
+        const validRoles = ['USER', 'ADMIN'];
         if (!role || !validRoles.includes(role)) {
             return res.status(400).json({
                 success: false,

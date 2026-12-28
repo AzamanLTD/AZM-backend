@@ -1,7 +1,5 @@
 [
   "GET /api/ad-posts/active/:businessProfileId",
-  "GET /api/ads/:id/summary",
-  "GET /api/ads/active",
   "GET /api/bookmarks",
   "GET /api/business-os/audit-log",
   "GET /api/business-os/ewa/summary",
@@ -30,7 +28,6 @@
   "GET /api/marketplace/business/:id/stories",
   "GET /api/marketplace/transit/trips",
   "GET /api/marketplace/transit/trips/:id",
-  "GET /api/p2p/ads",
   "GET /api/proof-of-reserves",
   "GET /api/proof-of-reserves/history",
   "GET /api/proof-of-reserves/verify",

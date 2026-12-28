@@ -441,7 +441,7 @@ describeOrSkip('r273 tranche 1 — authoritative effective-role enforcement (rea
     });
 
     describe('SUPER_ADMIN and the explicit legacy-ADMIN fallback', () => {
-        it('a provisioned SUPER_ADMIN retains full authority (primary-role change allowed)', async () => {
+        it('a SUPER_ADMIN may retire a legacy role but cannot grant vendor or bypass team provisioning', async () => {
             const app = buildApp();
             const member = await mkUser({ role: 'USER' });
             const superAdmin = await mkAssignedAdmin('SUPER_ADMIN');
@@ -450,8 +450,24 @@ describeOrSkip('r273 tranche 1 — authoritative effective-role enforcement (rea
                 .post(`/api/admin/users/${member.id}/role`)
                 .set(asProved(tokenFor(superAdmin, 'ADMIN')))
                 .send({ role: 'VENDOR' });
-            expect(res.status).toBe(200);
-            expect((await prisma.user.findUnique({ where: { id: member.id } })).role).toBe('VENDOR');
+            expect(res.status).toBe(400);
+            expect((await prisma.user.findUnique({ where: { id: member.id } })).role).toBe('USER');
+            const change = await request(app)
+                .post(`/api/admin/users/${member.id}/role`)
+                .set(asProved(tokenFor(superAdmin, 'ADMIN')))
+                .send({ role: 'ADMIN' });
+            expect(change.status).toBe(409);
+            expect(change.body.code).toBe('USE_AZAMAN_TEAM');
+            expect((await prisma.user.findUnique({ where: { id: member.id } })).role).toBe('USER');
+
+            const legacy = await mkUser({ role: 'VENDOR' });
+            const retire = await request(app)
+                .post(`/api/admin/users/${legacy.id}/role`)
+                .set(asProved(tokenFor(superAdmin, 'ADMIN')))
+                .send({ role: 'USER' });
+            expect(retire.status).toBe(200);
+            expect(await prisma.user.findUnique({ where: { id: legacy.id } }))
+                .toMatchObject({ role: 'USER', tokenVersion: legacy.tokenVersion + 1 });
         });
 
         it('an UNASSIGNED legacy ADMIN retains full access — explicit, tested fallback policy (no silent escalation, no lockout)', async () => {
@@ -468,7 +484,7 @@ describeOrSkip('r273 tranche 1 — authoritative effective-role enforcement (rea
             expect(credit.status).toBe(200);
             expect(Number((await prisma.user.findUnique({ where: { id: member.id } })).availableBalance)).toBeCloseTo(110, 8);
 
-            const role = await request(app).post(`/api/admin/users/${member.id}/role`).set(tok).send({ role: 'VENDOR' });
+            const role = await request(app).post(`/api/admin/users/${member.id}/role`).set(tok).send({ role: 'ADMIN' });
             expect(role.status).toBe(200);
         });
     });
