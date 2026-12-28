@@ -4462,6 +4462,13 @@ router.get('/finance/dashboard', requirePermission('finance.view'), wrap(async (
 // GET /api/business-os/finance/takings?date=YYYY-MM-DD&days=1|7 (businessOS/takingsService)
 router.get('/finance/takings', requirePermission('finance.view'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
+    if (req.query.reconcile === '1') {
+        res.set('Cache-Control', 'private, no-store');
+        const takings = await require('../services/businessOS/takingsService').ownerTakings(prisma, {
+            businessProfileId: req.businessProfileId, userId: req.user.id, date: req.query.date, days: req.query.days,
+        });
+        return res.json({ success: true, takings });
+    }
     const { createdAt } = await prisma.businessProfile.findUnique({ where: { id: req.businessProfileId }, select: { createdAt: true } });
     const takings = await require('../services/businessOS/takingsService').getTakings(prisma, {
         businessProfileId: req.businessProfileId, joinedAt: createdAt, date: req.query.date, days: req.query.days,
