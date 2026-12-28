@@ -358,6 +358,27 @@ async function run(db) {
     assert.equal((await as(1,'get','/shop/orders/two')).body.waiting,true);
     await assert.rejects(client(db).$transaction(tx=>shop.approve(tx,4,'biz',revision,true)));
     assert.equal((await db.query('SELECT status FROM "BusinessOrder" WHERE id=\'one\'')).rows[0].status,'AWAITING_PAYMENT');
+    // Model the empty tables produced by Prisma db push in both CI workflows.
+    const { paymentGuardsSql } = require('./ciPaymentGuards');
+    await db.exec(`
+        CREATE SCHEMA ci_guard;
+        SET search_path TO ci_guard;
+        CREATE TABLE "Friendship" (id text PRIMARY KEY, "requesterId" integer, "addresseeId" integer, status text);
+        CREATE TABLE "ExternalPayment" ("friendshipId" text, "creatorId" integer,
+            "requesterId" integer NOT NULL, "addresseeId" integer NOT NULL);
+        CREATE TABLE "BusinessOrder" ("awaitingShop" boolean, "shopAcceptedAt" timestamptz);
+        INSERT INTO "Friendship" VALUES ('pair', 1, 2, 'ACCEPTED');
+    `);
+    await assert.rejects(verifyPaymentParticipants(db), /missing or incomplete/);
+    await db.exec(paymentGuardsSql());
+    await verifyPaymentParticipants(db);
+    const inserted = await db.query(`INSERT INTO "ExternalPayment" ("friendshipId", "creatorId")
+        VALUES ('pair', 1) RETURNING "requesterId", "addresseeId"`);
+    assert.deepEqual(inserted.rows, [{ requesterId: 1, addresseeId: 2 }]);
+    await assert.rejects(db.query(`INSERT INTO "ExternalPayment" ("friendshipId", "creatorId")
+        VALUES ('pair', 3)`), /payment_participants/);
+    await assert.rejects(db.query('INSERT INTO "BusinessOrder" VALUES (true, now())'), /shop_acceptance_state/);
+    await db.exec('RESET search_path');
     delete process.env.ENCRYPTION_KEY;
     await as(2, 'put', '/method').send(method).expect(503);
 }
