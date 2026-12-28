@@ -188,6 +188,33 @@ run('booking a table (real PostgreSQL)', () => {
         expect(mine.body.bookings.map((x) => [x.ref, x.business.name])).toEqual([[b.body.booking.ref, r.profile.businessName]]);
     });
 
+    test('a guest retry recovers the same booking without using another table', async () => {
+        const r = await seedRestaurant();
+        const guest = await seedUser('retry');
+        const send = () => book(r.profile.bizId, '19:00', 2, guest);
+        const pair = await Promise.all([send(), send()]);
+        expect(pair.map(x => x.status)).toEqual([201, 201]);
+        const id = pair[0].body.booking.id;
+        expect(pair[1].body.booking.id).toBe(id);
+        expect((await send()).body.booking.id).toBe(id);
+        expect(await db.tableBooking.count({ where: { businessProfileId: r.profile.id } })).toBe(1);
+        asUser(guest);
+        expect((await request(app).post(`/api/dine-in/bookings/${id}/cancel`).send({})).status).toBe(200);
+        const next = await send();
+        expect(next.status).toBe(201);
+        expect(next.body.booking.id).not.toBe(id);
+    });
+
+    test('a manually selected table must seat the whole party', async () => {
+        const r = await seedRestaurant();
+        asUser(r.host);
+        const saved = await request(app).post('/api/dine-in/bookings/business')
+            .send({ startsAt: AT('19:00'), partySize: 5, guestName: 'Mensah family', tableId: r.t2.id });
+        expect(saved.status).toBe(409);
+        expect(saved.body.code).toBe('TABLE_TOO_SMALL');
+        expect(await db.tableBooking.count({ where: { businessProfileId: r.profile.id } })).toBe(0);
+    });
+
     test('two guests booking the last table at once: exactly one booking', async () => {
         const r = await seedRestaurant();
         const a = await seedUser('a');

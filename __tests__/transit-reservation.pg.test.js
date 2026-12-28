@@ -74,22 +74,22 @@ run('reserve seats and pay the operator (PostgreSQL)', () => {
     beforeEach(async () => { await truncate(); notices.length = 0; }, 20000);
 
     const SEATS = ['1A', '1B', '1C', '1D', '2A', '2B', '2C', '2D'];
-    const makeTrip = async (biz, departInMs = 48 * HOUR) => {
-        const vehicle = await prisma.transitVehicle.create({ data: { businessProfileId: biz.id, type: 'BUS', capacity: 8 } });
+    const makeTrip = async (biz, departInMs = 48 * HOUR, seats = SEATS) => {
+        const vehicle = await prisma.transitVehicle.create({ data: { businessProfileId: biz.id, type: 'BUS', capacity: seats.length } });
         await prisma.transitSeatMap.create({
-            data: { vehicleId: vehicle.id, rows: 2, cols: 4, layout: SEATS.map((s, i) => ({ seatId: s, row: i < 4 ? 1 : 2, col: (i % 4) + 1, type: 'WINDOW' })) },
+            data: { vehicleId: vehicle.id, rows: Math.ceil(seats.length / 4), cols: Math.min(seats.length, 4), layout: seats.map((s, i) => ({ seatId: s, row: i < 4 ? 1 : 2, col: (i % 4) + 1, type: 'WINDOW' })) },
         });
         return prisma.transitTrip.create({
             data: {
                 businessProfileId: biz.id, vehicleId: vehicle.id, routeName: 'Accra - Kumasi', origin: 'Accra', destination: 'Kumasi',
-                departureAt: new Date(Date.now() + departInMs), fareUsdc: 0, fareGhs: '150.00', availableSeats: SEATS.length,
+                departureAt: new Date(Date.now() + departInMs), fareUsdc: 0, fareGhs: '150.00', availableSeats: seats.length,
             },
         });
     };
-    const seed = async (departInMs) => {
+    const seed = async (departInMs, seats) => {
         const { owner, biz } = await seedBusiness(prisma, { owner: { availableBalance: 0 } });
         const ama = await seedUser(prisma, { availableBalance: 0, displayName: 'Ama Owusu', googleId: `g-${owner.id}` });
-        return { owner, biz, ama, trip: await makeTrip(biz, departInMs) };
+        return { owner, biz, ama, trip: await makeTrip(biz, departInMs, seats) };
     };
     const as = (user) => `Bearer ${jwt.sign({ id: user.id, username: user.username, role: 'USER', tokenVersion: 0 }, process.env.JWT_SECRET)}`;
     const reserve = (user, tripId, seatIds, extra = {}, headers = {}) => request(app)
@@ -134,6 +134,24 @@ run('reserve seats and pay the operator (PostgreSQL)', () => {
 
         const mine = await request(app).get('/api/transit/bookings').set('Authorization', as(ama));
         expect(mine.body.bookings[0].payment).toBe('UNPAID');
+    });
+
+    test('two travellers race for the last seat and the winner retries after losing the answer', async () => {
+        const { ama, trip } = await seed(48 * HOUR, ['1A']);
+        const other = await seedUser(prisma, { displayName: 'Esi', googleId: `g-other-${ama.id}` });
+        const attempt = (user) => reserve(user, trip.id, ['1A'], {}, { 'Idempotency-Key': `last-seat-${user.id}` });
+        const guests = [ama, other];
+        const replies = await Promise.all(guests.map(attempt));
+        expect(replies.map(r => r.status).sort()).toEqual([201, 409]);
+        const winner = replies.findIndex(r => r.status === 201);
+        expect(['SEAT_TAKEN', 'TRIP_UNAVAILABLE']).toContain(replies[1 - winner].body.code);
+        const late = await reserve(guests[1 - winner], trip.id, ['1A']);
+        expect([late.status, late.body.code]).toEqual([409, 'SEAT_TAKEN']);
+        const again = await attempt(guests[winner]);
+        expect(again.status).toBe(201);
+        expect(again.body.booking.id).toBe(replies[winner].body.booking.id);
+        expect(await prisma.transitBooking.count({ where: { tripId: trip.id } })).toBe(1);
+        expect((await prisma.transitTrip.findUnique({ where: { id: trip.id } })).availableSeats).toBe(0);
     });
 
     test('V2. the window follows the business setting, the cutoff and a moved departure', async () => {

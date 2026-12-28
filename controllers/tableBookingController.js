@@ -51,7 +51,7 @@ exports.book = handle('book', async (req, res, prisma) => {
         by: { customerId: req.user.id },
     });
     res.status(201).json({ success: true, booking });
-    bookings.tellBooked(req.app, booking);
+    if (!booking.replayed) bookings.tellBooked(req.app, booking);
 });
 
 exports.mine = handle('mine', async (req, res, prisma) => {

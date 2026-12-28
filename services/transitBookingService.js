@@ -201,7 +201,7 @@ const bookSeats = async (prisma, {
         select: { seatId: true }
     });
     if (alreadyBooked.length > 0) {
-        throw new Error(`Seats already booked: ${alreadyBooked.map(s => s.seatId).join(', ')}.`);
+        throw _bookingError('SEAT_TAKEN', `Seats already booked: ${alreadyBooked.map(s => s.seatId).join(', ')}. Choose another seat.`, 409);
     }
 
     // 3b. Seats another passenger is holding while they pay are not for sale
@@ -211,7 +211,7 @@ const bookSeats = async (prisma, {
 
     // 4. Check trip has enough available seats
     if (trip.availableSeats < seatIds.length) {
-        throw new Error(`Only ${trip.availableSeats} seats available, requested ${seatIds.length}.`);
+        throw _bookingError('TRIP_UNAVAILABLE', `Only ${trip.availableSeats} seats available, requested ${seatIds.length}.`, 409);
     }
 
     // 5. Calculate total fare — tier-aware (see _priceSeats). A cedi trip
@@ -499,9 +499,10 @@ const bookSeats = async (prisma, {
             return response;
         });
     } catch (err) {
-        // P2002 = unique constraint violation — seat was raced by another customer
-        if (err.code === 'P2002') {
-            throw new Error('One or more seats were just booked by another customer. Please try again.');
+        // A different unique constraint does not mean the seat was taken.
+        const target = err.meta?.target;
+        if (err.code === 'P2002' && Array.isArray(target) && target.includes('tripId') && target.includes('seatId')) {
+            throw _bookingError('SEAT_TAKEN', 'One or more seats were just booked by another customer. Choose another seat.', 409);
         }
         throw err;
     }
