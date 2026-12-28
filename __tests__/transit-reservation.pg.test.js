@@ -144,9 +144,9 @@ run('reserve seats and pay the operator (PostgreSQL)', () => {
         const replies = await Promise.all(guests.map(attempt));
         expect(replies.map(r => r.status).sort()).toEqual([201, 409]);
         const winner = replies.findIndex(r => r.status === 201);
-        expect(['SEAT_TAKEN', 'TRIP_UNAVAILABLE']).toContain(replies[1 - winner].body.code);
+        expect(['SEATS_TAKEN', 'TRIP_UNAVAILABLE']).toContain(replies[1 - winner].body.code);
         const late = await reserve(guests[1 - winner], trip.id, ['1A']);
-        expect([late.status, late.body.code]).toEqual([409, 'SEAT_TAKEN']);
+        expect([late.status, late.body.code]).toEqual([409, 'SEATS_TAKEN']);
         const again = await attempt(guests[winner]);
         expect(again.status).toBe(201);
         expect(again.body.booking.id).toBe(replies[winner].body.booking.id);

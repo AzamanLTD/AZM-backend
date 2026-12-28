@@ -458,12 +458,13 @@ run('transit booking identity (PostgreSQL)', () => {
             data: { bookingId: directBooking.id, tripId: trip.id, seatId: '1A', passengerName: 'Zo' },
         });
 
-        // The customer's keyed request hits the seat conflict → 400, rolled back.
+        // The customer's keyed request hits the seat conflict → 409, rolled back.
         const conflict = await book({
             user: customer, tripId: trip.id, key: 'key-T9',
             body: { seatIds: ['1A'], passengerNames: ['Ama'], customerNote: null },
         });
-        expect(conflict.statusCode).toBe(400);
+        expect(conflict.statusCode).toBe(409);
+        expect(JSON.parse(conflict.text).code).toBe('SEATS_TAKEN');
 
         // The release is durable BEFORE the response leaves: at the instant the
         // response was serialized the claim was already gone. This is the

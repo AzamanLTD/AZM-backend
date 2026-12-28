@@ -201,7 +201,7 @@ const bookSeats = async (prisma, {
         select: { seatId: true }
     });
     if (alreadyBooked.length > 0) {
-        throw _bookingError('SEAT_TAKEN', `Seats already booked: ${alreadyBooked.map(s => s.seatId).join(', ')}. Choose another seat.`, 409);
+        throw _bookingError('SEATS_TAKEN', `Seats already booked: ${alreadyBooked.map(s => s.seatId).join(', ')}. Choose another seat.`, 409);
     }
 
     // 3b. Seats another passenger is holding while they pay are not for sale
@@ -502,7 +502,7 @@ const bookSeats = async (prisma, {
         // A different unique constraint does not mean the seat was taken.
         const target = err.meta?.target;
         if (err.code === 'P2002' && Array.isArray(target) && target.includes('tripId') && target.includes('seatId')) {
-            throw _bookingError('SEAT_TAKEN', 'One or more seats were just booked by another customer. Choose another seat.', 409);
+            throw _bookingError('SEATS_TAKEN', 'One or more seats were just booked by another customer. Choose another seat.', 409);
         }
         throw err;
     }
