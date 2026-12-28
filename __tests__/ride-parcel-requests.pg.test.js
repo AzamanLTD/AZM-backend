@@ -61,6 +61,29 @@ run('Ride parcel requests through intake (PostgreSQL)', () => {
         expect((await w.get(owner, desk + '?cursor=a&cursor=b')).status).toBe(400);
     });
 
+    test('only the operator and cargo managers hear of new and withdrawn requests, once per change', async () => {
+        const manager = await w.staff(biz, ['transit.cargo.manage']);
+        await w.staff(biz, ['transit.cargo.view']);
+        await w.staff((await w.company('Elsewhere')).biz, ['transit.cargo.manage']);
+        w.notices.length = 0;
+        const [request] = await Promise.all([submit(), submit()]);
+        expect(request.businessProfileId).toBeUndefined();
+        const url = mine + '/' + request.id;
+        expect((await w.delete(sender, url)).status).toBe(200);
+        expect((await w.delete(sender, url)).status).toBe(200);
+        expect(w.notices).toHaveLength(4);
+        for (const title of ['New parcel request', 'Parcel request cancelled']) {
+            const notices = w.notices.filter(n => n.title === title);
+            expect(notices.map(n => n.userId).sort()).toEqual([owner.id, manager.id].sort());
+            for (const notice of notices) {
+                expect(notice.actionPayload).toMatchObject({ businessId: biz.id, opens: 'TRIP', tripId: trip.id });
+                for (const field of ['senderName', 'receiverName', 'senderPhone', 'receiverPhone', 'description']) {
+                    expect(JSON.stringify(notice)).not.toContain(request[field]);
+                }
+            }
+        }
+    });
+
     test('search offers parcel requests only for eligible departures even without a seat', async () => {
         const { search } = require('../services/transitSearchService');
         await w.db.transitTrip.update({ where: { id: trip.id }, data: { availableSeats: 0 } });

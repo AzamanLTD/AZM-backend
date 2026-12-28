@@ -4,6 +4,7 @@
 // when it inspects the package and issues a waybill in cargoService.addParcel.
 const { OPEN_STATUSES, canRequestParcel: open } = require('../transitSearchService');
 const { normalizeE164, hashPhone } = require('../identity/phoneHash');
+const { tellBusiness } = require('../tellBusiness');
 const fail = (statusCode, code, message) => { throw Object.assign(new Error(message), { statusCode, code }); };
 const invalid = () => fail(400, 'INVALID_PARCEL_REQUEST', 'Check the parcel details and recipient phone.');
 const closed = () => fail(409, 'PARCEL_REQUEST_CLOSED', 'This request is no longer open. Refresh the list.');
@@ -15,7 +16,7 @@ function phone(raw) {
     const normalized = typeof raw === 'string' && /^\+?[0-9 ().-]{9,30}$/.test(raw.trim()) && normalizeE164(raw);
     return normalized && /^\+[1-9]\d{8,14}$/.test(normalized) && (!normalized.startsWith('+233') || /^\+233[235]\d{8}$/.test(normalized)) ? normalized : null;
 }
-const tripFields = { origin: true, destination: true, departureAt: true, status: true,
+const tripFields = { origin: true, destination: true, departureAt: true, status: true, businessProfileId: true,
     businessProfile: { select: { isSuspended: true, isPausedByOwner: true, category: true, isVerified: true } },
     vehicle: { select: { isActive: true } } };
 const include = { transitTrip: { select: tripFields } };
@@ -27,9 +28,25 @@ function view(row) {
 }
 async function lockTrip(tx, id) {
     await tx.$queryRawUnsafe('SELECT "id" FROM "TransitTrip" WHERE "id" = $1 FOR UPDATE', id);
-    return tx.transitTrip.findUnique({ where: { id }, select: { ...tripFields, businessProfileId: true } });
+    return tx.transitTrip.findUnique({ where: { id }, select: tripFields });
 }
-async function create(db, userId, body) {
+// Send only after commit. Retries return the original record without a second
+// notice. Staff read personal details only inside the authorised cargo queue.
+async function afterCommit(app, userId, { row, changed }) {
+    if (app && changed) {
+        await tellBusiness(app, {
+            businessProfileId: row.transitTrip.businessProfileId,
+            rights: ['transit.cargo.manage'], except: userId,
+            opens: 'TRIP', ids: { tripId: row.transitTripId },
+            title: row.cancelledAt ? 'Parcel request cancelled' : 'New parcel request',
+            body: row.cancelledAt
+                ? 'The sender withdrew a request before inspection. Check the remaining requests in Cargo.'
+                : 'Open Parcel requests in Cargo and inspect the parcel before accepting it.',
+        });
+    }
+    return view(row);
+}
+async function create(db, userId, body, app) {
     const { size, weightKg, fragile } = body;
     const requestId = text(body.requestId, 36).toLowerCase();
     const receiverPhone = phone(body.receiverPhone);
@@ -38,13 +55,13 @@ async function create(db, userId, body) {
         typeof fragile !== 'boolean') invalid();
     const fields = { size, weightKg, fragile, receiverPhone, transitTripId: text(body.transitTripId, 100),
         description: text(body.description, 300), receiverName: text(body.receiverName, 120) };
-    return db.$transaction(async tx => {
+    const result = await db.$transaction(async tx => {
         // Serialize client retries, including concurrent submissions against different trips.
         await tx.$queryRawUnsafe('SELECT "id" FROM "User" WHERE "id" = $1 FOR UPDATE', userId);
         const prior = await tx.parcelRequest.findUnique({ where: { userId_requestId: { userId, requestId } }, include });
         if (prior) {
             if (Object.keys(fields).some(k => fields[k] !== prior[k])) fail(409, 'REQUEST_ID_CONFLICT', 'These details changed. Start a new request.');
-            return view(prior);
+            return { row: prior, changed: false };
         }
         const user = await tx.user.findUnique({ where: { id: userId }, select: {
             displayName: true, username: true, phoneVerified: true, phoneNumber: true, phoneHash: true, isDeleted: true,
@@ -56,8 +73,10 @@ async function create(db, userId, body) {
         const trip = await lockTrip(tx, fields.transitTripId);
         if (!open(trip)) fail(409, 'TRIP_CLOSED', 'Choose an available departure.');
         const senderName = text(user.displayName?.trim() || user.username, 120);
-        return view(await tx.parcelRequest.create({ data: { userId, requestId, senderName, senderPhone, ...fields }, include }));
+        const row = await tx.parcelRequest.create({ data: { userId, requestId, senderName, senderPhone, ...fields }, include });
+        return { row, changed: true };
     });
+    return afterCommit(app, userId, result);
 }
 // The boundary remains usable after a request is accepted or cancelled.
 // A cursor only narrows the already scoped query and never grants access.
@@ -96,17 +115,18 @@ async function waiting(db, businessProfileId, tripId, cursor) {
             vehicle: { isActive: true } },
     }, 'asc', cursor);
 }
-async function cancel(db, userId, id) {
-    return db.$transaction(async tx => {
+async function cancel(db, userId, id, app) {
+    const result = await db.$transaction(async tx => {
         const row = await tx.parcelRequest.findFirst({ where: { id, userId }, include });
         if (!row) fail(404, 'PARCEL_REQUEST_NOT_FOUND', 'Request not found.');
-        if (row.cancelledAt) return view(row);
+        if (row.cancelledAt) return { row, changed: false };
         if (row.acceptedAt || !open(row.transitTrip)) closed();
         const cancelledAt = new Date();
         const changed = await tx.parcelRequest.updateMany({ where: { id, userId, acceptedAt: null, cancelledAt: null }, data: { cancelledAt } });
         if (!changed.count) closed();
-        return view({ ...row, cancelledAt });
+        return { row: { ...row, cancelledAt }, changed: true };
     });
+    return afterCommit(app, userId, result);
 }
 async function claim(tx, businessProfileId, requestId, data) {
     const id = text(requestId, 100);
