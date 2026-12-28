@@ -10,7 +10,7 @@ every mutation route (POST/PUT/PATCH/DELETE) in `routes/*.js` whose path
 matches a money term, plus an explicit list of value-moving routes whose paths
 carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 
-**Measured population: 172 in-scope routes.**
+**Measured population: 173 in-scope routes.**
 
 | class | count | meaning |
 |---|---|---|
@@ -19,7 +19,7 @@ carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 | CUSTOMER_EXEMPT | 3 | moves value; step-up not required, economic reason recorded |
 | BUSINESS | 17 | KYB-scoped business operator on their own business |
 | OPERATOR | 21 | admin/operator action — separate operator authorisation, never customer step-up |
-| NON_VALUE | 86 | matches a money term, moves no value |
+| NON_VALUE | 87 | matches a money term, moves no value |
 | WEBHOOK | 4 | provider callback; never customer-gated |
 
 `whenStepUpEnforced(...)` is a no-op unless `STEP_UP_ENFORCEMENT=on`.
@@ -148,7 +148,7 @@ separate operator authorisation.
 | `admin POST /withdrawals/:id/reject` | operator/admin action — needs separate operator authorisation, never customer step-up |
 | `admin POST /withdrawals/:id/resolve-review` | operator/admin action — needs separate operator authorisation, never customer step-up |
 
-## 6. Non-value matches (86)
+## 6. Non-value matches (87)
 
 | route | reason |
 |---|---|
@@ -159,6 +159,7 @@ separate operator authorisation.
 | `bills POST /saved-accounts` | saves a bill account record; no funds move |
 | `businessDirectMessage POST /send` | does not move value |
 | `businessOSPos POST /pos/orders/:orderId/undo` | records that a cash sale at the till was taken back by staff who may give refunds; the cash changes hands in the shop, no balance changes |
+| `businessOSRide POST /transit/parcel-requests/:id/decline` | cargo managers decline a pending request before intake without issuing a waybill, charging the sender or moving funds |
 | `businessOS PATCH /catalog/sections/reorder` | does not move value |
 | `businessOS POST /employees/my-ewa-request` | creates an EWA request record; the payout is POST /ewa/withdraw |
 | `businessOS POST /employees/shifts/:shiftId/request-swap` | does not move value |
