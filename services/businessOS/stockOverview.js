@@ -62,25 +62,42 @@ async function stockOverview(prisma, businessProfileId, query) {
               AND i."stockReserved" AND o.status::text IN (${Prisma.join(AWAITING_HANDOVER)})
               AND o."deliveredAt" IS NULL AND o."shopStage" IS DISTINCT FROM 'HANDED_OVER'
             GROUP BY i."productId"
-        ), incoming AS (
-            SELECT i."productId", SUM((i.quantity::numeric - i."receivedQty") * COALESCE(i."unitsPerPack", 1)) AS units,
-                BOOL_AND(i."receivedQty" BETWEEN 0 AND i.quantity AND COALESCE(i."unitsPerPack", 1) > 0) AS valid
+        ), open_lines AS (
+            SELECT i."productId", o.status, o."expectedDate",
+                (i.quantity::numeric - i."receivedQty") * COALESCE(i."unitsPerPack", 1) AS units,
+                i.quantity > 0 AND i."receivedQty" BETWEEN 0 AND i.quantity AND COALESCE(i."unitsPerPack", 1) > 0 AS valid
             FROM "PurchaseOrderItem" i
             JOIN page p ON p.id = i."productId"
             JOIN "PurchaseOrder" o ON o.id = i."purchaseOrderId"
             WHERE o."businessProfileId" = ${businessProfileId} AND o.status IN ('DRAFT', 'SUBMITTED')
-            GROUP BY i."productId"
+        ), incoming AS (
+            -- Keep drafts in the original total, but only submitted deliveries
+            -- can be late. Today is still on time throughout the Ghana day.
+            SELECT "productId", SUM(units) AS units, BOOL_AND(valid) AS valid,
+                SUM(units) FILTER (WHERE status = 'DRAFT') AS draft,
+                SUM(units) FILTER (WHERE status = 'SUBMITTED' AND "expectedDate" IS NULL) AS undated,
+                SUM(units) FILTER (WHERE status = 'SUBMITTED' AND
+                    "expectedDate" < date_trunc('day', CURRENT_TIMESTAMP AT TIME ZONE 'UTC')) AS overdue
+            FROM open_lines GROUP BY "productId"
         )
         SELECT p.*, COALESCE(h.units, 0) AS "reservedQty",
-            CASE WHEN NOT d.valid THEN NULL ELSE COALESCE(d.units, 0) END AS "incomingQty"
+            CASE WHEN NOT d.valid THEN NULL ELSE COALESCE(d.units, 0) END AS "incomingQty",
+            COALESCE(d.draft, 0) AS "draftIncomingQty", COALESCE(d.undated, 0) AS "undatedIncomingQty",
+            COALESCE(d.overdue, 0) AS "overdueIncomingQty"
         FROM page p
         LEFT JOIN held h ON h."productId" = p.id
         LEFT JOIN incoming d ON d."productId" = p.id
         ORDER BY p.name, p.id`;
-    const items = rows.slice(0, take).map(row => ({
-        id: row.id, name: row.name, sku: row.sku, stockQty: units(row.stockQty),
-        reservedQty: units(row.reservedQty), incomingQty: units(row.incomingQty),
-    }));
+    const items = rows.slice(0, take).map(row => {
+        const incomingQty = units(row.incomingQty);
+        return {
+            id: row.id, name: row.name, sku: row.sku, stockQty: units(row.stockQty),
+            reservedQty: units(row.reservedQty), incomingQty,
+            draftIncomingQty: incomingQty === null ? null : units(row.draftIncomingQty),
+            undatedIncomingQty: incomingQty === null ? null : units(row.undatedIncomingQty),
+            overdueIncomingQty: incomingQty === null ? null : units(row.overdueIncomingQty),
+        };
+    });
     const last = items.at(-1);
     const nextCursor = rows.length > take
         ? Buffer.from(JSON.stringify([businessProfileId, search, last.name, last.id])).toString('base64url')

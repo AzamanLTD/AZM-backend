@@ -45,6 +45,20 @@ run('stock looked after from a phone (real PostgreSQL)', () => {
         expect(answer.body.purchaseOrders).toHaveLength(100);
         expect(answer.body.purchaseOrders.some(order => order.id === older.id)).toBe(false);
         expect(answer.body.incomingUnits).toEqual({ [rice.id]: 18 });
+        expect(answer.body.submittedUnits).toEqual({ [rice.id]: 18 });
+
+        const salt = await s.product('Salt');
+        const draft = await s.order([item(rice, 2, { unitsPerPack: 5 }), item(salt, 3)]);
+        await w.db.purchaseOrder.update({ where: { id: draft.id }, data: { status: 'DRAFT' } });
+        const mixed = await w.call(s.owner, 'get', '/retail/purchase-orders');
+        expect(mixed.body.incomingUnits).toEqual({ [rice.id]: 28, [salt.id]: 3 });
+        expect(mixed.body.submittedUnits).toEqual({ [rice.id]: 18, [salt.id]: 0 });
+
+        await w.db.purchaseOrderItem.update({ where: { id: older.items[0].id }, data: { receivedQty: 5 } });
+        const invalid = await w.call(s.owner, 'get', '/retail/purchase-orders');
+        expect(invalid.status).toBe(200);
+        expect(invalid.body).not.toHaveProperty('incomingUnits');
+        expect(invalid.body).not.toHaveProperty('submittedUnits');
     });
 
     test('a short delivery puts on the shelf only what came, and says so in the history', async () => {

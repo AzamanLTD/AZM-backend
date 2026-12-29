@@ -122,13 +122,21 @@ async function purchaseLedger(prisma, businessProfileId) {
     if (purchaseOrders.length < 100) return { purchaseOrders };
     const totals = await prisma.$queryRaw`
         SELECT i."productId", SUM((i.quantity::numeric - i."receivedQty") * COALESCE(i."unitsPerPack", 1)) AS units,
-            BOOL_AND(i."receivedQty" BETWEEN 0 AND i.quantity AND COALESCE(i."unitsPerPack", 1) > 0) AS valid
+            COALESCE(SUM((i.quantity::numeric - i."receivedQty") * COALESCE(i."unitsPerPack", 1))
+                FILTER (WHERE o.status = 'SUBMITTED'), 0) AS submitted,
+            BOOL_AND(i.quantity > 0 AND i."receivedQty" BETWEEN 0 AND i.quantity AND COALESCE(i."unitsPerPack", 1) > 0) AS valid
         FROM "PurchaseOrderItem" i JOIN "PurchaseOrder" o ON o.id = i."purchaseOrderId"
         WHERE o."businessProfileId" = ${businessProfileId} AND o.status IN ('DRAFT', 'SUBMITTED')
             AND i."productId" IS NOT NULL
         GROUP BY i."productId"`;
     if (totals.some(t => !t.valid || !Number.isSafeInteger(Number(t.units)))) return { purchaseOrders };
-    return { purchaseOrders, incomingUnits: Object.fromEntries(totals.map(t => [t.productId, Number(t.units)])) };
+    // Older clients include drafts. Confirmed arrivals use the same keys,
+    // including an explicit zero when a product appears only on drafts.
+    return {
+        purchaseOrders,
+        incomingUnits: Object.fromEntries(totals.map(t => [t.productId, Number(t.units)])),
+        submittedUnits: Object.fromEntries(totals.map(t => [t.productId, Number(t.submitted)])),
+    };
 }
 
 module.exports = { receivePurchaseOrder, listPurchaseOrders, purchaseLedger };
