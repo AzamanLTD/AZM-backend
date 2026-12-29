@@ -6090,6 +6090,7 @@ model Story {
   expiresAt     DateTime
   eventStartsAt DateTime?
   eventEndsAt   DateTime?
+  eventLocation String? @db.VarChar(120)
   boostAzmSpent Decimal  @default(0.0) @db.Decimal(20, 8)
   createdAt     DateTime @default(now())
   // Azaman hid it after a report (services/contentHideService.js): nobody sees it.

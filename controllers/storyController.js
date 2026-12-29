@@ -67,7 +67,7 @@ exports.createStory = async (req, res) => {
         // Public-product validation lives in the service; a bad/private
         // product is a 400, never a server error.
         if (!req.file && req.body && req.body.productId && !req.body.offers) {
-            if (req.body.eventStartsAt !== undefined || req.body.eventEndsAt !== undefined) {
+            if (req.body.eventStartsAt !== undefined || req.body.eventEndsAt !== undefined || req.body.eventLocation !== undefined) {
                 throw new StoryError(400, 'EVENT_FORMAT', 'A personal product share cannot schedule a hotel event.');
             }
             try {

@@ -9,7 +9,12 @@ function utc(value) {
 }
 
 async function forPost(db, body, { linkedBizId, file, offers, audience }) {
-    if (body.eventStartsAt === undefined && body.eventEndsAt === undefined) return null;
+    if (body.eventStartsAt === undefined && body.eventEndsAt === undefined) {
+        if (body.eventLocation !== undefined) {
+            throw new StoryError(400, 'EVENT_FORMAT', 'Only a scheduled Stay event can have a location.');
+        }
+        return null;
+    }
     const eventStartsAt = utc(body.eventStartsAt);
     const eventEndsAt = utc(body.eventEndsAt);
     const now = Date.now();
@@ -21,11 +26,20 @@ async function forPost(db, body, { linkedBizId, file, offers, audience }) {
         !/(^|\s)#event(?=\s|$)/i.test(body.caption) || body.caption.length > 500) {
         throw new StoryError(400, 'EVENT_FORMAT', 'Use a hotel photo or video with #event and no product offers.');
     }
+    let eventLocation;
+    if (body.eventLocation !== undefined) {
+        const value = body.eventLocation;
+        if (typeof value !== 'string' || !value.trim() || value.trim().length > 120 ||
+            /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(value)) {
+            throw new StoryError(400, 'EVENT_LOCATION', 'Enter the event location on one line, up to 120 characters.');
+        }
+        eventLocation = value.trim();
+    }
     const business = await db.businessProfile.findUnique({ where: { id: linkedBizId }, select: { category: true } });
     if (business?.category !== 'HOSPITALITY') {
         throw new StoryError(400, 'EVENT_HOTEL', 'Only Stay venues can schedule events.');
     }
-    return { eventStartsAt, eventEndsAt };
+    return { eventStartsAt, eventEndsAt, ...(eventLocation && { eventLocation }) };
 }
 
 module.exports = { forPost };
