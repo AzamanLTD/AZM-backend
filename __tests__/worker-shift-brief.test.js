@@ -12,12 +12,13 @@ function fixture(category = 'FUEL', rights = []) {
         businessEmployee: { findFirst: jest.fn().mockResolvedValue(employee) },
         shift: { ...count(1), findFirst: jest.fn().mockResolvedValue({ id: input.shiftId }) },
         shiftSwap: count(0),
-        stockCount: count(2), dineInTab: count(2), driverAssignment: count(2), hotelHousekeepingTask: count(2),
+        kitchenOrder: count(2), stockCount: count(2), dineInTab: count(2), driverAssignment: count(2), hotelHousekeepingTask: count(2),
     };
 }
 
 test.each([
     ['FOOD_BEVERAGE', 'restaurant.floor.serve', 'dineInTab', { waiterUserId: 7 }, 'Open tabs'],
+    ['FOOD_BEVERAGE', 'restaurant.kitchen.view', 'kitchenOrder', { employeeId: 'job' }, 'Kitchen tickets'],
     ['RETAIL', 'retail.view', 'stockCount', { createdById: 7 }, 'Stock counts'],
     ['HOSPITALITY', 'hotel.housekeeping.manage', 'hotelHousekeepingTask', { employeeId: 'job' }, 'Room tasks'],
     ['LOGISTICS', 'transit.trips.view', 'driverAssignment', { employeeId: 'job', userId: 7 }, 'Active trips'],
@@ -80,4 +81,32 @@ test('a failed count cannot produce an all-clear', async () => {
     const db = fixture();
     db.shiftSwap.count.mockRejectedValue(new Error('offline'));
     await expect(shiftBrief(db, input)).rejects.toThrow('offline');
+});
+
+test.each([
+    [['restaurant.dinein.manage']],
+    [['restaurant.kitchen.view', 'restaurant.floor.serve']],
+    [['*']],
+])('Eat checks both personal queues for %j and does not count abandoned purchases', async rights => {
+    const db = fixture('FOOD_BEVERAGE', rights);
+    db.dineInTab.count.mockResolvedValue(0);
+    const result = await shiftBrief(db, input, now);
+    expect(result.checked).toEqual(['Pending cover requests', 'Open tabs', 'Kitchen tickets']);
+    expect(result.metrics.slice(2)).toEqual([{ label: 'Open tabs', value: 0 }, { label: 'Kitchen tickets', value: 2 }]);
+    expect(result.items).toEqual([{ text: 'Kitchen tickets: 2' }]);
+    expect(db.kitchenOrder.count).toHaveBeenCalledWith({ where: {
+        employeeId: 'job', businessProfileId: 'east',
+        status: { in: ['NEW', 'PREPARING', 'READY'] },
+        NOT: { businessOrder: { is: { status: { in: ['CANCELLED', 'REFUNDED'] } } } },
+    } });
+});
+
+test('the kitchen read permission and floor assignment permission are independent', async () => {
+    const db = fixture('FOOD_BEVERAGE', ['restaurant.floor.serve']);
+    await shiftBrief(db, input, now);
+    expect(db.kitchenOrder.count).not.toHaveBeenCalled();
+    resolvePermissions.mockResolvedValue(['restaurant.kitchen.view']);
+    db.kitchenOrder.count.mockRejectedValue(new Error('kitchen unavailable'));
+    await expect(shiftBrief(db, input, now)).rejects.toThrow('kitchen unavailable');
+    expect(db.dineInTab.count).toHaveBeenCalledTimes(1);
 });
