@@ -1145,10 +1145,22 @@ router.get('/hotel/housekeeping', requirePermission('hotel.housekeeping.manage')
     res.json({ success: true, board });
 }));
 
-router.post('/hotel/housekeeping/:id/assign', requirePermission('hotel.housekeeping.manage'), wrap(async (req, res) => {
+async function housekeepingTaskOutlet(req) {
+    const task = await getPrisma(req).hotelHousekeepingTask.findFirst({
+        where: { id: req.params.id, businessProfileId: req.businessProfileId },
+        select: { room: { select: { locationId: true } } },
+    });
+    return task?.room?.locationId ?? null;
+}
+
+router.post('/hotel/housekeeping/:id/assign', requirePermission('hotel.housekeeping.manage', {
+    outlet: housekeepingTaskOutlet, useAssignedRights: true,
+}), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const task = await svc.hotelOpsService.assignHousekeepingTask(req.params.id, req.body.employeeId, bpId);
+    const task = await svc.hotelOpsService.assignHousekeepingTask(req.params.id, req.body?.employeeId, bpId, {
+        actorId: req.user.id, locationId: req.access?.outletId, admin: req.businessContext?.isAdminImpersonation === true,
+    });
     res.json({ success: true, task });
 }));
 
@@ -1343,9 +1355,35 @@ router.post('/hotel/housekeeping', requirePermission('hotel.housekeeping.manage'
 }));
 
 
+// Resolve the ticket's actual outlet for existing clients that send only
+// its id. The write must still match the outlet the middleware authorized.
+async function kitchenTicketOutlet(req) {
+    const row = await getPrisma(req).kitchenOrder.findFirst({
+        where: { id: req.params.id, businessProfileId: req.businessProfileId },
+        select: { locationId: true },
+    });
+    return row?.locationId ?? null;
+}
+
+function kitchenReview(req) {
+    const { locationId, expectedEmployeeId, expectedUpdatedAt, expectedStatus } = req.body || {};
+    const authorized = req.access?.outletId;
+    if (authorized !== undefined && locationId !== undefined && locationId !== authorized) {
+        throw Object.assign(new Error('The ticket branch changed. Refresh before trying again.'), {
+            statusCode: 409, code: 'TICKET_CHANGED',
+        });
+    }
+    return {
+        locationId: authorized === undefined ? locationId : authorized,
+        expectedEmployeeId, expectedUpdatedAt, expectedStatus,
+    };
+}
+
 // The board: kitchen staff, and waiters (who confirm PENDING tickets and take
 // READY ones from the pass).
-router.get('/restaurant/kds', requirePermission(['restaurant.kitchen.view', 'restaurant.dinein.manage']), wrap(async (req, res) => {
+router.get('/restaurant/kds', requirePermission(['restaurant.kitchen.view', 'restaurant.dinein.manage'], {
+    outlet: 'query:locationId', useAssignedRights: true,
+}), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const board = await svc.restaurantOpsService.getKDSBoard(bpId, req.query);
@@ -1381,38 +1419,46 @@ router.patch('/restaurant/kds/:id/estimate', requirePermission('restaurant.kitch
     res.json({ success: true, order });
 }));
 
-router.patch('/restaurant/kds/:id/status', requirePermission('restaurant.kitchen.manage'), wrap(async (req, res) => {
+router.patch('/restaurant/kds/:id/status', requirePermission('restaurant.kitchen.manage', {
+    outlet: kitchenTicketOutlet, useAssignedRights: true,
+}), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const order = await svc.restaurantOpsService.updateOrderStatus(req.params.id, req.body.status, bpId);
+    const order = await svc.restaurantOpsService.updateOrderStatus(req.params.id, req.body.status, bpId, kitchenReview(req));
     res.json({ success: true, order });
 }));
 
 // Bump (advance to next status): NEW → PREPARING → READY → SERVED.
 // r32: the pre-read is tenant-scoped — a foreign order id is answered
 // "not found" without ever leaking its state.
-router.post('/restaurant/kds/:id/bump', requirePermission('restaurant.kitchen.manage'), wrap(async (req, res) => {
+router.post('/restaurant/kds/:id/bump', requirePermission('restaurant.kitchen.manage', {
+    outlet: kitchenTicketOutlet, useAssignedRights: true,
+}), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const updated = await svc.restaurantOpsService.bumpOrderStatus(req.params.id, bpId);
+    const updated = await svc.restaurantOpsService.bumpOrderStatus(req.params.id, bpId, kitchenReview(req));
     res.json({ success: true, order: updated });
 }));
 
 // r32: canonical item identifier is `itemId` (a KitchenOrderItem row id) —
 // the contract the live Business Portal already speaks.
-router.patch('/restaurant/kds/:id/item-status', requirePermission('restaurant.kitchen.manage'), wrap(async (req, res) => {
+router.patch('/restaurant/kds/:id/item-status', requirePermission('restaurant.kitchen.manage', {
+    outlet: kitchenTicketOutlet, useAssignedRights: true,
+}), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const order = await svc.restaurantOpsService.updateItemStatus(req.params.id, req.body.itemId, req.body.status, bpId);
+    const order = await svc.restaurantOpsService.updateItemStatus(req.params.id, req.body.itemId, req.body.status, bpId, kitchenReview(req));
     res.json({ success: true, order });
 }));
 
 // r32: canonical chef identifier is `employeeId` (a BusinessEmployee id) —
 // matching the KitchenOrder.employeeId column and the service contract.
-router.post('/restaurant/kds/:id/assign-chef', requirePermission('restaurant.kitchen.manage'), wrap(async (req, res) => {
+router.post('/restaurant/kds/:id/assign-chef', requirePermission('restaurant.kitchen.manage', {
+    outlet: kitchenTicketOutlet, useAssignedRights: true,
+}), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const order = await svc.restaurantOpsService.assignChef(req.params.id, req.body.employeeId, bpId);
+    const order = await svc.restaurantOpsService.assignChef(req.params.id, req.body.employeeId, bpId, kitchenReview(req));
     res.json({ success: true, order });
 }));
 
@@ -1443,7 +1489,11 @@ router.put('/restaurant/kitchen/settings', requirePermission('settings.manage'),
     res.json({ success: true, settings });
 }));
 
-router.post('/restaurant/kitchen/hold', requirePermission('restaurant.kitchen.manage'), wrap(async (req, res) => {
+// Removing a hold can release the queue. Both entry points require the
+// same assigned kitchen permission for that branch or the entire business.
+router.post('/restaurant/kitchen/hold', requirePermission('restaurant.kitchen.manage', {
+    outlet: 'body:locationId', useAssignedRights: true, missingOutletNotFound: true,
+}), wrap(async (req, res) => {
     const bpId = await getBusinessProfileId(req);
     const result = await kitchenRouting.setHold(getPrisma(req), bpId, {
         on: req.body?.on,

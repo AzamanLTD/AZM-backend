@@ -9,6 +9,8 @@ const { Prisma } = require('@prisma/client');
 const logger = require('../../src/config/logger');
 const { notOver, shownStatus } = require('../tableState');
 const { personName } = require('../names/personName');
+const { employeeRights } = require('../access/effectiveRights');
+const { scopeOf } = require('../access/outletScope');
 
 // Serializable-conflict retry policy (shared with the feedback aggregate
 // recompute pattern): concurrent KDS item mutations must converge on ONE
@@ -58,6 +60,36 @@ const KDS_TAB_SELECT = {
 const routing = () => require('./kitchenRoutingService');
 
 const ticketFail = (code, message, statusCode = 400) => Object.assign(new Error(message), { code, statusCode });
+const changedTicket = () => ticketFail('TICKET_CHANGED', 'The ticket changed. Refresh before trying again.', 409);
+
+// The route binds a write to the outlet checked by the permission middleware.
+// An unassigned ticket is not an instruction to match any outlet.
+function ticketKey(id, businessProfileId, review) {
+    if (typeof id !== 'string' || !id.trim()) throw ticketFail('INVALID_INPUT', 'A ticket id is required.');
+    const where = { id, businessProfileId };
+    if (review && review.locationId !== undefined) {
+        const { locationId } = review;
+        if (locationId !== null && (typeof locationId !== 'string' || !locationId.trim() || locationId.length > 64)) {
+            throw ticketFail('INVALID_INPUT', 'Check the ticket branch.');
+        }
+        where.locationId = locationId;
+        if (locationId !== null) where.location = { is: { businessProfileId, isActive: true } };
+    }
+    return where;
+}
+
+function checkTicketReview(order, review) {
+    if (review?.expectedStatus !== undefined && review.expectedStatus !== order.status) {
+        throw changedTicket();
+    }
+    if (review?.expectedEmployeeId !== undefined && review.expectedEmployeeId !== order.employeeId) {
+        throw changedTicket();
+    }
+    if (review?.expectedUpdatedAt !== undefined && order.updatedAt.toISOString() !== review.expectedUpdatedAt) {
+        throw changedTicket();
+    }
+}
+
 
 const MAX_TICKET_MODIFIERS = 20;
 const MAX_MODIFIER_LENGTH = 100;
@@ -535,6 +567,10 @@ class RestaurantOpsService {
         if (!status) where.NOT = { businessOrder: { is: { status: { in: ['CANCELLED', 'REFUNDED'] } } } };
         // One branch's kitchen. A ticket of no branch (a delivery for a business
         // with several) shows in each, so no food is overlooked.
+        if (locationId != null && locationId !== '' &&
+            (typeof locationId !== 'string' || !locationId.trim() || locationId.length > 64)) {
+            throw ticketFail('INVALID_INPUT', 'Check the ticket branch.');
+        }
         if (locationId) where.OR = [{ locationId }, { locationId: null }];
 
         // ?since= (a timestamp) and ?limit= (1..200) trim a long list, mostly
@@ -631,14 +667,13 @@ class RestaurantOpsService {
     // backwards, or unknown values are refused.
     static ORDER_FLOW = ['NEW', 'PREPARING', 'READY', 'SERVED'];
 
-    async updateOrderStatus(orderId, status, businessProfileId) {
+    async updateOrderStatus(orderId, status, businessProfileId, review) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
         const FLOW = RestaurantOpsService.ORDER_FLOW;
         if (!FLOW.includes(status)) throw new Error('Invalid kitchen order status: ' + status);
 
-        const order = await this.prisma.kitchenOrder.findFirst({
-            where: { id: orderId, businessProfileId },
-        });
+        const key = ticketKey(orderId, businessProfileId, review);
+        const order = await this.prisma.kitchenOrder.findFirst({ where: key });
         if (!order) throw new Error('Kitchen order not found.');
         if (order.status === 'PENDING' || order.status === 'HELD') {
             throw ticketFail('TICKET_NOT_IN_KITCHEN', order.status === 'PENDING'
@@ -647,8 +682,15 @@ class RestaurantOpsService {
         }
 
         // Idempotent re-submit of the current status: converge, don't error.
-        if (order.status === status && status === 'READY') await this._orderIsCooked(order);
-        if (order.status === status) return this.prisma.kitchenOrder.findUnique({ where: { id: orderId }, include: { businessOrder: { select: KDS_ORDER_SELECT } } });
+        if (order.status === status) {
+            const same = await this.prisma.kitchenOrder.findUnique({
+                where: { ...key, status }, include: { businessOrder: { select: KDS_ORDER_SELECT } },
+            });
+            if (!same) throw changedTicket();
+            if (status === 'READY') await this._orderIsCooked(same);
+            return same;
+        }
+        checkTicketReview(order, review);
 
         const currentIdx = FLOW.indexOf(order.status);
         const nextIdx = FLOW.indexOf(status);
@@ -664,16 +706,17 @@ class RestaurantOpsService {
         // Conditional on the status read above, so two staff bumping at once
         // move the ticket one step, not two.
         const moved = await this.prisma.kitchenOrder.updateMany({
-            where: { id: orderId, status: order.status },
+            where: { ...key, status: order.status, updatedAt: order.updatedAt, employeeId: order.employeeId },
             data: updates,
         });
         if (moved.count === 0) {
             throw ticketFail('TICKET_CHANGED', 'Someone else has just moved this ticket. Refresh and try again.', 409);
         }
         const updated = await this.prisma.kitchenOrder.findUnique({
-            where: { id: orderId },
+            where: key,
             include: { businessOrder: { select: KDS_ORDER_SELECT_WITH_PHONE } },
         });
+        if (!updated) throw changedTicket();
         await routing().announce(this.prisma, [orderId]);
         if (status === 'READY') await this._orderIsCooked(order);
 
@@ -709,11 +752,11 @@ class RestaurantOpsService {
     // r32: bump (advance one step along the canonical FLOW). The pre-read is
     // tenant-scoped: a foreign order id is refused before any state is
     // observed or mutated. A SERVED order stays SERVED (idempotent).
-    async bumpOrderStatus(orderId, businessProfileId) {
+    async bumpOrderStatus(orderId, businessProfileId, review) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
         const FLOW = RestaurantOpsService.ORDER_FLOW;
         const order = await this.prisma.kitchenOrder.findFirst({
-            where: { id: orderId, businessProfileId },
+            where: ticketKey(orderId, businessProfileId, review),
             select: { id: true, status: true },
         });
         if (!order) throw new Error('Kitchen order not found.');
@@ -723,18 +766,20 @@ class RestaurantOpsService {
                 : 'This ticket is queued while the kitchen is on hold. Release it first.', 409);
         }
         const currentIdx = FLOW.indexOf(order.status);
+        if (review?.expectedStatus !== undefined && review.expectedStatus !== order.status) throw changedTicket();
         const nextStatus = currentIdx >= 0 && currentIdx < FLOW.length - 1 ? FLOW[currentIdx + 1] : order.status;
-        return this.updateOrderStatus(orderId, nextStatus, businessProfileId);
+        return this.updateOrderStatus(orderId, nextStatus, businessProfileId, review);
     }
 
-    async updateItemStatus(orderId, itemId, status, businessProfileId) {
+    async updateItemStatus(orderId, itemId, status, businessProfileId, review) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
         if (!itemId || typeof itemId !== 'string') throw new Error('A kitchen item id is required.');
         const FLOW = RestaurantOpsService.ORDER_FLOW;
         if (!FLOW.includes(status)) throw new Error('Invalid kitchen item status: ' + status);
 
+        const key = ticketKey(orderId, businessProfileId, review);
         const order = await this.prisma.kitchenOrder.findFirst({
-            where: { id: orderId, businessProfileId },
+            where: key,
             select: { id: true, status: true },
         });
         if (!order) throw new Error('Order not found.');
@@ -761,12 +806,26 @@ class RestaurantOpsService {
         // Serializable so concurrent item mutations cannot each observe a
         // partial item set and lose the parent recompute: the last writer
         // always re-reads ALL items and converges the parent status.
+        let result;
         for (let attempt = 0; attempt < SERIALIZABLE_RETRY_LIMIT; attempt += 1) {
             try {
-                return await this.prisma.$transaction(async (tx) => {
-                    if (item.status !== status) {
+                const saved = await this.prisma.$transaction(async (tx) => {
+                    // Retry the decision, not just the write. A waiter may
+                    // have held the ticket or withdrawn a line since the
+                    // first read, or another station may be further along.
+                    const parentNow = await tx.kitchenOrder.findUnique({
+                        where: key, select: { status: true, employeeId: true, updatedAt: true },
+                    });
+                    if (!parentNow || !FLOW.includes(parentNow.status)) throw changedTicket();
+                    const current = await tx.kitchenOrderItem.findFirst({
+                        where: { id: itemId, kitchenOrderId: orderId }, select: { status: true },
+                    });
+                    if (!current) throw changedTicket();
+                    if (current.status !== status) {
+                        checkTicketReview(parentNow, review);
+                        if (current.status !== item.status) throw changedTicket();
                         await tx.kitchenOrderItem.update({
-                            where: { id: itemId },
+                            where: { id: itemId, kitchenOrderId: orderId, status: current.status },
                             data: { status, bumpedAt: status === 'SERVED' ? new Date() : undefined },
                         });
                     }
@@ -788,57 +847,83 @@ class RestaurantOpsService {
                     // The parent may already have advanced past the derived
                     // status (e.g. a chef bumped the whole ticket): only move
                     // it FORWARD, never backwards, and skip equal states.
-                    const parentNow = await tx.kitchenOrder.findUnique({ where: { id: orderId }, select: { status: true } });
-                    const FLOW = RestaurantOpsService.ORDER_FLOW;
                     if (updates.status
                         && FLOW.indexOf(updates.status) > FLOW.indexOf(parentNow.status)) {
-                        await tx.kitchenOrder.update({ where: { id: orderId }, data: updates });
+                        await tx.kitchenOrder.update({ where: { ...key, status: parentNow.status }, data: updates });
                     }
 
-                    return tx.kitchenOrder.findUnique({ where: { id: orderId }, include: { items: true } });
-                }, { isolationLevel: 'Serializable' }).then(async (result) => {
-                    await routing().announce(this.prisma, [orderId]);
-                    if (['READY', 'SERVED'].includes(result?.status)) await this._orderIsCooked(result);
-                    return result;
-                });
+                    return tx.kitchenOrder.findUnique({ where: key, include: { items: true } });
+                }, { isolationLevel: 'Serializable' });
+                result = saved;
+                break;
             } catch (error) {
-                if (!isSerializableConflict(error) || attempt === SERIALIZABLE_RETRY_LIMIT - 1) {
-                    throw error;
-                }
+                if (error.code === 'P2025') throw changedTicket();
+                if (!isSerializableConflict(error)) throw error;
+                if (attempt === SERIALIZABLE_RETRY_LIMIT - 1) throw changedTicket();
                 await waitForRetry(attempt);
             }
         }
-        throw new Error('Kitchen item update failed after retries.');
+        if (!result) throw changedTicket();
+        await routing().announce(this.prisma, [orderId]);
+        if (['READY', 'SERVED'].includes(result.status)) await this._orderIsCooked(result);
+        return result;
     }
 
-    async assignChef(orderId, employeeId, businessProfileId) {
+    async assignChef(orderId, employeeId, businessProfileId, review) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
-        const employee = await this.prisma.businessEmployee.findFirst({
-            where: { id: employeeId, businessProfileId },
-        });
-        if (!employee) throw new Error('Employee not found.');
-        if (employee.role !== 'CHEF' && employee.role !== 'MANAGER') {
-            throw new Error('Only chefs or managers can be assigned to orders.');
+        if (typeof employeeId !== 'string' || !employeeId.trim()) {
+            throw ticketFail('INVALID_INPUT', 'An employee id is required.');
         }
-
-        const order = await this.prisma.kitchenOrder.findFirst({
-            where: { id: orderId, businessProfileId },
-            select: { id: true, status: true, startedAt: true },
-        });
-        if (!order) throw new Error('Kitchen order not found.');
-
-        // Assigning a chef starts a NEW ticket (NEW -> PREPARING). It used to
-        // set PREPARING whatever the status, so assigning a chef to a READY,
-        // SERVED or CANCELLED ticket sent it back to the kitchen.
-        const data = { employeeId };
-        if (order.status === 'NEW') {
-            data.status = 'PREPARING';
-            if (!order.startedAt) data.startedAt = new Date();
+        const key = ticketKey(orderId, businessProfileId, review);
+        let updated;
+        try {
+            updated = await this.prisma.$transaction(async (tx) => {
+                const employee = await tx.businessEmployee.findFirst({
+                    where: { id: employeeId, businessProfileId, status: 'ACTIVE' },
+                    select: {
+                        id: true, role: true, businessProfileId: true, permissions: true,
+                        roleAssignments: { include: { role: true } },
+                    },
+                });
+                if (!employee) throw new Error('Employee not found.');
+                if (employee.role !== 'CHEF' && employee.role !== 'MANAGER') {
+                    throw new Error('Only chefs or managers can be assigned to orders.');
+                }
+                const order = await tx.kitchenOrder.findFirst({
+                    where: key,
+                    select: { id: true, status: true, startedAt: true, locationId: true, employeeId: true, updatedAt: true },
+                });
+                if (!order) throw new Error('Kitchen order not found.');
+                if (order.status === 'PENDING' || order.status === 'HELD') {
+                    throw ticketFail('TICKET_NOT_IN_KITCHEN', 'Confirm or release this ticket before assigning a chef.', 409);
+                }
+                if (employee.roleAssignments?.length) {
+                    const rights = employeeRights(employee);
+                    if (rights.source !== 'assignments' || !scopeOf(rights).can('restaurant.kitchen.manage', order.locationId)) {
+                        throw ticketFail('CHEF_NOT_AT_OUTLET', 'Choose a chef who works at this kitchen.', 403);
+                    }
+                }
+                checkTicketReview(order, review);
+                // Only assigning a NEW ticket starts cooking. Historical
+                // reassignment preserves every timing field and status.
+                const data = { employeeId };
+                if (order.status === 'NEW') {
+                    data.status = 'PREPARING';
+                    if (!order.startedAt) data.startedAt = new Date();
+                }
+                return tx.kitchenOrder.update({
+                    where: {
+                        ...key, status: order.status, locationId: order.locationId,
+                        employeeId: order.employeeId, updatedAt: order.updatedAt,
+                    },
+                    data,
+                });
+            }, { isolationLevel: 'Serializable' });
+        } catch (error) {
+            // Never replay an assignment against a newly advanced ticket.
+            if (error.code === 'P2025' || isSerializableConflict(error)) throw changedTicket();
+            throw error;
         }
-        const updated = await this.prisma.kitchenOrder.update({
-            where: { id: orderId },
-            data,
-        });
         await routing().announce(this.prisma, [orderId]);
         return updated;
     }

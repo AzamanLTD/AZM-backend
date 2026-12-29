@@ -390,6 +390,9 @@ function requirePermission(key, options = {}) {
                             select: { id: true },
                         });
                         // Unknown and another business's look the same.
+                        if (!outlet && options.missingOutletNotFound === true) {
+                            return res.status(404).json({ success: false, code: 'OUTLET_NOT_FOUND', message: 'That outlet is not available. Nothing was changed.' });
+                        }
                         if (!outlet) return res.status(403).json({ success: false, code: 'OUTLET_FORBIDDEN', message: 'That outlet is not available to you. Nothing was changed.' });
                     } else if (options.outlet !== 'optional' && options.outlet !== 'business' && scope.limited) {
                         return res.status(400).json({ success: false, code: 'OUTLET_REQUIRED', message: 'Say which outlet this is for.' });

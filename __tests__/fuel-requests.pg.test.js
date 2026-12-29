@@ -231,6 +231,73 @@ run('station amount requests (PostgreSQL)', () => {
         expect(notifyStaff).not.toHaveBeenCalled();
     });
 
+    test('a sold-out report after submission blocks acknowledgement and leaves cancellation available', async () => {
+        const { person } = await attendant(north);
+        const request = saved(await ask());
+        expect((await mark(north, 'PETROL', false)).status).toBe(200);
+        for (const who of [owner, person]) {
+            const blocked = await acknowledge(request, who);
+            expect(blocked.status).toBe(409);
+            expect(blocked.body).toMatchObject({ success: false, code: 'GRADE_FINISHED' });
+        }
+        expect(await current()).toEqual(request);
+        expect(await record(request)).toMatchObject({ acknowledgedAt: null, acknowledgedBy: null });
+        expect(saved(await cancel(request)).status).toBe('CANCELLED');
+        expect((await acknowledge(request)).body.code).toBe('REQUEST_CHANGED');
+        expect(notifyCustomer).not.toHaveBeenCalled();
+    });
+
+    test('a sale of another grade or a different station does not block this request', async () => {
+        const request = saved(await ask());
+        expect((await mark(south, 'PETROL', false)).status).toBe(200);
+        expect((await mark(north, 'DIESEL', false)).status).toBe(200);
+        expect(saved(await acknowledge(request)).status).toBe('ACKNOWLEDGED');
+        expect(notifyCustomer).toHaveBeenCalledTimes(1);
+    });
+
+    test('a stale sold-out report is unknown and a fresh restock reopens a pending request', async () => {
+        for (const restock of [false, true]) {
+            const request = saved(await ask());
+            expect((await mark(north, 'PETROL', false)).status).toBe(200);
+            expect((await acknowledge(request)).body.code).toBe('GRADE_FINISHED');
+            if (restock) {
+                expect((await mark(north, 'PETROL', true)).status).toBe(200);
+            } else {
+                await w.db.fuelBoardEntry.update({
+                    where: { locationId_grade: { locationId: north.id, grade: 'PETROL' } },
+                    data: { saidAt: new Date(Date.now() - 13 * 3600000) },
+                });
+            }
+            expect(saved(await acknowledge(request)).status).toBe('ACKNOWLEDGED');
+        }
+        expect(notifyCustomer).toHaveBeenCalledTimes(2);
+    });
+
+    test('a paused or inactive station cannot acknowledge an existing request', async () => {
+        const request = saved(await ask());
+        await w.db.businessProfile.update({ where: { id: biz.id }, data: { isPausedByOwner: true } });
+        expect((await acknowledge(request)).status).toBe(404);
+        await w.db.businessProfile.update({ where: { id: biz.id }, data: { isPausedByOwner: false } });
+        await w.db.businessLocation.update({ where: { id: north.id }, data: { isActive: false } });
+        expect((await acknowledge(request)).status).toBe(404);
+        expect((await acknowledge(request, owner, south)).status).toBe(404);
+        expect(saved(await cancel(request)).status).toBe('CANCELLED');
+        expect(notifyCustomer).not.toHaveBeenCalled();
+    });
+
+    test('concurrent same-attendant confirmations and later sold-out replays return one receipt and one notice', async () => {
+        const { person } = await attendant(north);
+        const request = saved(await ask());
+        const [first, second] = await Promise.all([acknowledge(request, person), acknowledge(request, person)]);
+        const receipt = saved(first);
+        expect(saved(second)).toEqual(receipt);
+        expect(receipt.status).toBe('ACKNOWLEDGED');
+        expect((await mark(north, 'PETROL', false)).status).toBe(200);
+        expect(saved(await acknowledge(request, person))).toEqual(receipt);
+        expect((await acknowledge(request, owner)).body.code).toBe('REQUEST_CHANGED');
+        expect(notifyCustomer).toHaveBeenCalledTimes(1);
+    });
+
     test('every accepted fuel grade preserves the exact upper amount boundary', async () => {
         for (const grade of ['PETROL', 'PREMIUM', 'DIESEL', 'LPG']) {
             expect((await mark(north, grade, true)).status).toBe(200);

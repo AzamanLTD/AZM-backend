@@ -26,6 +26,7 @@ const { seal, read } = require('../externalPaymentStore');
 const { parseCediAmount, isSent } = require('../cediAmount');
 const { tellPerson } = require('../tellBusiness');
 const { NOT_LEFT, TRIP_OVER, refusal, saidTime } = require('./rideTrips');
+const { normalizePermissions } = require('../../config/permissionTemplates');
 
 const NEXT = Object.freeze({
     PENDING: ['LOADED', 'RETURNED', 'LOST'],
@@ -86,6 +87,59 @@ async function held(tx, { businessProfileId, parcelId }) {
     const parcel = await tx.cargoParcel.findFirst({ where: { id: String(parcelId), businessProfileId } });
     if (!parcel) throw missing();
     return parcel;
+}
+
+const changedParcel = () => refusal(409, 'PARCEL_CHANGED', 'The waybill has changed. Open the parcel again before continuing.');
+
+// The route authenticated the caller, but waiting for the parcel can outlast
+// their shift or permission. Hold the current authority through the write.
+async function holdDeskAccess(tx, { businessProfileId, actor, context }) {
+    const denied = () => refusal(403, 'CARGO_ACCESS_CHANGED', 'Your cargo access has changed. Reopen your workplace.');
+    if (!actor?.id || (context && context.businessProfileId !== businessProfileId)) throw denied();
+    const [business] = await tx.$queryRaw`
+        SELECT "userId", "isTesting", "isSuspended" FROM "BusinessProfile" WHERE id = ${businessProfileId} FOR SHARE`;
+    if (!business || business.isSuspended) throw denied();
+    if (context?.isAdminImpersonation) {
+        const { authorizeAdminImpersonation } = require('../../middleware/requirePermission');
+        const decision = await authorizeAdminImpersonation(tx, actor, 'PATCH', { isTestingBusiness: business.isTesting });
+        if (actor.role !== 'ADMIN' || !decision.ok) throw denied();
+    } else if (business.userId !== actor.id) {
+        if (context?.isBusinessOwner) throw denied();
+        const [employee] = await tx.$queryRaw`
+            SELECT permissions FROM "BusinessEmployee" WHERE "businessProfileId" = ${businessProfileId}
+            AND "userId" = ${actor.id} AND status = 'ACTIVE' FOR SHARE`;
+        const permissions = normalizePermissions(employee?.permissions || []);
+        if (!permissions.includes('*') && !permissions.includes('transit.cargo.manage')) throw denied();
+    }
+}
+
+async function heldForDesk(tx, input) {
+    const parcel = await held(tx, input);
+    await holdDeskAccess(tx, input);
+    return parcel;
+}
+
+// Older clients send neither field. A reviewed waybill must supply both.
+// A repeated, already committed result may have advanced updatedAt, but
+// must still match the reviewed trip, operator and delivery evidence.
+function checkReview(parcel, { expectedTripId, expectedUpdatedAt }, replay = false) {
+    if (expectedTripId === undefined && expectedUpdatedAt === undefined) return;
+    const date = new Date(typeof expectedUpdatedAt === 'string' ? expectedUpdatedAt : NaN);
+    if (typeof expectedTripId !== 'string' || !expectedTripId.trim() ||
+        !Number.isFinite(+date) || date.toISOString() !== expectedUpdatedAt) {
+        throw refusal(400, 'PARCEL_VERSION_INVALID', 'Open the parcel to check its trip and last change.');
+    }
+    if (expectedTripId !== parcel.transitTripId || (!replay && +date !== +parcel.updatedAt)) throw changedParcel();
+}
+
+async function deliveryReplay(tx, parcel, actor, method) {
+    if (!parcel.deliveredAt) throw changedParcel();
+    const events = await tx.cargoParcelEvent.findMany({
+        where: { parcelId: parcel.id, step: 'DELIVERED', status: 'DELIVERED', tripId: parcel.transitTripId, at: parcel.deliveredAt },
+        take: 2,
+    });
+    if (events.length !== 1 || events[0].actorId !== actor.id || events[0].note !== HANDOVER_NOTES[method]) throw changedParcel();
+    return { parcel, changed: false };
 }
 
 async function accountOf(db, phone) {
@@ -182,11 +236,22 @@ const outOfOrder = (parcel) => refusal(409, 'PARCEL_STEP', `This parcel is ${SAI
  * One step. The same step again changes nothing (`changed` false). Handing
  * over this way is without the code, and the history says so.
  */
-async function setStatus(prisma, { businessProfileId, parcelId, status, reason, actor }) {
+async function setStatus(prisma, input) {
+    const { status, reason, actor, body = {} } = input;
     if (!Object.hasOwn(NEXT, String(status))) throw refusal(400, 'STATUS_INVALID', 'Invalid status');
     return prisma.$transaction(async (tx) => {
-        const parcel = await held(tx, { businessProfileId, parcelId });
-        if (parcel.status === status) return { parcel, changed: false };
+        const parcel = await heldForDesk(tx, input);
+        checkReview(parcel, body, parcel.status === status);
+        if (parcel.status === status) {
+            if (status === 'DELIVERED') return deliveryReplay(tx, parcel, actor, 'WITHOUT_CODE');
+            if (body.expectedUpdatedAt !== undefined && +new Date(body.expectedUpdatedAt) !== +parcel.updatedAt) {
+                const last = await tx.cargoParcelEvent.findFirst({ where: { parcelId: parcel.id }, orderBy: { at: 'desc' } });
+                const stepName = status === 'PENDING' ? 'UNLOADED' : status;
+                if (last?.step !== stepName || last.actorId !== actor.id || last.tripId !== parcel.transitTripId ||
+                    (['RETURNED', 'LOST'].includes(status) && last.note !== reasonOf(reason))) throw changedParcel();
+            }
+            return { parcel, changed: false };
+        }
         if (!NEXT[parcel.status].includes(status)) throw outOfOrder(parcel);
         const said = ['RETURNED', 'LOST'].includes(status) ? reasonOf(reason)
             : status === 'DELIVERED' ? HANDOVER_NOTES.WITHOUT_CODE : null;
@@ -196,11 +261,16 @@ async function setStatus(prisma, { businessProfileId, parcelId, status, reason, 
 }
 
 /** The receiver says the code. Wrong codes are counted; five block it until a new one is made. */
-async function handOver(prisma, { businessProfileId, parcelId, code, actor }) {
+async function handOver(prisma, input) {
+    const { code, actor, body = {} } = input;
     const typed = String(code ?? '').replace(/\D/g, '');
     const out = await prisma.$transaction(async (tx) => {
-        const parcel = await held(tx, { businessProfileId, parcelId });
-        if (parcel.status === 'DELIVERED') return { parcel, changed: false };
+        const parcel = await heldForDesk(tx, input);
+        checkReview(parcel, body, parcel.status === 'DELIVERED');
+        if (parcel.status === 'DELIVERED') {
+            if (typed !== reads(parcel)) throw changedParcel();
+            return deliveryReplay(tx, parcel, actor, 'CODE');
+        }
         if (!NEXT[parcel.status].includes('DELIVERED')) throw outOfOrder(parcel);
         const right = reads(parcel);
         if (!right) throw refusal(409, 'NO_CODE', 'This parcel has no code. Make one, or hand it over without.');
@@ -217,30 +287,44 @@ async function handOver(prisma, { businessProfileId, parcelId, code, actor }) {
 }
 
 /** A new code (the receiver lost it, or it was blocked). An older parcel also gets its number. */
-async function renewCode(prisma, { businessProfileId, parcelId, actor }) {
-    const code = newCode();
-    const parcel = await prisma.$transaction(async (tx) => {
-        const row = await held(tx, { businessProfileId, parcelId });
+async function renewCode(prisma, input) {
+    const { actor, body = {} } = input;
+    return prisma.$transaction(async (tx) => {
+        const row = await heldForDesk(tx, input);
+        checkReview(row, body);
         if (CLOSED.includes(row.status)) throw outOfOrder(row);
+        // Do not invalidate the receiver's new code on a lost-response retry.
+        // A new review is necessary even if two writes share a millisecond.
+        const previous = reads(row);
+        let code = newCode();
+        while (code === previous) code = newCode();
         const saved = await tx.cargoParcel.update({
             where: { id: row.id }, include: { transitTrip: TRIP },
-            data: { handoverSealed: seal({ code }), handoverTries: 0, ...(row.waybillNumber ? {} : { waybillNumber: newWaybill() }) },
+            data: {
+                handoverSealed: seal({ code }), handoverTries: 0,
+                updatedAt: new Date(Math.max(Date.now(), +row.updatedAt + 1)),
+                ...(row.waybillNumber ? {} : { waybillNumber: newWaybill() }),
+            },
         });
         await note(tx, saved, { step: 'NEW_CODE', actor });
-        return saved;
+        return { parcel: saved, handoverCode: code };
     });
-    return { parcel, handoverCode: code };
 }
 
 /** A photo of the handover, as older pages send it: on the way becomes handed over. */
-async function attachProof(prisma, { businessProfileId, parcelId, url, actor }) {
+async function attachProof(prisma, input) {
+    const { url, actor, body = {} } = input;
     if (typeof url !== 'string' || url.length > 2048 || !/^https?:\/\/\S+$/i.test(url)) throw refusal(400, 'PROOF_INVALID', 'Add the photo of the handover.');
     return prisma.$transaction(async (tx) => {
-        const parcel = await held(tx, { businessProfileId, parcelId });
-        if (parcel.status === 'IN_TRANSIT') {
-            return { parcel: await step(tx, parcel, { status: 'DELIVERED', actor, text: HANDOVER_NOTES.PROOF_LINK, extra: { proofOfDeliveryUrl: url } }), changed: true };
+        const parcel = await heldForDesk(tx, input);
+        checkReview(parcel, body, parcel.status === 'DELIVERED');
+        if (parcel.status === 'DELIVERED') {
+            if (url !== parcel.proofOfDeliveryUrl) throw changedParcel();
+            return deliveryReplay(tx, parcel, actor, 'PROOF_LINK');
         }
-        return { parcel: await tx.cargoParcel.update({ where: { id: parcel.id }, data: { proofOfDeliveryUrl: url }, include: { transitTrip: TRIP } }), changed: false };
+        if (parcel.status !== 'IN_TRANSIT') throw outOfOrder(parcel);
+        if (parcel.proofOfDeliveryUrl && parcel.proofOfDeliveryUrl !== url) throw changedParcel();
+        return { parcel: await step(tx, parcel, { status: 'DELIVERED', actor, text: HANDOVER_NOTES.PROOF_LINK, extra: { proofOfDeliveryUrl: url } }), changed: true };
     });
 }
 
@@ -293,19 +377,56 @@ async function transferParcel(prisma, { businessProfileId, parcelId, body, actor
     });
 }
 
+// Validate the complete selection, including the receiving trip. Never let
+// a malformed or partial review silently turn into a legacy move.
+function moveReview(ids, body, parcelIds) {
+    const { expectedParcels, expectedDepartureAt, origin, destination } = body;
+    if ([expectedParcels, expectedDepartureAt, origin, destination, body.expectedTripId, body.expectedUpdatedAt]
+        .every(value => value === undefined)) return null;
+    const invalid = () => refusal(400, 'PARCEL_VERSION_INVALID', 'Check each waybill and the onward departure again.');
+    const date = new Date(typeof expectedDepartureAt === 'string' ? expectedDepartureAt : NaN);
+    if (!Array.isArray(expectedParcels) || expectedParcels.length !== ids.length ||
+        parcelIds.length !== ids.length || parcelIds.some(id => typeof id !== 'string' || !id.trim()) ||
+        !terminal(origin) || !terminal(destination) || !Number.isFinite(+date) || date.toISOString() !== expectedDepartureAt ||
+        body.expectedTripId !== undefined || body.expectedUpdatedAt !== undefined) throw invalid();
+    const reviews = new Map();
+    for (const review of expectedParcels) {
+        if (!ids.includes(review?.id) || reviews.has(review.id) ||
+            review.expectedTripId === undefined || review.expectedUpdatedAt === undefined) throw invalid();
+        reviews.set(review.id, review);
+    }
+    return reviews;
+}
+
 /** Parcels to another trip that has not left. All of them or none. They wait to be loaded there. */
-async function moveParcels(prisma, { businessProfileId, parcelIds, tripId, actor }) {
+async function moveParcels(prisma, input) {
+    const { businessProfileId, parcelIds, tripId, actor, body = {} } = input;
     const ids = Array.isArray(parcelIds) ? [...new Set(parcelIds.map(String))] : [];
     if (!ids.length || ids.length > MAX_MOVE) throw refusal(400, 'PARCELS_REQUIRED', `Choose 1 to ${MAX_MOVE} parcels.`);
+    const reviews = moveReview(ids, body, parcelIds);
     return prisma.$transaction(async (tx) => {
         const own = { id: String(tripId || ''), businessProfileId };
         await tx.$queryRawUnsafe('SELECT "id" FROM "TransitTrip" WHERE "id" = $1 AND "businessProfileId" = $2 FOR UPDATE', own.id, businessProfileId);
         const trip = await tx.transitTrip.findFirst({ where: own, ...TRIP });
         if (!trip) throw refusal(404, 'TRIP_NOT_FOUND', 'Trip not found');
+        if (reviews && (trip.departureAt.toISOString() !== body.expectedDepartureAt ||
+            terminal(trip.origin) !== terminal(body.origin) || terminal(trip.destination) !== terminal(body.destination))) {
+            throw refusal(409, 'TRIP_CHANGED', 'The receiving trip changed. Check the departure before moving parcels.');
+        }
         if (hasLeft(trip)) throw refusal(409, 'TRIP_CLOSED', 'This trip has left or was cancelled. Choose another one.');
+        // Keep one deterministic lock order for overlapping selections and
+        // avoid two database reads per parcel on a full manifest.
+        const selection = await tx.$queryRaw`
+            SELECT id, status::text, "transitTripId", "updatedAt" FROM "CargoParcel"
+            WHERE "businessProfileId" = ${businessProfileId} AND id IN (${Prisma.join(ids)})
+            ORDER BY id FOR UPDATE`;
+        if (selection.length !== ids.length) throw missing();
+        await holdDeskAccess(tx, input);
+        if (reviews) {
+            for (const parcel of selection) checkReview(parcel, reviews.get(parcel.id));
+        }
         const moved = [];
-        for (const id of ids.sort()) {
-            const parcel = await held(tx, { businessProfileId, parcelId: id });
+        for (const parcel of selection) {
             if (parcel.transitTripId === trip.id) continue;
             if (!['PENDING', 'LOADED', 'IN_TRANSIT'].includes(parcel.status)) throw outOfOrder(parcel);
             if (parcel.status === 'IN_TRANSIT' && await tx.cargoParcelEvent.findFirst({
@@ -498,13 +619,14 @@ const reviewRecord = (row, events, actor) => {
     };
 };
 
-async function reviewHandover(prisma, { businessProfileId, parcelId, actor, body }) {
+async function reviewHandover(prisma, input) {
+    const { actor, body } = input;
     const { deliveryId, version, decision } = body;
     if (!['CHECKED', 'FOLLOW_UP'].includes(decision) || typeof version !== 'string' || typeof deliveryId !== 'string') {
         throw refusal(400, 'REVIEW_REQUIRED', 'Choose a handover record and a review outcome.');
     }
     return prisma.$transaction(async tx => {
-        const parcel = await held(tx, { businessProfileId, parcelId });
+        const parcel = await heldForDesk(tx, input);
         const events = await tx.cargoParcelEvent.findMany({ where: { parcelId: parcel.id } });
         const review = reviewRecord(parcel, events, actor);
         const stale = () => refusal(409, 'REVIEW_CHANGED', 'Refresh the parcel to see its current handover record.');

@@ -6,6 +6,9 @@
 // =============================================================================
 
 const { EMPLOYEE_PEER_SELECT } = require('./employeeFields');
+const { withTaskRoom } = require('../housekeepingWrite');
+const { employeeRights } = require('../access/effectiveRights');
+const { scopeOf, resolveOutletScope } = require('../access/outletScope');
 const roomAvailability = require('../hotelRoomAvailability');
 const hotelRooms = require('../hotelRooms');
 const hotelRates = require('../hotelRates');
@@ -223,41 +226,75 @@ class HotelOpsService {
         return task;
     }
 
-    async assignHousekeepingTask(taskId, employeeId, businessProfileId) {
+    async assignHousekeepingTask(taskId, employeeId, businessProfileId, access = null) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
-        const employee = await this.prisma.businessEmployee.findFirst({
-            where: { id: employeeId, businessProfileId },
-        });
-        if (!employee) throw new Error('Employee not found.');
-        if (employee.role !== 'HOUSEKEEPER' && employee.role !== 'MANAGER' && employee.role !== 'SUPERVISOR') {
-            throw new Error('Only housekeepers, supervisors, or managers can be assigned.');
-        }
-
-        const task = await this.prisma.hotelHousekeepingTask.findFirst({
-            where: { id: taskId, businessProfileId },
-            select: { id: true },
-        });
-        if (!task) throw new Error('Task not found.');
-
-        return this.prisma.hotelHousekeepingTask.update({
-            where: { id: taskId },
-            data: {
-                employeeId: employeeId,
-                userId: employee.userId,
-                status: 'IN_PROGRESS',
-                startedAt: new Date(),
-            },
+        if (typeof employeeId !== 'string' || !employeeId.trim()) throw refusal(400, 'EMPLOYEE_REQUIRED', 'Choose an employee.');
+        const changed = () => refusal(409, 'HOUSEKEEPING_CHANGED', 'The task changed. Refresh your rooms.');
+        return withTaskRoom(this.prisma, taskId, businessProfileId, async tx => {
+            if (typeof tx.$queryRaw === 'function') {
+                await tx.$queryRaw`
+                    SELECT id FROM "BusinessEmployee" WHERE "businessProfileId" = ${businessProfileId}
+                    AND (id = ${employeeId} OR "userId" = ${access?.actorId ?? null}) ORDER BY id FOR SHARE`;
+            }
+            const employee = await tx.businessEmployee.findFirst({
+                where: { id: employeeId, businessProfileId, status: 'ACTIVE' },
+                select: {
+                    id: true, userId: true, role: true, businessProfileId: true, permissions: true,
+                    roleAssignments: { include: { role: true } },
+                },
+            });
+            if (!employee) throw refusal(404, 'EMPLOYEE_NOT_FOUND', 'Employee not found.');
+            if (!['HOUSEKEEPER', 'MANAGER', 'SUPERVISOR'].includes(employee.role)) {
+                throw refusal(400, 'HOUSEKEEPER_REQUIRED', 'Only housekeepers, supervisors, or managers can be assigned.');
+            }
+            const where = { id: taskId, businessProfileId };
+            const task = await tx.hotelHousekeepingTask.findFirst({
+                where, include: { room: { select: { locationId: true, location: { select: { businessProfileId: true, isActive: true } } } } },
+            });
+            if (!task) throw refusal(404, 'TASK_NOT_FOUND', 'Task not found.');
+            if (!['PENDING', 'IN_PROGRESS'].includes(task.status)) throw changed();
+            const outlet = task.room?.locationId ?? null;
+            if (access?.locationId !== undefined && access.locationId !== outlet) throw changed();
+            if (outlet && (task.room.location?.businessProfileId !== businessProfileId || !task.room.location.isActive)) throw changed();
+            // The /mine, /take and /done routes use the same work right.
+            // Being eligible for inspection alone does not let someone clean.
+            const right = 'hotel.housekeeping.manage';
+            if (access && !access.admin) {
+                const owner = await tx.businessProfile.findFirst({ where: { id: businessProfileId, userId: access.actorId }, select: { id: true } });
+                const scope = await resolveOutletScope(tx, { businessProfileId, userId: access.actorId, isOwner: Boolean(owner) });
+                if (!scope.can(right, outlet)) throw refusal(403, 'OUTLET_FORBIDDEN', 'You cannot assign work at this hotel.');
+            }
+            if (!scopeOf(employeeRights(employee)).can(right, outlet)) {
+                throw refusal(403, 'HOUSEKEEPER_NOT_AT_OUTLET', 'Choose someone who can clean rooms at this hotel.');
+            }
+            if (task.status === 'IN_PROGRESS' && task.employeeId === employeeId && task.userId === employee.userId) {
+                const { room, ...current } = task;
+                void room;
+                return current;
+            }
+            const at = new Date();
+            const write = await tx.hotelHousekeepingTask.updateMany({
+                where: { ...where, status: task.status, updatedAt: task.updatedAt, employeeId: task.employeeId, userId: task.userId },
+                data: { employeeId, userId: employee.userId, status: 'IN_PROGRESS', assignedAt: at, startedAt: at },
+            });
+            if (write.count !== 1) throw changed();
+            return tx.hotelHousekeepingTask.findFirst({ where });
         });
     }
 
     async updateChecklist(taskId, itemIndex, done, businessProfileId, actorId) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
+        const guarded = arguments.length >= 5;
+        return withTaskRoom(this.prisma, taskId, businessProfileId, tx =>
+            new HotelOpsService(tx)._updateChecklist(taskId, itemIndex, done, businessProfileId, actorId, guarded));
+    }
+
+    async _updateChecklist(taskId, itemIndex, done, businessProfileId, actorId, guarded) {
         const task = await this.prisma.hotelHousekeepingTask.findFirst({
             where: { id: taskId, businessProfileId },
         });
         if (!task) throw new Error('Task not found.');
 
-        const guarded = arguments.length >= 5;
         const conflict = () => Object.assign(new Error('The task changed or is no longer yours. Refresh your rooms.'), {
             statusCode: 409, code: 'NOT_YOUR_TASK',
         });
@@ -372,7 +409,11 @@ class HotelOpsService {
         const reason = (notes || '').trim();
         if (!passed && !reason) throw refusal(400, 'REASON_REQUIRED', 'Say why it failed, so it can be put right.');
         if (reason.length > MAX_INSPECTION_NOTE) throw refusal(400, 'NOTE_TOO_LONG', `Keep it under ${MAX_INSPECTION_NOTE} characters.`);
+        return withTaskRoom(this.prisma, taskId, businessProfileId, tx =>
+            new HotelOpsService(tx)._inspectCompletedTask(taskId, { passed, reason, expectedCompletedAt }, businessProfileId));
+    }
 
+    async _inspectCompletedTask(taskId, { passed, reason, expectedCompletedAt }, businessProfileId) {
         const where = { id: String(taskId), businessProfileId };
         const task = await this.prisma.hotelHousekeepingTask.findFirst({ where });
         if (!task) throw refusal(404, 'TASK_NOT_FOUND', 'Task not found.');

@@ -6,6 +6,8 @@ const { randomInt } = require('node:crypto');
 const { refusal } = require('./rideTrips');
 const { gradeOf, publicBoards } = require('./fuelBoardService');
 const notices = require('../fuelRequestNotices');
+const { resolveOutletScope } = require('../access/outletScope');
+const { RIGHT } = require('../access/fuelBoardAccess');
 
 const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
 const reference = () => Array.from({ length: 6 }, () => alphabet[randomInt(alphabet.length)]).join('');
@@ -16,6 +18,15 @@ const active = { isActive: true, businessProfile: {
 const absent = () => refusal(404, 'REQUEST_NOT_FOUND', 'No matching request was found.');
 const changed = () => refusal(409, 'REQUEST_CHANGED', 'This request changed. Refresh to check it.');
 const pending = now => ({ acknowledgedAt: null, cancelledAt: null, expiresAt: { gt: now } });
+
+// Prices are optional. Only a current, explicit report of no stock blocks
+// the selected grade, with exactly the same freshness rule as the public board.
+async function checkStock(db, locationId, grade, now) {
+    const board = (await publicBoards(db, [locationId], now)).get(locationId);
+    if (board.some(line => line.grade === grade && line.state === 'FINISHED')) {
+        throw refusal(409, 'GRADE_FINISHED', 'The station just reported this fuel is sold out.');
+    }
+}
 
 function view(row) {
     if (!row) return null;
@@ -67,10 +78,7 @@ async function create(db, app, userId, body) {
             where: { id: locationId, businessProfileId, ...active }, select: { id: true },
         });
         if (!outlet) throw refusal(404, 'STATION_UNAVAILABLE', 'This station is unavailable.');
-        const board = (await publicBoards(tx, [locationId], now)).get(locationId);
-        if (board.some(line => line.grade === grade && line.state === 'FINISHED')) {
-            throw refusal(409, 'GRADE_FINISHED', 'The station just reported this fuel is sold out.');
-        }
+        await checkStock(tx, locationId, grade, now);
         const recipients = (await notices.recipients(tx, { businessProfileId, locationId })).filter(id => id !== userId);
         if (!recipients.length) throw refusal(409, 'NO_ATTENDANT', 'Nobody is set up to receive requests at this station.');
         const saved = await tx.fuelRequest.create({ data: {
@@ -111,16 +119,44 @@ async function queue(db, { businessProfileId, actor }, req) {
 }
 
 async function acknowledge(db, { businessProfileId, actor, locationId }, req) {
-    const now = new Date();
     const match = { id: req.params.id, locationId, location: { businessProfileId, ...active }, userId: { not: actor.id } };
-    const { count } = await db.fuelRequest.updateMany({
-        where: { ...match, ...pending(now) }, data: { acknowledgedAt: now, acknowledgedBy: actor.id },
+    const result = await db.$transaction(async tx => {
+        // Lock the reviewed outlet and request before reading stock. The
+        // station FK also protects a grade that has no board entry yet.
+        const [locked] = await tx.$queryRaw`
+            SELECT b."userId" AS "ownerId", r.grade FROM "BusinessProfile" b
+            JOIN "BusinessLocation" l ON l."businessProfileId" = b.id
+            JOIN "FuelRequest" r ON r."locationId" = l.id
+            WHERE b.id = ${businessProfileId} AND l.id = ${locationId}
+              AND r.id = ${req.params.id} AND r."userId" <> ${actor.id}
+            FOR SHARE OF b FOR UPDATE OF l, r`;
+        if (!locked) throw absent();
+        await tx.$queryRaw`
+            SELECT id FROM "FuelBoardEntry"
+            WHERE "locationId" = ${locationId} AND grade = ${locked.grade} FOR SHARE`;
+        // The attendant's grant or the station may have changed while the
+        // request waited for the previous shift's write to finish.
+        if (locked.ownerId !== actor.id && !req.businessContext?.isAdminImpersonation) {
+            const scope = await resolveOutletScope(tx, { userId: actor.id, businessProfileId });
+            if (!scope.can(RIGHT, locationId)) {
+                throw refusal(403, 'OUTLET_FORBIDDEN', 'You no longer have access to this station.');
+            }
+        }
+        const row = await tx.fuelRequest.findFirst({ where: match, include });
+        if (!row) throw absent();
+        if (row.acknowledgedAt && row.acknowledgedBy === actor.id) return { request: view(row) };
+        const now = new Date();
+        if (row.acknowledgedAt || row.cancelledAt || row.expiresAt <= now) throw changed();
+        await checkStock(tx, locationId, row.grade, now);
+        const acknowledgedAt = new Date();
+        const { count } = await tx.fuelRequest.updateMany({
+            where: { ...match, ...pending(acknowledgedAt) }, data: { acknowledgedAt, acknowledgedBy: actor.id },
+        });
+        if (count !== 1) throw changed();
+        return { request: view({ ...row, acknowledgedAt }), userId: row.userId };
     });
-    const row = await db.fuelRequest.findFirst({ where: match, include });
-    if (!row) throw absent();
-    if (row.acknowledgedBy !== actor.id) throw changed();
-    if (count) await notices.notifyCustomer(req.app, row.userId);
-    return { request: view(row) };
+    if (result.userId != null) await notices.notifyCustomer(req.app, result.userId);
+    return { request: result.request };
 }
 
 module.exports = { create, current, cancel, queue, acknowledge };

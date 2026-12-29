@@ -16,6 +16,17 @@
 const { PrismaClient } = require('@prisma/client');
 const bcrypt = require('bcryptjs');
 
+const { runWithBusinessRequestContext } = require('../src/lib/businessRequestContext');
+
+function onShiftAtBusiness(run) {
+    return runWithBusinessRequestContext({
+        userId: businessOwner.id,
+        businessProfileId: businessProfile.id,
+        isBusinessOwner: true,
+        isAdmin: false,
+    }, run);
+}
+
 const hasDb = !!process.env.TEST_DATABASE_URL;
 if (!hasDb) console.warn('[business-os.test] TEST_DATABASE_URL not set — skipping.');
 
@@ -293,6 +304,11 @@ describeIf('Business OS — Employee Management', () => {
         // Legacy strings normalize into dotted-key space on the way in
         // ("view_finance" -> "finance.view"); canonical keys pass unchanged.
         expect(updated.permissions).toEqual(expect.arrayContaining(['shifts.view', 'finance.view']));
+        // Subsequent housekeeping scenarios need an assignee who can
+        // actually take and finish a clean. Restore the original work rights.
+        await svc.updatePermissions(testEmployee.id, businessProfile.id, testEmployee.permissions, {
+            actor: { id: businessOwner.id, permissions: ['*'] },
+        });
     });
 
     test('should not add employee from another business', async () => {
@@ -398,7 +414,16 @@ describeIf('Business OS — Shift Management', () => {
         const { ShiftService } = require('../services/businessOS/shiftService');
         const svc = new ShiftService(prisma);
 
-        const clockedIn = await svc.clockIn(testShift.id);
+        // The shared Jest setup adds an owner context to legacy shift calls.
+        // Exercise the actual unwrapped service for this negative case.
+        let unscoped;
+        jest.isolateModules(() => {
+            const { ShiftService: UnwrappedShiftService } = require('../services/businessOS/shiftService');
+            unscoped = new UnwrappedShiftService(prisma);
+        });
+        await expect(unscoped.clockIn(testShift.id)).rejects.toThrow('Business scope is required');
+        expect((await prisma.shift.findUnique({ where: { id: testShift.id } })).clockInTime).toBeNull();
+        const clockedIn = await onShiftAtBusiness(() => svc.clockIn(testShift.id));
         expect(clockedIn.status).toMatch(/CLOCKED_IN|LATE/);
 
         // Manually backdate clockInTime by 2 hours so workedHours > 0
@@ -407,7 +432,7 @@ describeIf('Business OS — Shift Management', () => {
             data: { clockInTime: new Date(Date.now() - 2 * 60 * 60 * 1000) },
         });
 
-        const clockedOut = await svc.clockOut(testShift.id);
+        const clockedOut = await onShiftAtBusiness(() => svc.clockOut(testShift.id));
         expect(clockedOut.shift.status).toBe('CLOCKED_OUT');
         expect(clockedOut.workedHours).toBeGreaterThan(0);
         expect(clockedOut.accruedThisShift).toBeGreaterThan(0);
@@ -431,14 +456,14 @@ describeIf('Business OS — Shift Management', () => {
             endTime: end,
             shiftLabel: 'Current',
         });
-        await svc.clockIn(shift.id);
+        await onShiftAtBusiness(() => svc.clockIn(shift.id));
 
         const onDuty = await svc.getTeamOnDuty(businessProfile.id);
         expect(onDuty.length).toBeGreaterThanOrEqual(1);
         expect(onDuty.find(s => s.id === shift.id)).toBeTruthy();
 
         // Cleanup
-        await svc.clockOut(shift.id);
+        await onShiftAtBusiness(() => svc.clockOut(shift.id));
     });
 });
 
