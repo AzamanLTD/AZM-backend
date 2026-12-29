@@ -338,6 +338,19 @@ describe('mute skips the push and nothing else', () => {
 
     beforeEach(() => sendPushNotification.mockClear());
 
+    test.each(['send_friend_message', 'send_friend_message_v2'])(
+        '%s refuses a mixed encrypted request without saving or broadcasting the text', async event => {
+            const { db, created } = dmPrisma([]);
+            const io = fakeIo();
+            const s = fakeSocket({ id: ME });
+            new FriendSocketService(io, db).registerHandlers(s.socket);
+            await s.fire(event, { friendshipId: FID, content: 'must not send', localId: 'l1', e2ee: {} });
+            expect(created).toHaveLength(0);
+            expect(io.emitted).toHaveLength(0);
+            expect(sendPushNotification).not.toHaveBeenCalled();
+        },
+    );
+
     test.each([
         ['send_friend_message', { friendshipId: FID, content: 'hi' }],
         ['send_friend_message_v2', { friendshipId: FID, content: 'hi', localId: 'l1' }],

@@ -66,6 +66,9 @@ class E2EEKeyService {
 
         // Server-side verification BEFORE persistence: fail closed on any
         // forged or misbound key (docs/e2ee-protocol.md §3).
+        // Registration may be the first call in a fresh server process.
+        // Neither a fingerprint lookup nor a test bootstrap is a prerequisite.
+        await protocol.init();
         if (!protocol.verifyDeviceBinding({ signingPublicKeyB64: signingPublicKey, identityPublicKeyB64: identityPublicKey, bindingSignatureB64: identityBindingSignature })) {
             throw e2eeError('Identity binding signature verification failed.', 400, 'E2EE_BINDING_INVALID');
         }
@@ -171,7 +174,7 @@ class E2EEKeyService {
     // rate-limits claims per (claimant, target) — see e2eeBundleLimiter in
     // middleware/rateLimitMiddleware.js (r40.4: fail-safe tier — a Redis
     // outage degrades to in-process limiting instead of unlimited claims).
-    async fetchBundle(userId, { claimantId } = {}) {
+    async fetchBundle(userId, { claimantId, friendshipId } = {}) {
         // r40.4 (audit: fail-closed service boundary): a bundle fetch CONSUMES
         // a target resource, so the claimant is MANDATORY at the service
         // boundary — the security parameter is not something a caller may
@@ -187,7 +190,18 @@ class E2EEKeyService {
             self.statusCode = 403; self.code = 'E2EE_NO_RELATIONSHIP';
             throw self;
         }
-        const shared = await this.prisma.conversation.findFirst({
+        // The mobile friend inbox uses Friendship, not the older Conversation
+        // table. An explicitly supplied scope cannot fall back to that table.
+        if (friendshipId !== undefined && (typeof friendshipId !== 'string' || !friendshipId || friendshipId.length > 100)) {
+            throw e2eeError('Invalid friendship.', 400, 'E2EE_NO_RELATIONSHIP');
+        }
+        const shared = friendshipId !== undefined ? await this.prisma.friendship.findFirst({
+            where: { id: friendshipId, status: 'ACCEPTED', OR: [
+                { requesterId: claimantId, addresseeId: userId },
+                { requesterId: userId, addresseeId: claimantId },
+            ] },
+            select: { id: true },
+        }) : await this.prisma.conversation.findFirst({
             where: {
                 type: 'PERSONAL',
                 AND: [
@@ -196,7 +210,8 @@ class E2EEKeyService {
                 ],
             },
         });
-        if (!shared) {
+        if (!shared || (friendshipId !== undefined &&
+            await require('../userBlockService').isBlockedBetween(this.prisma, claimantId, userId))) {
             const err = new Error('No personal conversation with this user — E2EE sessions can only be established with an existing conversation peer.');
             err.statusCode = 403; err.code = 'E2EE_NO_RELATIONSHIP';
             throw err;
@@ -223,7 +238,7 @@ class E2EEKeyService {
         // records WHO consumed the key (abuse forensics).
         const bundle = await this.prisma.$queryRaw`
             WITH active_device AS (
-                SELECT "deviceId", "signingPublicKey", "identityPublicKey",
+                SELECT "deviceId", "signingPublicKey", "identityPublicKey", "bindingSignature",
                        "signedPreKeyId", "signedPreKeyPublicKey", "signedPreKeySignature"
                 FROM "E2EEDevice"
                 WHERE "userId" = ${userId} AND "isActive" = true
@@ -246,6 +261,7 @@ class E2EEKeyService {
             )
             SELECT ad."deviceId" AS "deviceId",
                    ad."signingPublicKey" AS "signingPublicKey",
+                   ad."bindingSignature" AS "bindingSignature",
                    ad."identityPublicKey" AS "identityPublicKey",
                    ad."signedPreKeyId" AS "signedPreKeyId",
                    ad."signedPreKeyPublicKey" AS "signedPreKeyPublicKey",
@@ -259,6 +275,7 @@ class E2EEKeyService {
         return {
             deviceId: b.deviceId,
             signingPublicKey: b.signingPublicKey,
+            bindingSignature: b.bindingSignature,
             identityPublicKey: b.identityPublicKey,
             signedPreKey: {
                 keyId: b.signedPreKeyId,

@@ -74,8 +74,8 @@ router.post('/devices', wrap(async (req, res) => {
 //   1. e2eeBundleLimiter — ≤10 claims per 15 min per (claimant, target)
 //      pair: even a conversation peer cannot hammer-drain a victim's pool.
 //   2. fetchBundle(userId, { claimantId }) — the claimant must share an
-//      existing PERSONAL conversation with the target (the same pairwise
-//      contract the message path enforces with E2EE_NOT_PAIRWISE). A
+//      personal conversation or supply an accepted friendship with this
+//      peer. Both people must be eligible to exchange messages. A
 //      stranger authenticated anywhere on the platform gets 403 and
 //      consumes NOTHING. The OPK pool survives unlimited hostile probing.
 // The fingerprint routes remain open: safety numbers are designed to be
@@ -83,7 +83,7 @@ router.post('/devices', wrap(async (req, res) => {
 router.get('/keys/:userId', e2eeBundleLimiter, wrap(async (req, res) => {
     const targetUserId = parseInt(req.params.userId, 10);
     if (!Number.isInteger(targetUserId)) return res.status(400).json({ success: false, message: 'Invalid user id.' });
-    const bundle = await service(req).fetchBundle(targetUserId, { claimantId: req.user.id });
+    const bundle = await service(req).fetchBundle(targetUserId, { claimantId: req.user.id, friendshipId: req.query.friendshipId });
     if (!bundle) return res.status(404).json({ success: false, message: 'No active E2EE device for this user.' });
     res.json({ success: true, data: bundle });
 }));
