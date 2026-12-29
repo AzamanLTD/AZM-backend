@@ -93,8 +93,7 @@ const changedParcel = () => refusal(409, 'PARCEL_CHANGED', 'The waybill has chan
 
 // The route authenticated the caller, but waiting for the parcel can outlast
 // their shift or permission. Hold the current authority through the write.
-async function heldForDesk(tx, { businessProfileId, parcelId, actor, context }) {
-    const parcel = await held(tx, { businessProfileId, parcelId });
+async function holdDeskAccess(tx, { businessProfileId, actor, context }) {
     const denied = () => refusal(403, 'CARGO_ACCESS_CHANGED', 'Your cargo access has changed. Reopen your workplace.');
     if (!actor?.id || (context && context.businessProfileId !== businessProfileId)) throw denied();
     const [business] = await tx.$queryRaw`
@@ -112,6 +111,11 @@ async function heldForDesk(tx, { businessProfileId, parcelId, actor, context }) 
         const permissions = normalizePermissions(employee?.permissions || []);
         if (!permissions.includes('*') && !permissions.includes('transit.cargo.manage')) throw denied();
     }
+}
+
+async function heldForDesk(tx, input) {
+    const parcel = await held(tx, input);
+    await holdDeskAccess(tx, input);
     return parcel;
 }
 
@@ -283,19 +287,28 @@ async function handOver(prisma, input) {
 }
 
 /** A new code (the receiver lost it, or it was blocked). An older parcel also gets its number. */
-async function renewCode(prisma, { businessProfileId, parcelId, actor }) {
-    const code = newCode();
-    const parcel = await prisma.$transaction(async (tx) => {
-        const row = await held(tx, { businessProfileId, parcelId });
+async function renewCode(prisma, input) {
+    const { actor, body = {} } = input;
+    return prisma.$transaction(async (tx) => {
+        const row = await heldForDesk(tx, input);
+        checkReview(row, body);
         if (CLOSED.includes(row.status)) throw outOfOrder(row);
+        // Do not invalidate the receiver's new code on a lost-response retry.
+        // A new review is necessary even if two writes share a millisecond.
+        const previous = reads(row);
+        let code = newCode();
+        while (code === previous) code = newCode();
         const saved = await tx.cargoParcel.update({
             where: { id: row.id }, include: { transitTrip: TRIP },
-            data: { handoverSealed: seal({ code }), handoverTries: 0, ...(row.waybillNumber ? {} : { waybillNumber: newWaybill() }) },
+            data: {
+                handoverSealed: seal({ code }), handoverTries: 0,
+                updatedAt: new Date(Math.max(Date.now(), +row.updatedAt + 1)),
+                ...(row.waybillNumber ? {} : { waybillNumber: newWaybill() }),
+            },
         });
         await note(tx, saved, { step: 'NEW_CODE', actor });
-        return saved;
+        return { parcel: saved, handoverCode: code };
     });
-    return { parcel, handoverCode: code };
 }
 
 /** A photo of the handover, as older pages send it: on the way becomes handed over. */
@@ -364,19 +377,56 @@ async function transferParcel(prisma, { businessProfileId, parcelId, body, actor
     });
 }
 
+// Validate the complete selection, including the receiving trip. Never let
+// a malformed or partial review silently turn into a legacy move.
+function moveReview(ids, body, parcelIds) {
+    const { expectedParcels, expectedDepartureAt, origin, destination } = body;
+    if ([expectedParcels, expectedDepartureAt, origin, destination, body.expectedTripId, body.expectedUpdatedAt]
+        .every(value => value === undefined)) return null;
+    const invalid = () => refusal(400, 'PARCEL_VERSION_INVALID', 'Check each waybill and the onward departure again.');
+    const date = new Date(typeof expectedDepartureAt === 'string' ? expectedDepartureAt : NaN);
+    if (!Array.isArray(expectedParcels) || expectedParcels.length !== ids.length ||
+        parcelIds.length !== ids.length || parcelIds.some(id => typeof id !== 'string' || !id.trim()) ||
+        !terminal(origin) || !terminal(destination) || !Number.isFinite(+date) || date.toISOString() !== expectedDepartureAt ||
+        body.expectedTripId !== undefined || body.expectedUpdatedAt !== undefined) throw invalid();
+    const reviews = new Map();
+    for (const review of expectedParcels) {
+        if (!ids.includes(review?.id) || reviews.has(review.id) ||
+            review.expectedTripId === undefined || review.expectedUpdatedAt === undefined) throw invalid();
+        reviews.set(review.id, review);
+    }
+    return reviews;
+}
+
 /** Parcels to another trip that has not left. All of them or none. They wait to be loaded there. */
-async function moveParcels(prisma, { businessProfileId, parcelIds, tripId, actor }) {
+async function moveParcels(prisma, input) {
+    const { businessProfileId, parcelIds, tripId, actor, body = {} } = input;
     const ids = Array.isArray(parcelIds) ? [...new Set(parcelIds.map(String))] : [];
     if (!ids.length || ids.length > MAX_MOVE) throw refusal(400, 'PARCELS_REQUIRED', `Choose 1 to ${MAX_MOVE} parcels.`);
+    const reviews = moveReview(ids, body, parcelIds);
     return prisma.$transaction(async (tx) => {
         const own = { id: String(tripId || ''), businessProfileId };
         await tx.$queryRawUnsafe('SELECT "id" FROM "TransitTrip" WHERE "id" = $1 AND "businessProfileId" = $2 FOR UPDATE', own.id, businessProfileId);
         const trip = await tx.transitTrip.findFirst({ where: own, ...TRIP });
         if (!trip) throw refusal(404, 'TRIP_NOT_FOUND', 'Trip not found');
+        if (reviews && (trip.departureAt.toISOString() !== body.expectedDepartureAt ||
+            terminal(trip.origin) !== terminal(body.origin) || terminal(trip.destination) !== terminal(body.destination))) {
+            throw refusal(409, 'TRIP_CHANGED', 'The receiving trip changed. Check the departure before moving parcels.');
+        }
         if (hasLeft(trip)) throw refusal(409, 'TRIP_CLOSED', 'This trip has left or was cancelled. Choose another one.');
+        // Keep one deterministic lock order for overlapping selections and
+        // avoid two database reads per parcel on a full manifest.
+        const selection = await tx.$queryRaw`
+            SELECT id, status::text, "transitTripId", "updatedAt" FROM "CargoParcel"
+            WHERE "businessProfileId" = ${businessProfileId} AND id IN (${Prisma.join(ids)})
+            ORDER BY id FOR UPDATE`;
+        if (selection.length !== ids.length) throw missing();
+        await holdDeskAccess(tx, input);
+        if (reviews) {
+            for (const parcel of selection) checkReview(parcel, reviews.get(parcel.id));
+        }
         const moved = [];
-        for (const id of ids.sort()) {
-            const parcel = await held(tx, { businessProfileId, parcelId: id });
+        for (const parcel of selection) {
             if (parcel.transitTripId === trip.id) continue;
             if (!['PENDING', 'LOADED', 'IN_TRANSIT'].includes(parcel.status)) throw outOfOrder(parcel);
             if (parcel.status === 'IN_TRANSIT' && await tx.cargoParcelEvent.findFirst({

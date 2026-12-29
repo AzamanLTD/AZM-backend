@@ -200,7 +200,9 @@ module.exports = function register(router, requirePermission, getBusinessProfile
     }));
     router.post('/transit/cargo/move', runCargo, route(async (req, { prisma, businessProfileId }) => {
         const { parcelIds, tripId } = req.body || {};
-        const { trip, parcels } = await cargo.moveParcels(prisma, { businessProfileId, parcelIds, tripId, actor: req.user });
+        const { trip, parcels } = await cargo.moveParcels(prisma, {
+            businessProfileId, parcelIds, tripId, actor: req.user, context: req.businessContext, body: req.body || {},
+        });
         await cargo.tellParcels(req.app.get('notificationService'), parcels, 'MOVED');
         return { moved: parcels.length, trip, parcels: parcels.map(cargo.parcelView) };
     }));
@@ -225,7 +227,10 @@ module.exports = function register(router, requirePermission, getBusinessProfile
         businessProfileId, parcelId: req.params.id, code: (req.body || {}).code, actor: req.user,
         context: req.businessContext, body: req.body || {},
     }), 'DELIVERED')));
-    router.post('/transit/cargo/:id/code', runCargo, route(async (req, { prisma, businessProfileId }) => saved(req, await cargo.renewCode(prisma, {
-        businessProfileId, parcelId: req.params.id, actor: req.user,
-    }), 'NEW_CODE')));
+    router.post('/transit/cargo/:id/code', runCargo, route(async (req, { prisma, businessProfileId }) => {
+        req.res.set('Cache-Control', 'private, no-store');
+        return saved(req, await cargo.renewCode(prisma, {
+            businessProfileId, parcelId: req.params.id, actor: req.user, context: req.businessContext, body: req.body || {},
+        }), 'NEW_CODE');
+    }));
 };

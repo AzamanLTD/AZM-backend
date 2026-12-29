@@ -274,6 +274,75 @@ run('parcels (PostgreSQL)', () => {
         expect((await w.get(owner, `/transit/cargo/${a.id}`)).body.history.at(-1)).toMatchObject({ step: 'MOVED', tripId: next.id });
     });
 
+    test('one reviewed renewal produces exactly one fresh code and one receiver notice across retries', async () => {
+        const number = phone();
+        const receiver = await account(number);
+        const { parcel, handoverCode } = (await add({ receiverPhone: number })).body;
+        const path = `/transit/cargo/${parcel.id}`;
+        const staff = await w.staff(biz, ['transit.cargo.manage']);
+        const renew = (guard = version(parcel)) => w.post(staff, `${path}/code`, guard);
+        w.notices.length = 0;
+        expect(await code(await renew({ expectedTripId: trip.id }))).toEqual([400, 'PARCEL_VERSION_INVALID']);
+        expect(await code(await renew({ ...version(parcel), expectedTripId: 'prior' }))).toEqual([409, 'PARCEL_CHANGED']);
+        const answers = await Promise.all([renew(), renew()]);
+        expect(answers.map(r => r.status).sort()).toEqual([200, 409]);
+        const accepted = answers.find(r => r.status === 200);
+        expect(accepted.headers['cache-control']).toContain('no-store');
+        expect(accepted.body).toMatchObject({ changed: true, parcel: { id: parcel.id, status: 'PENDING' } });
+        expect(accepted.body.handoverCode).toMatch(/^\d{6}$/);
+        expect(accepted.body.handoverCode).not.toBe(handoverCode);
+        expect(accepted.body.parcel.updatedAt).not.toBe(parcel.updatedAt);
+        expect(answers.find(r => r.status === 409).body).toMatchObject({ code: 'PARCEL_CHANGED' });
+        expect((await renew()).body.handoverCode).toBeUndefined();
+        const mine = await w.get(receiver, `/api/marketplace/transit/parcels/${parcel.id}`);
+        expect(mine.body.parcel.handoverCode).toBe(accepted.body.handoverCode);
+        expect(w.toldTo(receiver)).toHaveLength(1);
+        expect((await w.get(owner, path)).body.history.filter(h => h.step === 'NEW_CODE')).toHaveLength(1);
+    });
+
+    test('a reviewed move checks every waybill and the destination before changing any parcel', async () => {
+        const a = (await add()).body.parcel;
+        const b = (await add()).body.parcel;
+        const next = await w.trip(biz, coach, { departureAt: new Date(+trip.departureAt + DAY), arrivalAt: null });
+        const expectedParcels = [a, b].map(p => ({ id: p.id, ...version(p) }));
+        const guard = {
+            parcelIds: [b.id, a.id], tripId: next.id, expectedParcels, expectedDepartureAt: next.departureAt.toISOString(),
+            origin: next.origin, destination: next.destination,
+        };
+        const move = (over = {}) => w.post(owner, '/transit/cargo/move', { ...guard, ...over });
+        for (const invalid of [
+            { expectedParcels: [expectedParcels[0]] },
+            { expectedParcels: [expectedParcels[0], expectedParcels[0]] },
+            { expectedParcels: [expectedParcels[0], { id: b.id }] },
+            { expectedParcels: [expectedParcels[0], { ...expectedParcels[1], id: 'not-in-list' }] },
+            { expectedDepartureAt: null }, { origin: null }, { destination: null },
+        ]) {
+            expect(await code(await move(invalid))).toEqual([400, 'PARCEL_VERSION_INVALID']);
+        }
+        for (const stale of [
+            { expectedDepartureAt: trip.departureAt.toISOString() }, { origin: 'Wrong' }, { destination: 'Wrong' },
+        ]) {
+            expect(await code(await move(stale))).toEqual([409, 'TRIP_CHANGED']);
+        }
+        const loaded = (await set(b.id, 'LOADED')).body.parcel;
+        expect(await code(await move())).toEqual([409, 'PARCEL_CHANGED']);
+        expect(await w.db.cargoParcel.count({ where: { transitTripId: next.id } })).toBe(0);
+        const reviewed = { expectedParcels: [expectedParcels[0], { id: b.id, ...version(loaded) }] };
+        const results = await Promise.all([move(reviewed), move(reviewed)]);
+        expect(results.map(r => r.status).sort()).toEqual([200, 409]);
+        expect(results.find(r => r.status === 200).body).toMatchObject({
+            moved: 2, trip: { id: next.id, departureAt: guard.expectedDepartureAt, origin: next.origin, destination: next.destination },
+        });
+        expect(results.find(r => r.status === 409).body.code).toBe('PARCEL_CHANGED');
+        for (const parcel of [a, b]) {
+            const current = (await w.get(owner, `/transit/cargo/${parcel.id}`)).body;
+            expect(current.parcel).toMatchObject({ status: 'PENDING', transitTripId: next.id });
+            expect(current.history.filter(e => e.step === 'MOVED')).toHaveLength(1);
+            expect((await move({ parcelIds: [parcel.id], expectedParcels: [{ id: parcel.id, ...version(current.parcel) }] })).body)
+                .toMatchObject({ moved: 0, parcels: [] });
+        }
+    });
+
     test('sender and receiver with an account hear of it and see it; no phone number, price or staff name', async () => {
         const [from, to] = [phone(), phone()];
         const [efua, kojo] = [await account(from), await account(to)];
@@ -409,6 +478,7 @@ run('parcels (PostgreSQL)', () => {
         const cargo = require('../services/businessOS/cargoService');
         const actor = await w.staff(biz, ['transit.cargo.manage']);
         const { path, id, guard, handoverCode } = await inTransit();
+        const next = await w.trip(biz, coach, { departureAt: new Date(+trip.departureAt + DAY), arrivalAt: null });
         const input = {
             actor, parcelId: id, businessProfileId: biz.id, body: guard, code: handoverCode,
             context: { businessProfileId: biz.id, isEmployee: true },
@@ -425,6 +495,13 @@ run('parcels (PostgreSQL)', () => {
         for (const data of [{ permissions: ['transit.cargo.view'] }, { permissions: ['*'], status: 'SUSPENDED' }]) {
             await w.db.businessEmployee.update({ where: { id: actor.employee.id }, data });
             await expect(cargo.handOver(w.db, input)).rejects.toMatchObject({ code: 'CARGO_ACCESS_CHANGED' });
+            await expect(cargo.renewCode(w.db, input)).rejects.toMatchObject({ code: 'CARGO_ACCESS_CHANGED' });
+            await expect(cargo.moveParcels(w.db, {
+                ...input, tripId: next.id, parcelIds: [id], body: {
+                    expectedParcels: [{ id, ...guard }], origin: next.origin,
+                    destination: next.destination, expectedDepartureAt: next.departureAt.toISOString(),
+                },
+            })).rejects.toMatchObject({ code: 'CARGO_ACCESS_CHANGED' });
             await expect(cargo.attachProof(w.db, { ...input, url: 'https://files.example/p.jpg' })).rejects.toMatchObject({ code: 'CARGO_ACCESS_CHANGED' });
             await expect(cargo.setStatus(w.db, { ...input, status: 'DELIVERED' })).rejects.toMatchObject({ code: 'CARGO_ACCESS_CHANGED' });
         }
