@@ -90,7 +90,7 @@ const parseMoney = (value, field, { required = false } = {}) => {
 // than a lossy float rounding.
 // The requested currency is material: a same-key retry that switches the
 // till's currency is a different request, not a replay.
-const fingerprintOf = ({ businessProfileId, actorId, tabId, tip, cash, currency = null, expected }) =>
+const fingerprintOf = ({ businessProfileId, actorId, tabId, tip, cash, currency = null, expected, roomReview }) =>
     crypto.createHash('sha256').update(JSON.stringify({
         businessProfileId: String(businessProfileId),
         actorId: Number(actorId),
@@ -98,6 +98,7 @@ const fingerprintOf = ({ businessProfileId, actorId, tabId, tip, cash, currency 
         tip: tip.toFixed(8),
         cash: cash == null ? null : cash.toFixed(8),
         ...(currency ? { currency } : {}),
+        ...(roomReview ? { roomReview } : {}),
         ...(expected ? { expectedTotalGhs: expected.toFixed(2) } : {}),
     })).digest('hex');
 
@@ -174,7 +175,7 @@ class DineInCashCloseService {
     // `currency` makes the money's currency explicit at the boundary. 'GHS' takes
     // the native cedi path (exact 2dp carriers, no USDC amount anywhere); omitted
     // keeps the legacy untagged-USDC behaviour for callers that have not opted in.
-    async closeTab({ businessProfileId, actorId, tabId, cashReceived, tipAmount, idempotencyKey, currency = null, io = null, expectedTotalGhs }) {
+    async closeTab({ businessProfileId, actorId, tabId, cashReceived, tipAmount, idempotencyKey, currency = null, io = null, expectedTotalGhs, roomReview = null }) {
         if (!businessProfileId) throw fail('INVALID_INPUT', 'Business context required.');
         if (!actorId) throw fail('INVALID_INPUT', 'Authentication required.');
         if (!tabId || typeof tabId !== 'string') throw fail('INVALID_INPUT', 'Tab ID required.');
@@ -194,7 +195,7 @@ class DineInCashCloseService {
             !cash || cash.dp() > 2 || !key)) {
             throw fail('INVALID_INPUT', 'Review the cedi total and cash received, then try again.');
         }
-        const fingerprint = key ? fingerprintOf({ businessProfileId, actorId, tabId, tip, cash, currency: requestedCurrency, expected }) : null;
+        const fingerprint = key ? fingerprintOf({ businessProfileId, actorId, tabId, tip, cash, currency: requestedCurrency, expected, roomReview }) : null;
 
         // Fast-path replay of a committed close (exact durable result).
         const committed = await this._findIdempotentClose(businessProfileId, key, fingerprint);
@@ -208,6 +209,14 @@ class DineInCashCloseService {
                     const txCommitted = await this._findIdempotentClose(businessProfileId, key, fingerprint, tx);
                     if (txCommitted) return this._replayResult(txCommitted);
 
+                    // Move, checkout and cash review all lock the reservation before the tab.
+                    if (roomReview) {
+                        const [stay] = await tx.$queryRaw`SELECT "serviceItemId", status FROM "Reservation"
+                            WHERE id = ${roomReview.reservationId} AND "businessProfileId" = ${businessProfileId} FOR UPDATE`;
+                        if (stay?.status !== 'CHECKED_IN' || stay.serviceItemId !== roomReview.roomId) {
+                            throw fail('STAY_CHANGED', 'The guest or room changed. Review the stay again.');
+                        }
+                    }
                     // The lock a share payment and a proof take too, so cash
                     // and any of those cannot both pay this bill.
                     if (typeof tx.$queryRawUnsafe === 'function') await sharedBills.lockTabRow(tx, tabId);
@@ -215,8 +224,20 @@ class DineInCashCloseService {
                     if (!tab || tab.businessProfileId !== businessProfileId) {
                         throw fail('TAB_NOT_FOUND', 'Open tab not found.');
                     }
+                    if (roomReview) {
+                        const ids = new Set(roomReview.itemIds);
+                        if (tab.reservationId !== roomReview.reservationId || ids.size !== tab.items.length
+                            || tab.items.some((line) => !ids.has(line.id))) {
+                            throw fail('BILL_CHANGED', 'The room bill changed. Review the items again.');
+                        }
+                    }
                     if (!CASH_STATUSES.includes(tab.status)) {
                         throw fail('TAB_ALREADY_CLOSED', ['PAID', 'CLOSED'].includes(tab.status) ? 'This bill is already paid.' : 'This bill is not open.');
+                    }
+                    // A direct receipt can arrive after the desk preflight. Read it
+                    // again in the transaction that would collect the same nights.
+                    if (tab.reservationId && tab.status === 'OPEN') {
+                        await require('../stayFolioService').assertNightsNotBeingChecked(tx, tab.reservationId);
                     }
                     // A room bill sent to the guest's phone stays with the phone
                     // (services/stayFolioService).

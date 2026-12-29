@@ -56,6 +56,8 @@ const CASH_CLOSE_STATUS = Object.freeze({
     TAB_NOT_FOUND: 404,
     TAB_ALREADY_CLOSED: 409,
     BILL_TOTAL_CHANGED: 409,
+    BILL_CHANGED: 409,
+    STAY_CHANGED: 409,
     IDEMPOTENCY_KEY_FOREIGN: 409,
     IDEMPOTENCY_KEY_CONFLICT: 409,
     CURRENCY_MISMATCH: 409,
@@ -179,14 +181,14 @@ router.post('/hotel/stays/:reservationId/finalize', requirePermission('hotel.fol
 }));
 
 router.post('/hotel/stays/:reservationId/settle-cash', requirePermission('hotel.folio.settle'), handle(async (req, res, prisma, bpId) => {
-    const { cashReceived, tipAmount, idempotencyKey, expectedTotalGhs } = req.body || {};
+    const { cashReceived, tipAmount, idempotencyKey, expectedTotalGhs, expectedRoomId, expectedTabId, expectedItemIds } = req.body || {};
     const { tabId, result } = await folio.settleRoomBillCash(prisma, {
         reservationId: req.params.reservationId,
         businessProfileId: bpId,
         actorId: req.user.id,
         cashReceived,
         tipAmount,
-        expectedTotalGhs,
+        expectedTotalGhs, expectedRoomId, expectedTabId, expectedItemIds,
         idempotencyKey: idempotencyKey || req.get('Idempotency-Key') || null,
     });
     if (!result.duplicate) await record(prisma, req, 'ROOM_BILL_SETTLED_CASH', bpId, { tabId, grandTotal: String(result.grandTotal) });

@@ -160,6 +160,23 @@ run('walk-ins and the room bill (real PostgreSQL)', () => {
         expect((await w.db.reservation.findUnique({ where: { id: brought.stay.id } })).metadata?.directPayment).toBeUndefined();
     });
 
+    test.each(['cash', 'app'])('a receipt between review and %s settlement keeps the nights open', async (mode) => {
+        const s = await inHouse();
+        await s.bill();
+        const args = { reservationId: s.stay.id, businessProfileId: s.profile.id, actorId: s.owner.id };
+        const arrive = jest.fn(async (work, options) => {
+            await w.db.$executeRaw`INSERT INTO "OutsidePayment" (id,kind,"billId",business,owner,payer,amount,status,version,test)
+                VALUES (${`pay-${s.stay.id}`},'STAY',${s.stay.id},${s.profile.id},${s.owner.id}::int,${s.guest.id}::int,600.00,'WAITING',1,false)`;
+            return w.db.$transaction(work, options);
+        });
+        const desk = new Proxy({}, { get: (_, field) => field === '$transaction' ? arrive : w.db[field] });
+        const settle = mode === 'cash' ? folio.settleRoomBillCash(desk, { ...args, cashReceived: '600.00' })
+            : folio.finalizeRoomBill(desk, args);
+        await expect(settle).rejects.toMatchObject({ code: 'PAYMENT_BEING_CHECKED' });
+        expect(arrive).toHaveBeenCalledTimes(1);
+        expect(await w.db.dineInTab.findUnique({ where: { reservationId: s.stay.id } })).toMatchObject({ status: 'OPEN' });
+    });
+
     test('F4: the bill waits while proof for the nights is looked at', async () => {
         const s = await inHouse();
         await s.bill();
