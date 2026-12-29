@@ -111,3 +111,9 @@ describe('where the coach is, for My trips', () => {
         expect(journeyOf(null)).toBeNull();
     });
 });
+
+test('passenger updates include the latest terminals without inventing missing stops', () => {
+    const current = journeyOf({ status: 'BOARDING', origin: ' Circle ', destination: 'Tamale' });
+    expect(current).toMatchObject({ origin: 'Circle', destination: 'Tamale' });
+    expect(journeyOf({ status: 'BOARDING', destination: '  ' })).toMatchObject({ origin: null, destination: null });
+});

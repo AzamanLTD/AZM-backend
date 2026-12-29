@@ -262,3 +262,22 @@ exports.eventResponse = async (req, res) => {
         return res.status(500).json({ success: false, message: 'Check your event response again.' });
     }
 };
+
+exports.manageEvents = async (req, res) => {
+    const schedule = require('../services/stayEventSchedule');
+    res.set('Cache-Control', 'private, no-store');
+    try {
+        if (req.method === 'GET') {
+            return res.json({ success: true, events: await schedule.list(prismaOf(req), req) });
+        }
+        const { result, removed } = await schedule.change(prismaOf(req), req);
+        if (removed) {
+            const service = req.app.get('storyService');
+            await service.announceRemoval(removed);
+            void service.discardUpload(removed.mediaUrl);
+        }
+        return res.json({ success: true, ...result });
+    } catch (err) {
+        return answerError(res, err, 'manageEvents', 'Refresh the event list to check the current schedule.');
+    }
+};

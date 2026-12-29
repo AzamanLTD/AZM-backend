@@ -188,7 +188,7 @@ exports.listBookings = async (req, res) => {
             const { journeyOf } = require('../services/transitTripStatusService');
             const trips = await prisma.transitTrip.findMany({
                 where: { id: { in: tripIds } },
-                select: { id: true, status: true, departureAt: true, arrivalAt: true, metadata: true },
+                select: { id: true, status: true, origin: true, destination: true, departureAt: true, arrivalAt: true, metadata: true },
             });
             const tripOf = new Map(trips.map(t => [t.id, t]));
             slice.forEach((b) => { b.journey = b.tripId ? journeyOf(tripOf.get(b.tripId)) : null; });

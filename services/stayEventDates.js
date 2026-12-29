@@ -50,4 +50,4 @@ async function forPost(db, body, { linkedBizId, file, offers, audience }) {
     return { eventStartsAt, eventEndsAt, ...(eventCapacity && { eventCapacity }), ...(eventLocation && { eventLocation }) };
 }
 
-module.exports = { forPost };
+module.exports = { forPost, utc };

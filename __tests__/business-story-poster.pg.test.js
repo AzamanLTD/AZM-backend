@@ -6,6 +6,15 @@
 process.env.CLOUDINARY_CLOUD_NAME = 'azm-test';
 jest.mock('../services/cloudinaryService', () => ({ uploadToCloudinary: jest.fn(), deleteFromCloudinary: jest.fn(async () => {}) }));
 
+jest.mock('../middleware/authMiddleware', () => ({ protect: (req, res, next) => {
+    req.user = { id: Number(req.get('x-member')), role: 'USER' };
+    next();
+} }));
+jest.mock('../middleware/banGuardMiddleware', () => ({ protectActive: (_req, _res, next) => next() }));
+const express = require('express');
+const request = require('supertest');
+const storyRoutes = require('../routes/storyRoutes');
+const storefrontRoutes = require('../routes/storefrontRoutes');
 const { PrismaClient } = require('@prisma/client');
 const { deleteFromCloudinary } = require('../services/cloudinaryService');
 const StoryService = require('../services/storyService');
@@ -54,6 +63,69 @@ run('business stories (real PostgreSQL)', () => {
         }
     });
     afterAll(async () => { await cleanup(); await db.$disconnect(); });
+
+    function appForTest() {
+        const app = express();
+        app.use(express.json());
+        app.set('prisma', db);
+        app.set('storyService', svc);
+        app.use('/api/stories', storyRoutes);
+        app.use('/api/storefront', storefrontRoutes);
+        return app;
+    }
+
+    it('shows Eat in order history without sharing another buyer’s order', async () => {
+        const app = appForTest();
+        const businessProfileId = shops[0].id;
+        await db.businessProfile.update({ where: { id: businessProfileId }, data: { category: 'FOOD_BEVERAGE' } });
+        const order = await db.businessOrder.create({ data: {
+            businessProfileId, customerId: friend.id, title: 'Lunch', orderRef: 'lunch-' + friend.id,
+        } });
+        try {
+            const get = (path, user) => request(app).get('/api/storefront/me/orders' + path).set('x-member', String(user));
+            const list = await get('', friend.id);
+            expect(list.status).toBe(200);
+            expect(list.body.data.orders[0]).not.toHaveProperty('pickupFailedAttempts');
+            expect(list.body.data.orders[0]).not.toHaveProperty('shopCourier');
+            expect(list.body.data.orders[0].businessProfile.category).toBe('FOOD_BEVERAGE');
+            expect((await get('/' + order.id, friend.id)).status).toBe(200);
+            expect((await get('/' + order.id, worker.id)).status).toBe(404);
+        } finally { await db.businessOrder.delete({ where: { id: order.id } }); }
+    });
+
+    it('reschedules once, rejects stale edits and tells only guests before cancellation removes the post', async () => {
+        const app = appForTest();
+        const businessProfileId = shops[0].id;
+        const owner = String(shops[0].userId);
+        await db.businessProfile.update({ where: { id: businessProfileId }, data: { category: 'HOSPITALITY' } });
+        const at = days => new Date(Date.now() + days * 86400000).toISOString();
+        const eventStartsAt = at(3), eventEndsAt = at(4);
+        const row = await story({ businessProfileId, eventStartsAt, eventEndsAt, expiresAt: eventEndsAt, caption: 'Show #event' });
+        const path = '/api/stories/' + row.id;
+        const as = (r, who = owner) => r.set('x-member', String(who)).set('x-azaman-business', businessProfileId);
+        const list = () => as(request(app).get('/api/stories/events/manage')).query({ businessProfileId });
+        const change = (data, who) => as(request(app).put(path + '/schedule'), who).send({ businessProfileId, ...data });
+        const going = { going: true, expectedStartsAt: eventStartsAt };
+        expect((await as(request(app).put(path + '/rsvp'), friend.id).send(going)).status).toBe(200);
+        const result = await list();
+        expect(result.status).toBe(200);
+        expect(result.body.events).toMatchObject([{ id: row.id, attending: 1 }]);
+        const edit = { expectedStartsAt: eventStartsAt, expectedEndsAt: eventEndsAt, eventStartsAt: at(5), eventEndsAt: at(6) };
+        expect((await change(edit, friend.id)).status).toBe(403);
+        expect((await change({ ...edit, cancel: true })).status).toBe(400);
+        const results = await Promise.all([change(edit), change(edit)]);
+        expect(results.map(r => r.status).sort()).toEqual([200, 409]);
+        expect((await as(request(app).put(path + '/rsvp'), worker.id).send(going)).status).toBe(409);
+        const next = (await list()).body.events[0];
+        expect(next.attending).toBe(1);
+        const cancel = { expectedStartsAt: next.eventStartsAt, expectedEndsAt: next.eventEndsAt, cancel: true };
+        expect((await change(cancel)).body.cancelled).toBe(true);
+        expect((await change(cancel)).status).toBe(409);
+        expect((await list()).body.events).toEqual([]);
+        const notices = await db.notification.findMany({ where: { userId: { in: [friend.id, worker.id] } }, orderBy: { createdAt: 'asc' } });
+        expect(notices.map(n => [n.userId, n.actionPayload.type])).toEqual([[friend.id, 'EVENT_RESCHEDULED'], [friend.id, 'EVENT_CANCELLED']]);
+        expect(await db.auditLog.count({ where: { targetType: 'STAY_EVENT', targetId: String(row.id), actorId: Number(owner) } })).toBe(2);
+    });
 
     it('reserves the last place once and releases it without exposing attendee identities', async () => {
         const { respond } = require('../services/stayEventRsvp');
