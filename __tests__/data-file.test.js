@@ -99,6 +99,23 @@ describe('what the file says', () => {
         expect(file.directMessages).toHaveLength(PAGE);
     });
 
+    test('a buyer gets their own cart terms without internal links or staff details', async () => {
+        const item = { name: 'Tee', quantity: 2, unitGhs: '50.00', variants: { Size: 'L' } };
+        const { file, text } = await fileOf(createStore({
+            user: people,
+            cartOffer: [
+                { id: 'quote-secret', customerId: 1, offeredById: 2, messageId: 'msg-secret', signature: 'digest-secret',
+                    items: [{ ...item, productId: 'sku-secret', extra: 'unused-secret' }], offeredTotalGhs: '90.00' },
+                { id: 'other', customerId: 2, offeredById: 1, items: [{ name: 'Other cart' }] },
+            ],
+        }), 1);
+        expect(file.cartOffers).toHaveLength(1);
+        expect(file.cartOffers[0].items).toEqual([item]);
+        expect(file.cartOffers[0]).not.toHaveProperty('offeredById');
+        expect(String(file.cartOffers[0].offeredTotalGhs)).toBe('90.00');
+        expect(text).not.toMatch(/-secret|Other cart/);
+    });
+
     test('nothing deleted, disappeared, or between two other people', async () => {
         const { text, file } = await fileOf(createStore({
             user: people,

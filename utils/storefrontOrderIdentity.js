@@ -57,6 +57,13 @@ function checkoutFingerprint(body) {
     deliveryNotes: body.deliveryNotes ?? null,
     paymentMode: String(body.paymentMode || 'DIRECT').toUpperCase(),
   };
+  // Private quotes are redeemed exactly once, inside the order transaction.
+  // Bind their reviewed total too. Older carts keep the same fingerprint.
+  if (body.cartOfferId != null) {
+    material.cartOfferId = body.cartOfferId;
+    material.expectedTotalGhs = body.expectedTotalGhs;
+    material.currency = body.currency;
+  }
   // A promotion code changes the money, so it belongs to the identity. Only
   // when one was sent, which keeps a code-less request's hash byte-identical
   // to before (an in-flight retry still converges).

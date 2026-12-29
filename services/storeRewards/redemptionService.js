@@ -176,10 +176,11 @@ async function redeem(prisma, { businessProfileId, actorUserId, code, orderId = 
     if (orderId) {
         order = await prisma.businessOrder.findFirst({
             where: { id: orderId, businessProfileId, customerId: grant.userId },
-            select: { id: true, status: true, amountGhs: true, orderRef: true },
+            select: { id: true, status: true, amountGhs: true, orderRef: true, promotionId: true, discountAmount: true },
         });
         if (!order) throw new StoreRewardsError('ORDER_MISMATCH', 'That order is not this customer\'s order at this store.', 409);
         if (['CANCELLED', 'REFUNDED'].includes(order.status)) throw new StoreRewardsError('ORDER_NOT_OPEN', 'That order is cancelled or refunded.', 409);
+        if (order.promotionId || Number(order.discountAmount) > 0) throw new StoreRewardsError('DISCOUNT_ALREADY_ON_ORDER', 'This order already has a discount.', 409);
         // One voucher per order: an order that already carries a checkout voucher takes no second one at the till.
         if (await prisma.storeRewardGrant.count({ where: { reservedOrderId: order.id } })) {
             throw new StoreRewardsError('ORDER_HAS_VOUCHER', 'That order already has a voucher applied.', 409);
@@ -251,12 +252,13 @@ async function quoteForOrder(prisma, { userId, grantId, orderId, now = new Date(
     }
     const order = await prisma.businessOrder.findFirst({
         where: { id: orderId, customerId: userId, businessProfileId: grant.businessProfileId },
-        select: { id: true, status: true, currency: true, amountGhs: true, orderRef: true },
+        select: { id: true, status: true, currency: true, amountGhs: true, orderRef: true, promotionId: true, discountAmount: true },
     });
     if (!order) throw new StoreRewardsError('ORDER_MISMATCH', 'That order is not yours at the store this voucher is for.', 409);
     if (order.status !== 'AWAITING_PAYMENT') throw new StoreRewardsError('ORDER_NOT_OPEN', 'A voucher can only be quoted on an order that is waiting for payment.', 409);
     const total = engine.toPesewas(order.amountGhs === null || order.amountGhs === undefined ? null : String(order.amountGhs));
     if (order.currency !== 'GHS' || total === null) throw new StoreRewardsError('ORDER_NOT_CEDI', 'Vouchers apply to cedi orders only.', 409);
+    if (order.promotionId || Number(order.discountAmount) > 0) throw new StoreRewardsError('DISCOUNT_ALREADY_ON_ORDER', 'This order already has a discount.', 409);
     const reward = await prisma.storeReward.findUnique({ where: { id: grant.rewardId } });
     if (!reward) throw new StoreRewardsError('GRANT_NOT_FOUND', 'Voucher not found.', 404);
     if (grant.reservedOrderId === order.id) {

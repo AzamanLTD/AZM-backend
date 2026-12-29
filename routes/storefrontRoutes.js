@@ -32,6 +32,7 @@ const priceService = require('../services/businessPriceService');
 const shopShelves = require('../services/shopShelvesService');
 const {
   checkoutFingerprint,
+  stableJson,
   orderFingerprint,
   findExistingByScopedKey,
   isExactReplay,
@@ -51,6 +52,7 @@ const itemHold = require('../services/itemHold');
 const promotions = require('../services/promotionService');
 const { withOffers } = require('../services/productOffers');
 const basket = require('../services/basketService');
+const cartOffers = require('../services/cartOffers');
 
 const shopFulfilment = require('../services/shopFulfilmentService');
 const { branchForOrder } = require('../services/shopOrderBranch');
@@ -345,16 +347,50 @@ router.get('/:businessProfileId/shelves/:sectionId', wrap(async (req, res) => {
   return res.json(out.body);
 }));
 
+function changedCartOffer() {
+  return new basket.BasketError(409, 'CART_OFFER_CHANGED', 'That store price no longer applies. Review your cart again.');
+}
+
+// A private quote replaces the entire discount, never the regular line
+// prices. Only expose a price that beats the customer’s automatic offers.
+async function basketWithCartOffer(prisma, { businessProfileId, customerId, answer, cartOfferId }) {
+  const accepted = cartOfferId != null;
+  if (!answer.canOrder || answer.code != null) {
+    if (accepted) throw changedCartOffer();
+    return answer;
+  }
+  const offer = await cartOffers.findCartOffer(prisma, {
+    businessProfileId, customerId, lines: answer.lines, subtotalGhs: answer.subtotalGhs,
+  });
+  const amount = offer && new Prisma.Decimal(offer.offeredTotalGhs);
+  if (!offer || !amount.gt(0) || !amount.lt(answer.totalGhs) || (accepted && offer.id !== cartOfferId)) {
+    if (accepted) throw changedCartOffer();
+    return answer;
+  }
+  const cartOffer = { id: offer.id, offeredTotalGhs: amount.toFixed(2), expiresAt: offer.expiresAt, accepted };
+  if (!accepted) return { ...answer, cartOffer };
+  return {
+    ...answer,
+    lines: answer.lines.map(line => ({
+      ...line, nowGhs: null, offer: null, lineGhs: new Prisma.Decimal(line.unitGhs).times(line.quantity).toFixed(2),
+    })),
+    cartOffer, offers: [], quantityDeal: null,
+    totalGhs: amount.toFixed(2),
+    discountGhs: new Prisma.Decimal(answer.subtotalGhs).minus(amount).toFixed(2),
+  };
+}
+
 // POST /api/storefront/:businessProfileId/basket { items, promotionCode? } —
 // what the basket costs before it is ordered: prices, offers, a code, and what
 // is wrong with a line (services/basketService). Writes nothing.
 router.post('/:businessProfileId/basket', protect, protectActive, wrap(async (req, res) => {
   try {
-    const { items, promotionCode } = req.body || {};
-    const answer = await basket.priceBasket(req.app.get('prisma'), {
-      businessProfileId: req.params.businessProfileId, customerId: req.user.id, items, promotionCode,
-    });
-    return res.json({ success: true, basket: answer });
+    const { items, promotionCode, cartOfferId } = req.body || {};
+    const prisma = req.app.get('prisma');
+    const scope = { businessProfileId: req.params.businessProfileId, customerId: req.user.id };
+    const answer = await basket.priceBasket(prisma, { ...scope, items, promotionCode });
+    const reviewed = await basketWithCartOffer(prisma, { ...scope, answer, cartOfferId });
+    return res.json({ success: true, basket: reviewed });
   } catch (err) {
     if (!(err instanceof basket.BasketError)) throw err;
     return res.status(err.status).json({ success: false, code: err.code, message: err.message });
@@ -658,6 +694,19 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     return res.status(400).json({ success: false, code: 'INVALID_CURRENCY', message: 'currency must be GHS or USDC.' });
   }
   const cedi = requestedCurrency === 'GHS';
+  const { cartOfferId } = req.body;
+  const privatePrice = cartOfferId != null;
+  let agreedPrice = null;
+  if (privatePrice) {
+    try {
+      agreedPrice = basket.agreedTotalOf(req.body.expectedTotalGhs);
+    } catch (err) {
+      if (!(err instanceof basket.BasketError)) throw err;
+    }
+    if (!cedi || String(paymentMode ?? 'DIRECT').toUpperCase() !== 'DIRECT' || !idempotencyKey || !agreedPrice?.gt(0) || String(req.body.promotionCode ?? '').trim()) {
+      return res.status(400).json({ success: false, code: 'INVALID_CART_OFFER', message: 'Review the store price again before checking out.' });
+    }
+  }
 
   // §r42 scoped + fingerprint-aware replay (docs/retail-checkout-integrity.md):
   // the mounted boundary scopes the key upstream; scoped to the authenticated
@@ -907,6 +956,27 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
       escrowId = escrow.id;
     }
 
+    // Reprice after the stock and menu locks. A better automatic deal,
+    // a changed option, or even a different unit price with the same
+    // subtotal sends the buyer back to review before any order is kept.
+    let offerReview;
+    if (privatePrice) {
+      const scope = { businessProfileId, customerId: userId };
+      const current = await basket.priceBasket(tx, { ...scope, items });
+      const accepted = await basketWithCartOffer(tx, { ...scope, answer: current, cartOfferId });
+      if (!agreedPrice.eq(accepted.totalGhs) || current.lines.length !== pricedLines.length
+        || current.lines.some((line, index) => {
+          const before = pricedLines[index];
+          return line.productId !== before.productId || line.quantity !== before.quantity
+            || line.unitGhs !== before.unitPriceGhs.toFixed(2)
+            || stableJson(line.variants) !== stableJson(before.selection);
+        })) throw changedCartOffer();
+      offerReview = {
+        ...scope, cartOfferId, lines: current.lines, subtotalGhs: current.subtotalGhs,
+        expectedTotalGhs: agreedPrice.toFixed(2),
+      };
+    }
+
     const order = await tx.businessOrder.create({
       data: {
         businessProfileId,
@@ -916,7 +986,10 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         title: orderTitle,
         description: `Multi-item storefront order: ${orderItemsData.map(i => i.name + ' x' + i.quantity).join(', ')}`.slice(0, 500),
         ...(cedi
-          ? { currency: 'GHS', amountGhs: totalAmount, amountUsdc: null }
+          ? {
+              currency: 'GHS', amountGhs: agreedPrice ?? totalAmount, amountUsdc: null,
+              ...(privatePrice ? { discountAmount: totalAmount.minus(agreedPrice) } : {}),
+            }
           : { amountUsdc: totalAmount }),
         customerNotes: customerNotes ? String(customerNotes).slice(0, 500) : null,
         deliveryNotes: deliveryNotes ? String(deliveryNotes).slice(0, 500) : null,
@@ -940,6 +1013,12 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
       },
       include: { items: true, escrow: true },
     });
+
+    if (offerReview) {
+      // Failure rolls back the order, its stock reservations and the
+      // quote together. A duplicate key converges on the previous order.
+      await cartOffers.redeemCartOffer(tx, { ...offerReview, orderId: order.id });
+    }
 
     // Update product order counts. totalRevenue is the product's USDC
     // revenue (its historical meaning); a cedi line does not add to it. A
@@ -981,7 +1060,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     // written just before the dish sold out, and its retry gets that order.
     const isUniqueViolation = err?.code === 'P2002' || /unique constraint/i.test(err?.message || '');
     const isMenuRefusal = err instanceof OrderAvailabilityError;
-    if ((isUniqueViolation || isMenuRefusal) && idempotencyKey) {
+    if ((isUniqueViolation || isMenuRefusal || privatePrice) && idempotencyKey) {
       const winner = await prisma.businessOrder.findFirst({
         where: { businessProfileId, customerId: userId, idempotencyKey },
         select: { id: true, orderRef: true, status: true, idempotencyRequestHash: true },
@@ -994,9 +1073,18 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
       }
     }
     if (isMenuRefusal) return { menuRefusal: err };
+    if (privatePrice) {
+      if ([400, 403, 404, 409, 422].includes(err.status)) return { offerRefusal: changedCartOffer() };
+      logger.error({ err }, '[Cart offer] Checkout failed');
+      return { offerRefusal: new basket.BasketError(503, 'CART_OFFER_UNAVAILABLE', 'Unable to confirm this store price. Try again.') };
+    }
     throw err;
   });
 
+  if (result.offerRefusal) {
+    const { status, code, message } = result.offerRefusal;
+    return res.status(status).json({ success: false, code, message });
+  }
   if (result.menuRefusal) {
     return sendOrderRefusal(res, result.menuRefusal);
   }
@@ -1024,7 +1112,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         visitorId: `user_${userId}`,
         metadata: {
           orderId: result.id, orderRef, itemCount: items.length, source: 'cart_checkout',
-          ...(cedi ? { currency: 'GHS', amount: totalAmount.toFixed(2) } : { amount: totalAmountNumber }),
+          ...(cedi ? { currency: 'GHS', amount: (agreedPrice ?? totalAmount).toFixed(2) } : { amount: totalAmountNumber }),
         },
       },
     });

@@ -35,6 +35,18 @@ function seeded(extra = {}) {
 }
 
 describe('eraseAccount', () => {
+    test('erasing a customer removes their private baskets but preserves other buyers’ prices', async () => {
+        const other = { id: 'kept', customerId: 11, offeredById: 10, offeredTotalGhs: '90.00' };
+        const prisma = seeded({ cartOffer: [
+            { id: 'requested', customerId: 10, offeredById: null },
+            { id: 'used', customerId: 10, offeredById: 11, orderId: 'invoice' },
+            other,
+        ] });
+        const out = await eraseAccount({ prisma, request: prisma.tables.accountDeletionRequest[0], now: NOW });
+        expect(out.outcome).toBe('ERASED');
+        expect(prisma.tables.cartOffer).toEqual([other]);
+    });
+
     test('rewrites the user row in place: no name, contact, credential or document is left, and the id and money stay', async () => {
         const prisma = seeded();
         const out = await eraseAccount({ prisma, request: prisma.tables.accountDeletionRequest[0], now: NOW });

@@ -155,17 +155,28 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
     // since sold out or its serving window closed.
     const clientKey = body.idempotencyKey == null ? null : String(body.idempotencyKey).trim();
     const idempotencyKey = clientKey ? scopedIdempotencyKey(businessProfileId, userId, clientKey) : null;
+    const privatePrice = body.cartOfferId != null;
+    if (privatePrice && (
+      typeof body.cartOfferId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(body.cartOfferId)
+      || !idempotencyKey || typeof body.idempotencyKey !== 'string'
+      || String(body.currency || '').trim().toUpperCase() !== 'GHS'
+      || String(body.paymentMode ?? 'DIRECT').toUpperCase() !== 'DIRECT'
+      || String(body.promotionCode ?? '').trim()
+      || !['number', 'string'].includes(typeof body.expectedTotalGhs)
+    )) {
+      return res.status(400).json({ success: false, code: 'INVALID_CART_OFFER', message: 'Choose direct payment in cedis without a promotion code to use this store price.' });
+    }
     const requestHash = checkoutFingerprint(body);
 
     if (idempotencyKey) {
       const existing = await findExistingByScopedKey(prisma, businessProfileId, userId, idempotencyKey);
       if (existing) {
-        if (existing.idempotencyRequestHash && existing.idempotencyRequestHash !== requestHash) {
+        if ((privatePrice || existing.idempotencyRequestHash) && existing.idempotencyRequestHash !== requestHash) {
           return res.status(409).json({ success: false, message: 'This checkout idempotency key was already used for different cart contents.' });
         }
         try {
           const order = await prisma.businessOrder.findUnique({ where: { id: existing.id }, include: { items: true, escrow: true } });
-          const promoted = await promotionService.completeReplayedPromotion(prisma, {
+          const promoted = privatePrice ? { order } : await promotionService.completeReplayedPromotion(prisma, {
             order, code: body.promotionCode, customerId: userId, paymentMode: body.paymentMode, logger: req.app.get('logger'),
           });
           if (promoted.refusal) {
@@ -260,7 +271,9 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
     const promotionCodeSent = body.promotionCode != null && String(body.promotionCode).trim() !== '';
     let promotionChoice = null;
     try {
-      promotionChoice = await promotionService.selectPromotion(prisma, {
+      // A private price is compared to current automatic discounts inside
+      // the order transaction. It can never combine with another promotion.
+      if (!privatePrice) promotionChoice = await promotionService.selectPromotion(prisma, {
         businessProfileId, customerId: userId, code: body.promotionCode, items: preparedItems,
         currency: cedi ? 'GHS' : 'USDC',
       });
@@ -268,7 +281,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
       if (!(err instanceof promotionService.PromotionError)) throw err;
       return res.status(err.status).json({ success: false, code: err.code, message: err.message });
     }
-    if (agreedTotal && preparedItems.length === body.items.length) {
+    if (!privatePrice && agreedTotal && preparedItems.length === body.items.length) {
       const total = promotionChoice
         ? promotionChoice.total
         : preparedItems.reduce((sum, item) => sum.plus(item.unitPrice.times(item.quantity)), new Prisma.Decimal(0));
@@ -289,13 +302,13 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
         if (statusCode === 400 && idempotencyKey && typeof payload?.message === 'string' && payload.message.includes('idempotencyKey')) {
           const existing = await findExistingByScopedKey(prisma, businessProfileId, userId, idempotencyKey);
           if (existing) {
-            if (existing.idempotencyRequestHash && existing.idempotencyRequestHash !== requestHash) {
+            if ((privatePrice || existing.idempotencyRequestHash) && existing.idempotencyRequestHash !== requestHash) {
               originalStatus(409);
               return originalJson({ success: false, message: 'This checkout idempotency key was already used for different cart contents.' });
             }
             try {
               const order = await prisma.businessOrder.findUnique({ where: { id: existing.id }, include: { items: true, escrow: true } });
-              const promoted = await promotionService.completeReplayedPromotion(prisma, {
+              const promoted = privatePrice ? { order } : await promotionService.completeReplayedPromotion(prisma, {
                 order, code: body.promotionCode, customerId: userId, paymentMode: body.paymentMode, logger: req.app.get('logger'),
               });
               if (promoted.refusal) {
@@ -320,7 +333,23 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
 
         const order = payload?.data?.order;
         if (payload?.success && order?.id) {
-          if (idempotencyKey) {
+          if (privatePrice && payload.data.idempotent) {
+            // The inner handler can lose the insert to a concurrent retry.
+            // It returns only the identity of the winner. Return its actual
+            // lines and agreed price without applying another promotion.
+            const winner = await prisma.businessOrder.findFirst({
+              where: { id: order.id, businessProfileId, customerId: userId, idempotencyKey, idempotencyRequestHash: requestHash },
+              include: { items: true, escrow: true },
+            });
+            if (!winner) {
+              originalStatus(409);
+              return originalJson({ success: false, code: 'CART_OFFER_CHANGED', message: 'Review the cart again.' });
+            }
+            await attachVariantSnapshots(prisma, winner);
+            return originalJson({ success: true, data: { order: winner, idempotent: true } });
+          }
+          // A private checkout committed the hash with its receipt.
+          if (idempotencyKey && !privatePrice) {
             await prisma.$executeRaw`
               UPDATE "BusinessOrder"
               SET "idempotencyRequestHash" = ${requestHash}
@@ -336,7 +365,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
           // customer is charged. The cart's priced lines are only the
           // fallback if the order came back without its lines.
           const committedLines = promotionService.orderPromotionLines(order);
-          const promoted = await promotionService.applyCheckoutPromotion(prisma, {
+          const promoted = privatePrice ? { order } : await promotionService.applyCheckoutPromotion(prisma, {
             order,
             choice: promotionChoice,
             codeSent: promotionCodeSent,
@@ -402,6 +431,10 @@ router.post('/:businessProfileId/order', protect, protectActive, async (req, res
     const { businessProfileId } = req.params;
     const userId = req.user.id;
     const body = req.body || {};
+
+    if (body.cartOfferId != null) {
+      return res.status(400).json({ success: false, code: 'INVALID_CART_OFFER', message: 'Use the basket checkout for a store price.' });
+    }
 
     if (!body.productId) {
       return res.status(400).json({ success: false, message: 'productId is required.' });

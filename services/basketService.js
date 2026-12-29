@@ -53,7 +53,11 @@ const QUANTITY_INVALID = Object.freeze({ code: 'QUANTITY_INVALID', message: 'Cho
 async function choose(prisma, { businessProfileId, customerId, items, code }) {
     const base = { businessProfileId, customerId, items, currency: 'GHS' };
     const wanted = code == null ? '' : String(code).trim().toUpperCase();
-    if (wanted === '') return { choice: await promotions.selectPromotion(prisma, base), code: null };
+    if (wanted === '') {
+        let quantityDeal;
+        const choice = await promotions.selectPromotion(prisma, { ...base, onQuantityDeal: deal => { quantityDeal = deal; } });
+        return { choice, code: null, quantityDeal };
+    }
     try {
         const choice = await promotions.selectPromotion(prisma, { ...base, code: wanted });
         return { choice, code: { code: wanted, applied: true, refusal: null, message: null } };
@@ -114,7 +118,7 @@ async function priceBasket(prisma, { businessProfileId, customerId, items, promo
     const good = lines.every((line) => !line.problem);
     const forOffers = lines.filter((line) => line.priced)
         .map((line) => ({ productId: line.productId, unitPrice: line.priced.unitPriceGhs, quantity: line.quantity }));
-    const { choice, code } = forOffers.length
+    const { choice, code, quantityDeal } = forOffers.length
         ? await choose(prisma, { businessProfileId, customerId, items: forOffers, code: promotionCode })
         : { choice: null, code: null };
 
@@ -138,6 +142,7 @@ async function priceBasket(prisma, { businessProfileId, customerId, items, promo
     const parts = choice ? choice.parts || [choice] : [];
     return {
         lines: shown,
+        ...(good && quantityDeal ? { quantityDeal } : {}),
         subtotalGhs: good ? subtotal.toFixed(2) : null,
         discountGhs: good ? discount.toFixed(2) : null,
         totalGhs: good ? subtotal.minus(discount).toFixed(2) : null,
