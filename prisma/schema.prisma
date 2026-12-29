@@ -6090,6 +6090,7 @@ model Story {
   expiresAt     DateTime
   eventStartsAt DateTime?
   eventEndsAt   DateTime?
+  eventLocation String? @db.VarChar(120)
   boostAzmSpent Decimal  @default(0.0) @db.Decimal(20, 8)
   createdAt     DateTime @default(now())
   // Azaman hid it after a report (services/contentHideService.js): nobody sees it.
@@ -6443,6 +6444,46 @@ model DineInTab {
   @@index([businessProfileId, status])
   @@index([customerId, status])
   @@index([businessProfileId, waiterUserId])
+}
+
+// A request never reassigns a bill. The current waiter retains the table
+// until acceptance. Historical snapshots are independent of staff removal.
+model FloorHandover {
+  id                String    @id @default(uuid())
+  businessProfileId String
+  tabId             String
+  locationId        String?
+  assignedAt        DateTime?
+  fromUserId        Int
+  toUserId          Int
+  fromShiftId       String
+  toShiftId         String
+  status            String    @default("PENDING")
+  createdAt         DateTime  @default(now())
+  expiresAt         DateTime
+  decidedAt         DateTime?
+
+  @@index([businessProfileId, status, expiresAt])
+  @@index([tabId, status])
+}
+
+model DutyHandover {
+  id                String    @id @default(uuid())
+  businessProfileId String
+  kind              String
+  jobId             String
+  locationId        String?
+  jobVersion        DateTime
+  fromUserId        Int
+  toUserId          Int
+  fromShiftId       String
+  toShiftId         String
+  status            String    @default("PENDING")
+  createdAt         DateTime  @default(now())
+  expiresAt         DateTime
+  decidedAt         DateTime?
+
+  @@index([businessProfileId, kind, jobId, createdAt], map: "DutyHandover_scope")
 }
 
 model DineInTabItem {

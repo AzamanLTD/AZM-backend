@@ -69,14 +69,23 @@ run('business stories (real PostgreSQL)', () => {
             await expect(forPost(db, { ...body, ...patch }, input)).rejects.toMatchObject({ status: 400 });
         }
         await expect(forPost(db, body, { ...input, offers: [{}] })).rejects.toMatchObject({ code: 'EVENT_FORMAT' });
-        const event = await forPost(db, body, input);
+        expect(await forPost(db, body, input)).not.toHaveProperty('eventLocation');
+        await expect(forPost(db, { caption: '#event', eventLocation: 'Lobby' }, input)).rejects.toMatchObject({ code: 'EVENT_FORMAT' });
+        for (const eventLocation of [null, 2, ['Lobby'], '   ', 'a'.repeat(121), 'Hall\nWest', 'Lobby\r', 'A\u2028B']) {
+            await expect(forPost(db, { ...body, eventLocation }, input)).rejects.toMatchObject({ code: 'EVENT_LOCATION' });
+        }
+        const venue = 'Accra '.padEnd(120, 'A');
+        const event = await forPost(db, { ...body, eventLocation: '  ' + venue + '  ' }, input);
+        expect(event.eventLocation).toBe(venue);
         const row = await svc.create({ authorId: worker.id, mediaUrl: FILE('event'), caption: body.caption, linkedBizId, event });
         const load = () => getBusinessStories(db, { businessProfileId: linkedBizId, viewerId: friend.id });
         expect(await load()).toEqual([expect.objectContaining({ ...event, expiresAt: event.eventEndsAt })]);
         const byCode = code => getBusinessStories(db, { businessProfileId: code, viewerId: friend.id });
         expect(await byCode(shops[0].bizId)).toEqual(await load());
         expect(await byCode(shops[1].bizId)).toEqual([]);
-        expect((await svc.getFeed(friend.id)).some(g => g.stories.some(s => s.id === row.id))).toBe(true);
+        const feed = await svc.getFeed(friend.id);
+        expect(feed.some(g => g.stories.some(s => s.id === row.id))).toBe(true);
+        expect(feed.flatMap(g => g.stories).find(s => s.id === row.id)).toMatchObject(event);
         await db.story.update({ where: { id: row.id }, data: { hiddenAt: new Date() } });
         expect(await load()).toEqual([]);
     });

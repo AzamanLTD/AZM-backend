@@ -121,7 +121,12 @@ describe('waiter rights', () => {
         const src = fs.readFileSync(require.resolve('../routes/dineInRoutes.js'), 'utf8');
         const lines = src.split('\n').filter((l) => /router\.(get|post)\('\/floor/.test(l));
         // 16 with taking a dish off, holding a course and firing it.
-        expect(lines).toHaveLength(16);
+        expect(lines.filter(l => !l.includes('/floor/handovers'))).toHaveLength(16);
+        expect(lines.filter(l => l.includes('/floor/handovers')).map(l => l.trim())).toEqual([
+            "router.get('/floor/handovers', protect, kybGate, floorServe, floor.handovers);",
+            "router.post('/floor/handovers', protect, kybGate, floorServe, floor.offerHandover);",
+            "router.post('/floor/handovers/:id', protect, kybGate, floorServe, floor.decideHandover);",
+        ]);
         expect(lines.some(l => l.includes("'/floor/attention'") && l.includes('floorServe, floor.attention'))).toBe(true);
         for (const l of lines) {
             expect(l).toMatch(/protect, kybGate, (floorServe|floorAssign),/);

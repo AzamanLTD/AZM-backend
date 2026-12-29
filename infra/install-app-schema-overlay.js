@@ -97,6 +97,9 @@ const APP_MIGRATIONS = Object.freeze([
     { name: '20270102113100_shop_courier_history', created: ['ShopOrderStep', 'courier'] },
     { name: '20270102120000_parcel_decline', created: ['ParcelRequest', 'declinedAt'] },
     { name: '20270103122000_stay_event_dates', created: ['Story', 'eventStartsAt'] },
+    { name: '20270103133000_floor_handovers', created: ['FloorHandover'] },
+    { name: '20270103143000_duty_handovers', created: ['DutyHandover'] },
+    { name: '20270103153000_stay_event_location', created: ['Story', 'eventLocation'] },
 ]);
 
 // The transaction and the lock limit are this installer's job.

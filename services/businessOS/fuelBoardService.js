@@ -155,14 +155,43 @@ async function dropGrade(prisma, { businessProfileId, locationId, grade, actor, 
 }
 
 /** "Everything is still right": the same board, with the time of now. */
-async function stillRight(prisma, { businessProfileId, locationId, actor, now = new Date() }) {
-    await stationOf(prisma, businessProfileId, locationId);
-    const [said] = await prisma.$transaction([
-        prisma.fuelBoardEntry.updateMany({ where: { locationId }, data: { saidAt: now, saidById: actor.id } }),
-        prisma.fuelBoardEntry.updateMany({ where: { locationId, priceGhs: { not: null } }, data: { pricedAt: now, pricedById: actor.id } }),
-    ]);
-    if (!said.count) throw refusal(409, 'BOARD_EMPTY', 'Say first which fuel this station has.');
-    return { station: await oneStation(prisma, businessProfileId, locationId, now) };
+async function stillRight(prisma, { businessProfileId, locationId, body, actor, now = new Date() }) {
+    const expected = body?.expectedBoard;
+    const changed = () => refusal(409, 'BOARD_CHANGED', 'The board changed. Check the latest prices and availability before confirming.');
+    // Older clients omit the snapshot. A supplied snapshot must cover each
+    // listed grade exactly once, including sold-out grades and missing prices.
+    const snapshot = new Map();
+    if (expected !== undefined) {
+        if (!Array.isArray(expected) || !expected.length || expected.length > GRADE_IDS.length) throw changed();
+        for (const line of expected) {
+            if (!GRADE_IDS.includes(line?.grade) || snapshot.has(line.grade) ||
+                typeof line.isAvailable !== 'boolean' || (line.priceGhs !== null && typeof line.priceGhs !== 'string')) {
+                throw changed();
+            }
+            snapshot.set(line.grade, line);
+        }
+    }
+    try {
+        return await prisma.$transaction(async tx => {
+            await stationOf(tx, businessProfileId, locationId);
+            if (expected !== undefined) {
+                const current = await tx.fuelBoardEntry.findMany({ where: { locationId },
+                    select: { grade: true, isAvailable: true, priceGhs: true } });
+                if (current.length !== snapshot.size || current.some(row => {
+                    const reviewed = snapshot.get(row.grade);
+                    const price = row.priceGhs === null ? null : row.priceGhs.toFixed(2);
+                    return !reviewed || reviewed.isAvailable !== row.isAvailable || reviewed.priceGhs !== price;
+                })) throw changed();
+            }
+            const said = await tx.fuelBoardEntry.updateMany({ where: { locationId }, data: { saidAt: now, saidById: actor.id } });
+            if (!said.count) throw refusal(409, 'BOARD_EMPTY', 'Say first which fuel this station has.');
+            await tx.fuelBoardEntry.updateMany({ where: { locationId, priceGhs: { not: null } }, data: { pricedAt: now, pricedById: actor.id } });
+            return { station: await oneStation(tx, businessProfileId, locationId, now) };
+        }, { isolationLevel: 'Serializable' });
+    } catch (error) {
+        if (error.code === 'P2034') throw changed();
+        throw error;
+    }
 }
 
 /** One new price at every station that sells it. Whether there is any stays as it was said. */

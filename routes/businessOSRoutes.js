@@ -186,6 +186,30 @@ router.use(protect, protectActive);
 // A user tagged as an active employee can access these without owning a business.
 // ═══════════════════════════════════════════════════════════════════════════
 
+// The request may choose a duty, but never the acting worker or workplace.
+const dutyAccess = (req, res, next) => {
+    const kind = req.method === 'GET' ? req.query.kind : req.body?.kind;
+    if (kind !== 'ROOM' && kind !== 'STOCK') {
+        return res.status(400).json({ success: false, message: 'Select a duty.' });
+    }
+    return requirePermission(kind === 'ROOM' ? 'hotel.housekeeping.manage' : 'retail.manage')(req, res, next);
+};
+const dutyHandler = operation => wrap(async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    if (!req.businessProfileId || isAdminLookingIn(req) || req.get('x-azaman-business') !== req.businessProfileId) {
+        return res.status(403).json({ success: false, message: 'Select your workplace.' });
+    }
+    const data = await require('../services/businessOS/dutyHandovers')[operation](getPrisma(req), {
+        businessProfileId: req.businessProfileId, userId: req.user.id,
+        kind: req.method === 'GET' ? req.query.kind : req.body.kind,
+        jobId: req.body?.jobId, toUserId: req.body?.toUserId, decision: req.body?.decision, id: req.params.id,
+    });
+    res.json({ success: true, ...data });
+});
+router.get('/duty-handovers', dutyAccess, dutyHandler('list'));
+router.post('/duty-handovers', dutyAccess, dutyHandler('offer'));
+router.post('/duty-handovers/:id', dutyAccess, dutyHandler('decide'));
+
 // Personal shift snapshot. Never fall back to another job on an invalid header.
 router.get('/employees/work/brief', wrap(async (req, res) => {
     res.set('Cache-Control', 'private, no-store');

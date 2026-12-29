@@ -69,6 +69,27 @@ run('the fuel board (PostgreSQL)', () => {
         expect((await say(one, 'PETROL', { priceGhs: null })).body.station.board[0]).toMatchObject({ state: 'NOT_CONFIRMED', priceGhs: null });
     });
 
+    test('a stale confirmation cannot renew a price or availability the worker did not see', async () => {
+        await say(one, 'petrol', { isAvailable: true, priceGhs: '15.50' });
+        await say(one, 'diesel', { isAvailable: false });
+        await older(one, 18);
+        const path = '/fuel/stations/' + one.id + '/still-right';
+        const petrol = { grade: 'PETROL', isAvailable: true, priceGhs: '15.50' };
+        const diesel = { grade: 'DIESEL', isAvailable: false, priceGhs: null };
+        const rows = () => w.db.fuelBoardEntry.findMany({ where: { locationId: one.id }, orderBy: { grade: 'asc' } });
+        const before = await rows();
+        for (const expectedBoard of [null, [], [petrol], [petrol, petrol], [petrol, { ...diesel, isAvailable: true }],
+            [diesel, { ...petrol, priceGhs: '14.50' }], [petrol, { ...diesel, priceGhs: undefined }]]) {
+            const refused = await w.post(owner, path, { expectedBoard });
+            expect(refused.status).toBe(409);
+            expect(refused.body.code).toBe('BOARD_CHANGED');
+        }
+        expect(await rows()).toEqual(before);
+        const ok = await w.post(owner, path, { expectedBoard: [diesel, petrol] });
+        expect(ok.status).toBe(200);
+        expect((await rows())[0].saidAt.getTime()).toBeGreaterThan(before[0].saidAt.getTime());
+    });
+
     test('an old word is not repeated as if it were true', async () => {
         await say(one, 'PETROL', { isAvailable: true, priceGhs: 15.5 });
         await say(one, 'DIESEL', { isAvailable: false });

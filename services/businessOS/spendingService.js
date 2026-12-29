@@ -83,7 +83,9 @@ async function inAndOut(prisma, businessProfileId, from, to) {
     return {
         any: groups.length > 0,
         figures: { inGhs: income.toFixed(2), outGhs: out.toFixed(2), leftGhs: income.minus(out).toFixed(2) },
-        spentOn: [...byName].filter(([, v]) => !v.isZero()).sort(([, a], [, b]) => b.comparedTo(a))
+        // GROUP BY has no stable row order. Break ties after merging category aliases.
+        spentOn: [...byName].filter(([, v]) => !v.isZero())
+            .sort(([left, a], [right, b]) => b.comparedTo(a) || left.localeCompare(right, 'en'))
             .map(([name, v]) => ({ name, amountGhs: v.toFixed(2) })),
     };
 }

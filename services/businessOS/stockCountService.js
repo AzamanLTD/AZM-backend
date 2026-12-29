@@ -68,6 +68,14 @@ async function listStockCounts(prisma, businessProfileId) {
     const counts = await prisma.stockCount.findMany({
         where: { businessProfileId }, include: { items: true }, orderBy: { createdAt: 'desc' }, take: 50,
     });
+    // Recent history must not displace an unfinished colleague's count.
+    if (counts.length === 50) {
+        const older = await prisma.stockCount.findMany({
+            where: { businessProfileId, status: { in: ['OPEN', 'COUNTED'] }, id: { notIn: counts.map(c => c.id) } },
+            include: { items: true }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        });
+        counts.push(...older);
+    }
     const open = counts.filter((c) => c.status !== 'RECONCILED');
     const ids = [...new Set(open.flatMap((c) => c.items.map((i) => i.productId)))];
     if (ids.length === 0) return counts;
@@ -97,6 +105,12 @@ async function recordCountLine(prisma, { businessProfileId, countId, itemId, cou
         // afterwards would diverge from the stock that was applied.
         if (count.status === 'RECONCILED') throw refusal(400, 'This stock count has already been reconciled.');
         if (expectedCountedQty !== undefined && item.countedQty !== expectedCountedQty) throw reviewChanged();
+        // A line edit invalidates offers made against an earlier count.
+        // The parent row is already locked and both changes commit together.
+        await tx.stockCount.updateMany({
+            where: { id: countId, businessProfileId, status: { not: 'RECONCILED' } },
+            data: { updatedAt: new Date() },
+        });
         if (counted === null) {
             return tx.stockCountItem.update({ where: { id: itemId }, data: { countedQty: null, discrepancy: null, notes } });
         }

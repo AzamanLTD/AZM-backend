@@ -1,7 +1,7 @@
 'use strict';
 
 jest.mock('../src/config/logger', () => ({ warn: jest.fn(), error: jest.fn() }));
-const { cancel } = require('../services/businessOS/parcelRequests');
+const { cancel, myRequest } = require('../services/businessOS/parcelRequests');
 const { tellParcels } = require('../services/businessOS/cargoService');
 
 test.each(['CREATED', 'IN_TRANSIT', 'ARRIVED', 'DELIVERED', 'RETURNED', 'LOST', 'MOVED', 'NEW_CODE'])(
@@ -41,6 +41,17 @@ function fixture() {
     const app = { get: key => ({ prisma: db, notificationService: { sendNotification } })[key] };
     return { db, app, write, create, sendNotification, tx };
 }
+
+test('a request notice needs both the authenticated user and a specific saved request', async () => {
+    const findFirst = jest.fn().mockResolvedValue(null);
+    const db = { parcelRequest: { findFirst } };
+    const missing = { statusCode: 404, code: 'PARCEL_REQUEST_NOT_FOUND' };
+    await expect(myRequest(db, undefined, 'request')).rejects.toMatchObject(missing);
+    await expect(myRequest(db, 2, undefined)).rejects.toMatchObject(missing);
+    expect(findFirst).not.toHaveBeenCalled();
+    await expect(myRequest(db, 2, 'request')).rejects.toMatchObject(missing);
+    expect(findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'request', userId: 2 } }));
+});
 
 test('a rolled back cancellation never announces a change', async () => {
     const f = fixture();
