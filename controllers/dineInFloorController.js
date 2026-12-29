@@ -50,6 +50,21 @@ exports.attention = handle('attention', async (req, res, prisma) => {
     res.json({ success: true, ...result });
 });
 
+const handover = operation => handle(operation, async (req, res, db) => {
+    res.set('Cache-Control', 'private, no-store');
+    const business = req.businessProfileId;
+    if (!business || isAdminLookingIn(req) || req.get('x-azaman-business') !== business) {
+        return res.status(403).json({ success: false, code: 'WORKPLACE_REQUIRED', message: 'Select your workplace.' });
+    }
+    const result = await require('../services/floorHandover')[operation](db, business, req.user.id, {
+        tabId: req.body?.tabId, toUserId: req.body?.toUserId, id: req.params.id, decision: req.body?.decision,
+    });
+    res.json({ success: true, ...result });
+});
+exports.handovers = handover('list');
+exports.offerHandover = handover('offer');
+exports.decideHandover = handover('decide');
+
 exports.getFloor = handle('getFloor', async (req, res, prisma) => {
     const out = await floor.readFloor(prisma, {
         businessProfileId: req.businessProfileId,

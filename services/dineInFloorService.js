@@ -512,6 +512,8 @@ async function readMenu(prisma, { businessProfileId, locationId = null }) {
 
 module.exports = {
     WAITER_RIGHTS,
+    announceFloor,
+    usernames,
     readMenu,
     ASSIGN_RIGHT,
     canServe,

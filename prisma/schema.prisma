@@ -6445,6 +6445,27 @@ model DineInTab {
   @@index([businessProfileId, waiterUserId])
 }
 
+// A request never reassigns a bill. The current waiter retains the table
+// until acceptance. Historical snapshots are independent of staff removal.
+model FloorHandover {
+  id                String    @id @default(uuid())
+  businessProfileId String
+  tabId             String
+  locationId        String?
+  assignedAt        DateTime?
+  fromUserId        Int
+  toUserId          Int
+  fromShiftId       String
+  toShiftId         String
+  status            String    @default("PENDING")
+  createdAt         DateTime  @default(now())
+  expiresAt         DateTime
+  decidedAt         DateTime?
+
+  @@index([businessProfileId, status, expiresAt])
+  @@index([tabId, status])
+}
+
 model DineInTabItem {
   id            String   @id @default(uuid())
   dineInTabId   String

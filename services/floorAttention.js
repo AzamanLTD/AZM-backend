@@ -14,20 +14,21 @@ async function staffOnDuty(db, businessProfileId, now) {
     const rows = await db.shift.findMany({
         where: { businessProfileId, status: { in: ['CLOCKED_IN', 'LATE'] },
             clockInTime: { not: null }, clockOutTime: null, employee: { status: 'ACTIVE', businessProfileId } },
-        select: { userId: true, locationId: true, employee: { select: {
+        select: { id: true, userId: true, locationId: true, employee: { select: {
             userId: true, businessProfileId: true, permissions: true, role: true, status: true,
             roleAssignments: { include: { role: true } },
         } } },
         orderBy: [{ clockInTime: 'asc' }, { id: 'asc' }],
     });
     const staff = new Map();
-    for (const { userId, locationId, employee } of rows) {
+    for (const { id: shiftId, userId, locationId, employee } of rows) {
         if (employee.userId !== userId || employee.businessProfileId !== businessProfileId || employee.status !== 'ACTIVE') continue;
         const keys = normalizePermissions(employee.permissions || []);
         if (!employee.permissions.includes('*') && !rights.some(k => keys.includes(k))) continue;
         const effective = employeeRights(employee, now);
         const scope = scopeOf(effective);
-        if (!staff.has(userId)) staff.set(userId, { userId, load: 0, can: [] });
+        if (!staff.has(userId)) staff.set(userId, { userId, load: 0, can: [], shifts: [] });
+        staff.get(userId).shifts.push({ shiftId, locationId });
         staff.get(userId).can.push(id => (!locationId || locationId === id)
             && (effective.source === 'stored' || rights.some(k => scope.can(k, id))));
     }
