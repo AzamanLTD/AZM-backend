@@ -6,6 +6,7 @@
 // =============================================================================
 
 const { EMPLOYEE_PEER_SELECT } = require('./employeeFields');
+const { withTaskRoom } = require('../housekeepingWrite');
 const roomAvailability = require('../hotelRoomAvailability');
 const hotelRooms = require('../hotelRooms');
 const hotelRates = require('../hotelRates');
@@ -252,12 +253,17 @@ class HotelOpsService {
 
     async updateChecklist(taskId, itemIndex, done, businessProfileId, actorId) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
+        const guarded = arguments.length >= 5;
+        return withTaskRoom(this.prisma, taskId, businessProfileId, tx =>
+            new HotelOpsService(tx)._updateChecklist(taskId, itemIndex, done, businessProfileId, actorId, guarded));
+    }
+
+    async _updateChecklist(taskId, itemIndex, done, businessProfileId, actorId, guarded) {
         const task = await this.prisma.hotelHousekeepingTask.findFirst({
             where: { id: taskId, businessProfileId },
         });
         if (!task) throw new Error('Task not found.');
 
-        const guarded = arguments.length >= 5;
         const conflict = () => Object.assign(new Error('The task changed or is no longer yours. Refresh your rooms.'), {
             statusCode: 409, code: 'NOT_YOUR_TASK',
         });
@@ -372,7 +378,11 @@ class HotelOpsService {
         const reason = (notes || '').trim();
         if (!passed && !reason) throw refusal(400, 'REASON_REQUIRED', 'Say why it failed, so it can be put right.');
         if (reason.length > MAX_INSPECTION_NOTE) throw refusal(400, 'NOTE_TOO_LONG', `Keep it under ${MAX_INSPECTION_NOTE} characters.`);
+        return withTaskRoom(this.prisma, taskId, businessProfileId, tx =>
+            new HotelOpsService(tx)._inspectCompletedTask(taskId, { passed, reason, expectedCompletedAt }, businessProfileId));
+    }
 
+    async _inspectCompletedTask(taskId, { passed, reason, expectedCompletedAt }, businessProfileId) {
         const where = { id: String(taskId), businessProfileId };
         const task = await this.prisma.hotelHousekeepingTask.findFirst({ where });
         if (!task) throw refusal(404, 'TASK_NOT_FOUND', 'Task not found.');

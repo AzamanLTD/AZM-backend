@@ -36,6 +36,115 @@ run('a failed inspection and the room it cleaned (PostgreSQL)', () => {
     const roomNow = (id) => prisma.hotelRoom.findUnique({ where: { id } });
     const fail = (svc, task, biz) => svc.inspectHousekeeping(task.id, { passed: false, inspectorId: null, notes: 'dust' }, biz.id);
 
+    async function assignedClean() {
+        const ctx = await roomWithTask('CLEANING');
+        const { task, biz } = ctx;
+        const input = { taskId: task.id, businessProfileId: biz.id, userId: biz.userId };
+        await prisma.hotelHousekeepingTask.update({
+            where: { id: task.id }, data: { userId: biz.userId, checklistItems: [{ task: 'Towels', done: false }] },
+        });
+        return { ...ctx, input, staff: require('../services/hotelStaffService') };
+    }
+
+    // Look through a second connection at the precise instant after changing
+    // the task and before applying availability. No sleep or scheduling race.
+    async function expectUncommitted(room, task, priorStatus) {
+        expect((await prisma.hotelHousekeepingTask.findUnique({ where: { id: task.id } })).status).toBe(priorStatus);
+        expect(await prisma.$queryRaw`SELECT id FROM "HotelRoom" WHERE id = ${room.id} FOR UPDATE SKIP LOCKED`).toEqual([]);
+        expect(await prisma.$queryRaw`SELECT id FROM "HotelHousekeepingTask" WHERE id = ${task.id} FOR UPDATE SKIP LOCKED`).toEqual([]);
+    }
+
+    test.each(['done', 'complete', 'checklist'])('%s and inspection publish the task and room together', async action => {
+        const { room, task, biz, svc, input, staff } = await assignedClean();
+        const prototype = Object.getPrototypeOf(svc);
+        const free = prototype._freeAfterTask;
+        const after = prototype._roomAfterInspection;
+        const release = jest.spyOn(prototype, '_freeAfterTask').mockImplementationOnce(async function (...args) {
+            await expectUncommitted(room, task, 'IN_PROGRESS');
+            return free.apply(this, args);
+        });
+        const review = jest.spyOn(prototype, '_roomAfterInspection').mockImplementationOnce(async function (...args) {
+            await expectUncommitted(room, task, 'COMPLETED');
+            return after.apply(this, args);
+        });
+        try {
+            if (action === 'done') await staff.finishTask(prisma, input);
+            else if (action === 'complete') await staff.completeTask(prisma, input);
+            else await svc.updateChecklist(task.id, 0, true, biz.id, biz.userId);
+            expect(release).toHaveBeenCalledTimes(1);
+            const freed = await roomNow(room.id);
+            expect(freed.status).toBe('AVAILABLE');
+            const result = await svc.inspectCompletedTask(task.id, {
+                passed: false, notes: 'Replace the towels', expectedCompletedAt: freed.updatedAt.toISOString(),
+            }, biz.id);
+            expect(review).toHaveBeenCalledTimes(1);
+            expect(result).toMatchObject({ status: 'IN_PROGRESS', inspectionPassed: false, userId: biz.userId });
+            expect((await roomNow(room.id)).status).toBe('CLEANING');
+        } finally {
+            release.mockRestore();
+            review.mockRestore();
+        }
+    });
+
+    test('a failed room update rolls back the clean and a failed withdrawal rolls back the inspection', async () => {
+        const { room, task, biz, svc, input, staff } = await assignedClean();
+        const prototype = Object.getPrototypeOf(svc);
+        const release = jest.spyOn(prototype, '_freeCleanedRoom').mockRejectedValueOnce(new Error('room unavailable'));
+        try {
+            await expect(staff.completeTask(prisma, input)).rejects.toThrow('room unavailable');
+        } finally {
+            release.mockRestore();
+        }
+        expect(await prisma.hotelHousekeepingTask.findUnique({ where: { id: task.id } }))
+            .toMatchObject({ status: 'IN_PROGRESS', completedAt: null });
+        expect((await roomNow(room.id)).status).toBe('CLEANING');
+        const done = await staff.completeTask(prisma, input);
+        const review = jest.spyOn(prototype, '_roomAfterInspection').mockRejectedValueOnce(new Error('withdrawal failed'));
+        try {
+            await expect(svc.inspectCompletedTask(task.id, {
+                passed: false, notes: 'Dust', expectedCompletedAt: done.completedAt.toISOString(),
+            }, biz.id)).rejects.toThrow('withdrawal failed');
+        } finally {
+            review.mockRestore();
+        }
+        expect(await prisma.hotelHousekeepingTask.findUnique({ where: { id: task.id } }))
+            .toMatchObject({ status: 'COMPLETED', inspectionPassed: null, inspectionNote: null });
+        expect((await roomNow(room.id)).status).toBe('AVAILABLE');
+    });
+
+    test('two inspectors cannot both decide the same clean or leave a contradictory room status', async () => {
+        const { room, task, biz, svc, input, staff } = await assignedClean();
+        const done = await staff.completeTask(prisma, input);
+        const inspect = passed => svc.inspectCompletedTask(task.id, {
+            passed, notes: passed ? 'Ready' : 'Dust', expectedCompletedAt: done.completedAt.toISOString(),
+        }, biz.id);
+        const outcomes = await Promise.allSettled([inspect(true), inspect(false)]);
+        expect(outcomes.filter(r => r.status === 'fulfilled')).toHaveLength(1);
+        expect(outcomes.find(r => r.status === 'rejected').reason.statusCode).toBe(409);
+        const { inspectionPassed } = outcomes.find(r => r.status === 'fulfilled').value;
+        expect((await roomNow(room.id)).status).toBe(inspectionPassed ? 'AVAILABLE' : 'CLEANING');
+        expect(await prisma.hotelHousekeepingTask.findUnique({ where: { id: task.id } }))
+            .toMatchObject({ status: inspectionPassed ? 'INSPECTED' : 'IN_PROGRESS', inspectionPassed });
+    });
+
+    test('parallel cleaners leave a third open clean in charge of releasing the room', async () => {
+        const { room, biz, svc, input, staff } = await assignedClean();
+        const extra = () => prisma.hotelHousekeepingTask.create({
+            data: { businessProfileId: biz.id, roomId: room.id, taskType: 'DEEP_CLEAN', status: 'IN_PROGRESS', userId: biz.userId },
+        });
+        const second = await extra();
+        const last = await extra();
+        await Promise.all([
+            svc.updateChecklist(input.taskId, 0, true, biz.id, biz.userId),
+            staff.finishTask(prisma, { ...input, taskId: second.id }),
+        ]);
+        expect((await roomNow(room.id)).status).toBe('CLEANING');
+        await staff.completeTask(prisma, input);
+        expect((await roomNow(room.id)).status).toBe('CLEANING');
+        const done = await staff.completeTask(prisma, { ...input, taskId: last.id });
+        expect(await roomNow(room.id)).toMatchObject({ status: 'AVAILABLE', updatedAt: done.completedAt });
+    });
+
     test('the clean put the room on sale: a failed inspection takes it off again', async () => {
         const { biz, room, task, svc } = await roomWithTask('CLEANING');
         const done = await svc.completeHousekeeping(task.id, {}, biz.id);
