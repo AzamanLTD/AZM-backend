@@ -102,6 +102,28 @@ run('parcels (PostgreSQL)', () => {
         expect((await w.get(owner, `/transit/cargo/${parcel.id}`)).body.history.at(-1).note).toBe('The receiver gave the code');
     });
 
+    test('customer waybill hides a blocked code and shows the confirmed handover method after renewal', async () => {
+        const receiverPhone = phone();
+        const recipient = await account(receiverPhone);
+        const { parcel, handoverCode } = (await add({ receiverPhone })).body;
+        const read = async () => (await w.get(recipient, `/api/marketplace/transit/parcels/${parcel.id}`)).body.parcel;
+        const collect = typed => w.post(owner, `/transit/cargo/${parcel.id}/handover`, { code: typed });
+        await set(parcel.id, 'LOADED');
+        await set(parcel.id, 'IN_TRANSIT');
+        const wrong = handoverCode === '000000' ? '111111' : '000000';
+        for (let i = 0; i < 5; i++) expect((await collect(wrong)).body.code).toBe('CODE_WRONG');
+        expect(await read()).toMatchObject({ codeBlocked: true, handoverCode: null });
+        const renewed = await w.post(owner, `/transit/cargo/${parcel.id}/code`, {});
+        expect((await read()).handoverCode).toBe(renewed.body.handoverCode);
+        const done = await collect(renewed.body.handoverCode);
+        const delivered = await read();
+        expect(delivered.handoverCode).toBeNull();
+        expect(delivered.steps.at(-1)).toEqual({
+            step: 'DELIVERED', text: 'Handed over', handoverMethod: 'CODE', at: done.body.parcel.deliveredAt,
+        });
+        expect(delivered.steps.some(e => e.step === 'NEW_CODE')).toBe(false);
+    });
+
     test('returned and lost need a reason; a lost one that turns up is handed over', async () => {
         const { parcel } = (await add()).body;
         for (const status of ['RETURNED', 'LOST']) expect(await code(await set(parcel.id, status))).toEqual([400, 'REASON_REQUIRED']);

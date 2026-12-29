@@ -11,6 +11,7 @@
 'use strict';
 
 const logger = require('../src/config/logger');
+const meters = require('../services/businessOS/fuelMeterService');
 const board = require('../services/businessOS/fuelBoardService');
 
 const { RIGHT } = require('../services/access/fuelBoardAccess');
@@ -42,6 +43,10 @@ module.exports = function register(router, requirePermission, getBusinessProfile
         // Whether one price for all of them is theirs to set.
         everyStation: !req.fuelStations,
     })));
+    router.get('/fuel/stations/:locationId/grades/:grade/readings', here, route(meters.history));
+    router.post('/fuel/stations/:locationId/grades/:grade/readings', here, route(meters.open));
+    router.post('/fuel/stations/:locationId/grades/:grade/readings/:readingId/close', here, route((db, input, req) =>
+        meters.close(db, { ...input, readingId: req.params.readingId })));
     router.put('/fuel/stations/:locationId/grades/:grade', here, route(board.sayGrade));
     router.delete('/fuel/stations/:locationId/grades/:grade', here, route(board.dropGrade));
     router.post('/fuel/stations/:locationId/still-right', here, route(board.stillRight));

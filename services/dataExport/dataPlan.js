@@ -349,6 +349,7 @@ const LEFT_OUT = Object.freeze({
     JournalEntry: LEDGER, LedgerAccount: LEDGER, LedgerTransaction: LEDGER, RestrictedObligation: LEDGER, OrderBookTrade: LEDGER,
     StoreRewardEvent: 'the history behind rewards that are already listed',
     ShoppingCode: SECRET,
+    FuelMeterReading: 'manual volume readings belong to the station',
     FuelBoardEntry: 'what a fuel station said it has and its price; it belongs to the station',
     TillBasket: 'a basket while it was being rung up, kept for a day; what was bought is in tillReceipts',
     BrowseSession: 'the order things were shown in, made from itemsYouLookedAt and orders and kept for a day',
