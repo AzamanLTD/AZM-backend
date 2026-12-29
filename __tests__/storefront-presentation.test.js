@@ -878,6 +878,15 @@ describe('Ordered storefront sections', () => {
         expect(items).toEqual([{businessId:'open',discoveryPhoto:'portrait'}, {businessId:'paused'}, {businessId:'open',discoveryPhoto:'portrait'}]);
     });
 
+    test.each(['classic', 'soft', 'square', 'round'])('preserves %s product action corners through publication', async (corners) => {
+        const { save, stored, publish, publicRead } = lab();
+        const variant = { ...sections, forms: { card: 'alternating', corners } };
+        expect((await save(full({ sections: variant }))).status).toBe(200);
+        expect(stored().sections.forms).toEqual(variant.forms);
+        await publish();
+        expect((await publicRead()).body.data.sections).toEqual(variant);
+    });
+
     test.each(['swipeStack', 'swipeMosaic'])('publishes the %s product form', async (card) => {
         const { save, publish, stored, publicRead } = lab();
         const variant = { ...sections, forms: { card } };
@@ -900,7 +909,7 @@ describe('Ordered storefront sections', () => {
         design.blocks[1].layers = [layer, { ...layer, x: 75, rotation: 22 }, caption];
         expect((await save(full({ sections: design }))).status).toBe(200);
         const before = structuredClone(stored());
-        for (const patch of [{ forms: { price:'fake' } }, { forms: { receipt:'paid' } }, { forms:null }, { categoryArt: [category, category] }, { categoryArt: [{ ...category, url: 'file' }] },
+        for (const patch of [{ forms: { corners: 'expression()' } }, { forms: { corners: 4 } }, { forms: { price:'fake' } }, { forms: { receipt:'paid' } }, { forms:null }, { categoryArt: [category, category] }, { categoryArt: [{ ...category, url: 'file' }] },
             { categoryArt: [{ ...category, rotation: 181 }] }, { categoryArt: null }]) {
             expect((await save({ sections: { ...design, ...patch } })).status).toBe(400);
         }
