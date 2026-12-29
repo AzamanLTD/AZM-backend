@@ -59,7 +59,20 @@ function wrap(handler) {
 }
 
 router.use(protect);
+
+const friendshipMode = approve => wrap(async (req, res) => {
+    const result = await require('../services/e2ee/friendConsent').mode({
+        prisma: req.app.get('prisma'), userId: req.user.id, friendshipId: req.params.friendshipId, approve, body: req.body,
+    });
+    res.set('Cache-Control', 'no-store');
+    res.status(result.status).json(result.body);
+});
+
+// A disabled relay must not cause even an older installation to fall back
+// to plaintext. This authenticated read returns no public bindings when off.
+router.get('/friendships/:friendshipId', friendshipMode(false));
 router.use(gate);
+router.post('/friendships/:friendshipId', friendshipMode(true));
 
 // Register / rotate a device's public keys. Idempotent per deviceId.
 router.post('/devices', wrap(async (req, res) => {

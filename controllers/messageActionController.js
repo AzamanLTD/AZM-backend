@@ -475,7 +475,7 @@ function forwardableCopy(msg) {
     const type = String(msg.messageType || msg.type || 'TEXT').toUpperCase();
     if (!FORWARDABLE_TYPES.has(type)) return null;
     // The server cannot read an encrypted message, so it has nothing to copy.
-    if (msg.e2eeEnvelope) return null;
+    if (msg.e2eeEnvelope || msg.metadata?.e2ee) return null;
 
     // `content` is the current text. `editedContent` holds the text from
     // before the edit, which the author replaced and must not be sent on.
@@ -573,6 +573,10 @@ exports.forwardMessage = async (req, res) => {
                 ? friendship.addresseeId
                 : friendship.requesterId;
             if (await userBlocks.isBlockedBetween(prisma, userId, receiverId)) return userBlocks.refuse(res);
+
+            if (friendship.encryptionRequired) {
+                return res.status(409).json({ success: false, code: 'E2EE_REQUIRED', message: 'Cannot forward into a private conversation.' });
+            }
 
             forwardedMessage = await prisma.directMessage.create({
                 data: {

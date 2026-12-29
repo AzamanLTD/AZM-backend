@@ -109,6 +109,8 @@ const APP_MIGRATIONS = Object.freeze([
     { name: '20270104183000_station_fuel_requests', created: ['FuelRequest'] },
     { name: '20270105190000_stay_event_likes', created: ['StayEventLike'] },
     { name: '20270106100000_shop_stock_transfers', created: ['StockTransferAction'] },
+    // db push creates the table but cannot install the message guard.
+    { name: '20270106113000_friend_encryption_consent', created: ['FriendEncryptionConsent', null, 'direct_message_private_guard'] },
 ]);
 
 // The transaction and the lock limit are this installer's job.
@@ -119,15 +121,19 @@ function migrationSql(name) {
         .join('\n');
 }
 
-async function isThere(client, [table, column]) {
+async function isThere(client, [table, column, trigger]) {
     const { rows } = await client.query(
         `SELECT 1 FROM information_schema.columns
           WHERE table_schema = current_schema() AND table_name = $1 AND ($2::text IS NULL OR column_name = $2)
           AND ($1 <> 'StockTransferAction' OR EXISTS (
             SELECT 1 FROM pg_indexes WHERE schemaname = current_schema()
             AND tablename = 'StockTransferAction' AND indexname = 'StockTransferAction_one_dispatch'
+          ))
+          AND ($3::text IS NULL OR EXISTS (
+            SELECT 1 FROM information_schema.triggers WHERE trigger_schema = current_schema()
+            AND event_object_table = 'DirectMessage' AND trigger_name = $3
           )) LIMIT 1`,
-        [table, column || null],
+        [table, column || null, trigger || null],
     );
     return rows.length > 0;
 }

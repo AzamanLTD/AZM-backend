@@ -93,7 +93,7 @@ const SECTIONS = Object.freeze([
     list('savedAddresses', 'CustomerAddress', mine('userId'), 'label line1 area city landmark phone latitude longitude isDefault createdAt'),
 
     // ── People ───────────────────────────────────────────────────────────────
-    list('friends', 'Friendship', either('requesterId', 'addresseeId'), 'requesterId status message localNicknames createdAt', {
+    list('friends', 'Friendship', either('requesterId', 'addresseeId'), 'requesterId status message localNicknames encryptionRequired createdAt', {
         with: { requester: PERSON, addressee: PERSON },
         shape(row, userId) {
             // An old block kept in the status says nothing of who made it.
@@ -101,6 +101,7 @@ const SECTIONS = Object.freeze([
             const asked = row.requesterId === userId;
             return {
                 person: asked ? row.addressee : row.requester,
+                encryptionRequired: row.encryptionRequired,
                 requestedBy: asked ? 'YOU' : 'THEM',
                 status: row.status,
                 message: row.message,
@@ -355,6 +356,7 @@ const TECHNICAL = 'a technical marker that says nothing about the person';
 const LEFT_OUT = Object.freeze({
     AuthenticatorBackupCodes: SECRET, PasswordReset: SECRET, TotpStepClaim: SECRET, ActionStepUpGrant: SECRET,
     PresenceChallenge: SECRET, E2eeOneTimePreKey: SECRET,
+    FriendEncryptionConsent: 'internal device enrollment references, including the other person’s approval. Conversation mode is exported with friends',
     DirectDeviceDelivery: 'private device identifiers and receipt times used to deduplicate delivery of the listed messages',
 
     FinancialOperation: LEDGER, CustodyAccount: LEDGER, CustodyExecution: LEDGER, OnchainSweep: LEDGER, ModelBSettlement: LEDGER,

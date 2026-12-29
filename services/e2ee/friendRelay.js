@@ -2,7 +2,7 @@
 
 const { z } = require('zod');
 const { isDeepStrictEqual } = require('node:util');
-const blocks = require('../userBlockService');
+const { lockedPair, enabled } = require('./friendConsent');
 const { readLocalId, findSent } = require('../chat/sendOnce');
 const { WITH_SENDER, deliverFriendMessage } = require('../chat/friendMessageDelivery');
 const { expiryOf } = require('../chat/disappearing');
@@ -31,7 +31,7 @@ function refused(status, code) {
 // This relay is intentionally opt-in. Invalid or disabled envelopes must never
 // continue into the ordinary text, attachment, link-preview or sticker paths.
 async function relay({ prisma, io, userId, friendshipId, body }) {
-    if (String(process.env.AZM_E2EE_ENABLED).toLowerCase() !== 'true') {
+    if (!enabled()) {
         return refused(503, 'E2EE_NOT_AVAILABLE');
     }
     const parsed = request.safeParse(body);
@@ -39,29 +39,22 @@ async function relay({ prisma, io, userId, friendshipId, body }) {
     const { localId, e2ee } = parsed.data;
     const scope = { friendshipId, senderId: userId };
     const result = await prisma.$transaction(async tx => {
-        // Order send attempts on this friendship so that a lost response can
-        // be retried using the same envelope without a second delivery.
-        const [friend] = await tx.$queryRaw`
-            SELECT "requesterId", "addresseeId", "status", "disappearAfterSeconds"
-            FROM "Friendship" WHERE "id" = ${friendshipId}
-              AND ("requesterId" = ${userId} OR "addresseeId" = ${userId}) FOR UPDATE`;
-        if (friend?.status !== 'ACCEPTED') return refused(403, 'E2EE_NO_RELATIONSHIP');
-        const receiverId = friend.requesterId === userId ? friend.addresseeId : friend.requesterId;
-        if (await blocks.isBlockedBetween(tx, userId, receiverId)) return refused(403, 'E2EE_NO_RELATIONSHIP');
+        const pair = await lockedPair(tx, userId, friendshipId);
+        if (!pair) return refused(403, 'E2EE_NO_RELATIONSHIP');
+        const { friend, peerId: receiverId, device: sender, peerDevice: peer } = pair;
+        if (!sender || !peer) return refused(409, 'E2EE_DEVICE_CHANGED');
+        if (!friend.encryptionRequired || !pair.consented || !pair.peerConsented) {
+            return refused(409, 'E2EE_CONSENT_REQUIRED');
+        }
+        if (sender.deviceId !== e2ee.deviceId || sender.identityPublicKey !== e2ee.ik ||
+            peer.deviceId !== e2ee.recipientDeviceId || peer.identityPublicKey !== e2ee.recipientIdentity ||
+            (e2ee.init && peer.signedPreKeyId !== e2ee.init.spkId)) return refused(409, 'E2EE_DEVICE_CHANGED');
+        // A retry is acknowledged only after checking both active identities.
         const prior = await findSent(tx.directMessage, { scope, localId });
         if (prior) {
             if (!isDeepStrictEqual(prior.metadata?.e2ee, e2ee)) return refused(409, 'MESSAGE_ID_CONFLICT');
             return { id: prior.id };
         }
-        const devices = await tx.$queryRaw`
-            SELECT "userId", "deviceId", "identityPublicKey", "signedPreKeyId", "signingPublicKey", "bindingSignature"
-              FROM "E2EEDevice" WHERE "userId" IN (${userId}, ${receiverId}) AND "isActive"
-              ORDER BY "userId" FOR SHARE`;
-        const sender = devices.find(d => d.userId === userId);
-        const peer = devices.find(d => d.userId === receiverId);
-        if (devices.length !== 2 || sender?.deviceId !== e2ee.deviceId || sender.identityPublicKey !== e2ee.ik ||
-            peer?.deviceId !== e2ee.recipientDeviceId || peer.identityPublicKey !== e2ee.recipientIdentity ||
-            (e2ee.init && peer.signedPreKeyId !== e2ee.init.spkId)) return refused(409, 'E2EE_DEVICE_CHANGED');
         if (e2ee.init?.otpkId != null && !await tx.e2eeOneTimePreKey.findFirst({
             where: { userId: receiverId, deviceId: peer.deviceId, keyId: e2ee.init.otpkId, claimedBy: userId, isUsed: true },
             select: { id: true },

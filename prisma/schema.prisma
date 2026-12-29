@@ -2421,6 +2421,9 @@ model Friendship {
   requester User @relation("FriendshipRequester", fields: [requesterId], references: [id], onDelete: Cascade)
   addressee User @relation("FriendshipAddressee", fields: [addresseeId], references: [id], onDelete: Cascade)
 
+  // Once both friends consent, cleartext sends stay closed across device changes.
+  encryptionRequired Boolean @default(false)
+  encryptionConsent FriendEncryptionConsent?
   directMessages DirectMessage[]
   peerTransfers  PeerTransfer[]
   // Phase UI-4 (2026-05-26): Tickets Engine
@@ -8941,7 +8944,21 @@ model RestrictedObligation {
 // keystore. These models replace the pre-r40 E2EEPreKeyBundle /
 // E2EEOneTimePreKey / E2EESession models, which stored server-side private
 // identity/session material and made the server a decryption authority.
+// Both approvals name the same two active directory enrollments. No keys
+// or message content are copied here. Only the account owner may approve.
+model FriendEncryptionConsent {
+  friendshipId        String @id
+  requesterEnrollment String
+  addresseeEnrollment String
+  requesterApproved   Boolean @default(false)
+  addresseeApproved   Boolean @default(false)
+  updatedAt           DateTime @updatedAt
+
+  friendship Friendship @relation(fields: [friendshipId], references: [id], onDelete: Cascade)
+}
+
 model E2eeDevice {
+  enrollmentId          String   @default(dbgenerated("gen_random_uuid()::text"))
   id                    String   @id @default(uuid())
   userId                Int
   deviceId              String   @db.VarChar(128)

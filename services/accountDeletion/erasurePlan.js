@@ -91,6 +91,7 @@ const CLASSIFICATION = Object.freeze({
     ExternalPaymentEvent: LS(['receipt'], 'remove private proof pictures for both sides of a closed account'),
     Notification: L(ACTION.ERASE, 'the person\'s inbox'),
     CustomerAddress: L(ACTION.ERASE, 'saved delivery addresses'),
+    FriendEncryptionConsent: L(ACTION.ERASE, 'device approvals for private friendships'),
     E2eeDevice: L(ACTION.ERASE, 'chat encryption device keys'),
     E2eeOneTimePreKey: L(ACTION.ERASE, 'chat encryption one-time keys'),
     PresenceChallenge: L(ACTION.ERASE, 'presence check data'),
@@ -357,6 +358,13 @@ const STATEMENTS = Object.freeze([
     }),
     del('notification', 'notification', byUser('userId')),
     del('customerAddress', 'customerAddress', byUser('userId')),
+    ...['requesterId', 'addresseeId'].map(side => {
+        const where = byUser(side);
+        return {
+            ...del('friendEncryptionConsent.' + side, 'friendEncryptionConsent', where),
+            scope: { model: 'friendship', where, pick: 'id', into: 'friendshipId' },
+        };
+    }),
     del('e2eeDevice', 'e2eeDevice', byUser('userId')),
     del('e2eeOneTimePreKey', 'e2eeOneTimePreKey', byUser('userId')),
     del('presenceChallenge', 'presenceChallenge', byUser('userId')),
