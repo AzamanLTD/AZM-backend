@@ -133,7 +133,7 @@ describe('temporary previews in a foreground app', () => {
     }
     const direct = {
         id: 'stored', friendshipId: 'f1', senderId: ME, receiverId: FRIEND,
-        sender: { username: 'ama' }, content: SECRET, localId: 'local-only',
+        sender: { id: ME, username: 'ama' }, content: SECRET, localId: 'local-only',
     };
     const group = { id: 'in-group', groupId: 'g1', senderId: ME, sender: direct.sender, content: '@kofi hello' };
 
@@ -171,9 +171,72 @@ describe('temporary previews in a foreground app', () => {
         expect(presence).toHaveBeenCalledTimes(1);
         expect(member.volatile.emit).toHaveBeenCalledWith('chat_preview', {
             userId: '2', title: 'Osu Runners', body: 'ama named you',
-            data: { messageId: 'in-group', type: 'GROUP_CHAT', groupId: 'g1', route: '/group/g1' },
+            data: { messageId: 'in-group', type: 'GROUP_CHAT', groupId: 'g1', route: '/group/g1', senderId: '1', senderName: 'ama' },
         });
         expect(pushed()).toEqual(tokens([MEMBER]));
+    });
+
+    test('a group shows its actual writer only on the live banner, without adding fields to the other member’s push', async () => {
+        const original = process.env.CLOUDINARY_CLOUD_NAME;
+        process.env.CLOUDINARY_CLOUD_NAME = 'azaman-test';
+        try {
+            const phoneA = phone(FRIEND, 'app');
+            const profilePictureUrl = 'https://res.cloudinary.com/azaman-test/image/upload/v1/azaman/users/avatars/a.jpg';
+            const sender = { ...direct.sender, displayName: 'Ama Mensah', profilePictureUrl };
+            const handlers = { user: { findUnique: jest.fn() } };
+            const w = world({
+                presence: async () => [phoneA], handlers,
+                people: { [FRIEND]: { notificationPrefs: { messageText: false } } },
+            });
+            await pushGroupMessage({ ...w, message: {
+                ...group, sender, senderPhotoUrl: 'https://outside.example', senderName: 'not Ama',
+            } });
+            expect(handlers.user.findUnique).not.toHaveBeenCalled();
+            expect(phoneA.volatile.emit).toHaveBeenCalledWith('chat_preview', {
+                userId: '2', title: 'Osu Runners', body: 'Ama Mensah named you',
+                data: {
+                    messageId: 'in-group', type: 'GROUP_CHAT', groupId: 'g1', route: '/group/g1',
+                    senderId: '1', senderName: 'Ama Mensah', senderPhotoUrl: profilePictureUrl,
+                },
+            });
+            expect(sendPushNotification.mock.calls[0][3]).toEqual({
+                messageId: 'in-group', type: 'GROUP_CHAT', groupId: 'g1', route: '/group/g1', recipientId: '3',
+            });
+        } finally {
+            if (original === undefined) delete process.env.CLOUDINARY_CLOUD_NAME;
+            else process.env.CLOUDINARY_CLOUD_NAME = original;
+        }
+    });
+
+    test.each(['/uploads/avatars/a.png', 'https://lh3.googleusercontent.com/a-/account_x=s96-c'])(
+        'a personal preview uses the stored avatar at %s', async profilePictureUrl => {
+            const device = phone(FRIEND, 'phone');
+            const w = world({ presence: async () => [device] });
+            await pushDirectMessage({ ...w, message: { ...direct, sender: { ...direct.sender, profilePictureUrl } } });
+            expect(device.volatile.emit.mock.calls[0][1].data).toEqual({
+                messageId: 'stored', type: 'FRIEND_CHAT', friendshipId: 'f1', senderId: '1',
+                route: '/friends/chat/f1', senderPhotoUrl: profilePictureUrl,
+            });
+            expect(pushed()).toEqual([]);
+        });
+
+    test.each([
+        [ME, 'https://external.example/avatars/a.png'],
+        [ME, '/uploads/proofs/id.png'],
+        [ME, 'https://lh3.googleusercontent.com/a/x?token=secret'],
+        [ME, 'https://lh3.googleusercontent.com.external.example/a/x'],
+        [MEMBER, '/uploads/avatars/a.png'],
+        [ME, null],
+    ])('rejects an untrusted photo on sender %s (%s) while keeping the message', async (id, profilePictureUrl) => {
+        const device = phone(FRIEND, 'phone');
+        const w = world({ presence: async () => [device] });
+        await pushDirectMessage({ ...w, message: {
+            ...direct, sender: { ...direct.sender, id, profilePictureUrl },
+            senderAvatar: '/uploads/avatars/forged.png', metadata: { senderPhotoUrl: '/uploads/avatars/forged.png' },
+        } });
+        expect(device.volatile.emit.mock.calls[0][1].data).toEqual({
+            messageId: 'stored', type: 'FRIEND_CHAT', friendshipId: 'f1', senderId: '1', route: '/friends/chat/f1',
+        });
     });
 
     test('two active group members use one preference read and one block read', async () => {

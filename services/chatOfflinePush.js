@@ -59,12 +59,12 @@ function names(text, username) {
 
 // `recipients` is [{ userId, user, named }], the user read with PUSH_FIELDS.
 // `noticeFor` writes one person's notice.
-async function tellRecipients({ prisma, io, conversation, senderId, recipients, noticeFor }) {
+async function tellRecipients({ prisma, io, conversation, senderId, sender, recipients, noticeFor }) {
     const others = recipients.filter(r => r.user && r.userId !== senderId);
     const active = await activeApps(io, others);
     const away = others.filter(r => !active.has(r.userId) && r.user.fcmToken);
     await Promise.all([
-        preview({ prisma, io, conversation, senderId, recipients: others, active, noticeFor })
+        preview({ prisma, io, conversation, senderId, sender, recipients: others, active, noticeFor })
             .catch(() => logger.warn('[chatPreview] privacy checks unavailable, preview withheld')),
         tellThoseAway({ prisma, conversation, away, noticeFor }),
     ]);
@@ -95,7 +95,7 @@ async function pushDirectMessage({ prisma, io, message, line }) {
         const { friendshipId, senderId, receiverId } = message;
         const user = await prisma.user.findUnique({ where: { id: receiverId }, select: PUSH_FIELDS });
         await tellRecipients({
-            prisma, io, senderId,
+            prisma, io, senderId, sender: message.sender,
             conversation: { friendshipId },
             recipients: [{ userId: receiverId, user }],
             noticeFor: () => ({
@@ -124,7 +124,7 @@ async function pushGroupMessage({ prisma, io, message }) {
         const who = personName(message.sender, 'Someone');
         const line = lineOf(message);
         await tellRecipients({
-            prisma, io, senderId,
+            prisma, io, senderId, sender: message.sender,
             conversation: { groupId },
             recipients: members.map((m) => ({ ...m, named: names(message.content, m.user?.username) })),
             noticeFor: ({ named }) => ({
