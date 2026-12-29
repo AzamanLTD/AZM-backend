@@ -110,3 +110,78 @@ test('the kitchen read permission and floor assignment permission are independen
     await expect(shiftBrief(db, input, now)).rejects.toThrow('kitchen unavailable');
     expect(db.dineInTab.count).toHaveBeenCalledTimes(1);
 });
+
+describe('stock counts after shift handover', () => {
+    function retail() {
+        const db = fixture('RETAIL', ['retail.view']);
+        db.stockCount.findMany = jest.fn().mockResolvedValue([
+            { id: 'created', createdById: 7 },
+            { id: 'sent', createdById: 7 },
+            { id: 'received', createdById: 8 },
+            { id: 'passed-on', createdById: 8 },
+            { id: 'unrelated', createdById: 9 },
+        ]);
+        db.dutyHandover = { findMany: jest.fn().mockResolvedValue([
+            { jobId: 'sent', toUserId: 8 },
+            { jobId: 'received', toUserId: 7 },
+            { jobId: 'passed-on', toUserId: 9 },
+        ]) };
+        return db;
+    }
+
+    test('the original worker keeps untransferred counts and gains only the latest accepted assignments', async () => {
+        const db = retail();
+        const result = await shiftBrief(db, input, now);
+        expect(db.stockCount.findMany).toHaveBeenCalledWith({
+            where: { businessProfileId: 'east', status: { in: ['OPEN', 'COUNTED'] } },
+            select: { id: true, createdById: true },
+        });
+        expect(db.dutyHandover.findMany).toHaveBeenCalledWith({
+            where: {
+                businessProfileId: 'east', kind: 'STOCK', status: 'ACCEPTED',
+                jobId: { in: ['created', 'sent', 'received', 'passed-on', 'unrelated'] },
+            },
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            distinct: ['jobId'],
+            select: { jobId: true, toUserId: true },
+        });
+        expect(db.stockCount.count).not.toHaveBeenCalled();
+        expect(result.metrics[2]).toEqual({ label: 'Stock counts', value: 2 });
+        expect(result.items).toEqual([{ text: 'Stock counts: 2' }]);
+    });
+
+    test.each([
+        ['sent', 7, 8, 0],
+        ['received', 8, 7, 1],
+        ['passed-on', 8, 9, 0],
+        ['created', 7, null, 1],
+    ])('%s changes the personal queue without changing the creator', async (id, createdById, toUserId, value) => {
+        const db = retail();
+        db.stockCount.findMany.mockResolvedValue([{ id, createdById }]);
+        db.dutyHandover.findMany.mockResolvedValue(toUserId ? [{ jobId: id, toUserId }] : []);
+        const result = await shiftBrief(db, input, now);
+        expect(result.metrics[2]).toEqual({ label: 'Stock counts', value });
+        expect(result.items).toEqual(value ? [{ text: 'Stock counts: 1' }] : []);
+    });
+
+    test('only an uninstalled handover table falls back to the creator', async () => {
+        const db = retail();
+        db.stockCount.findMany.mockResolvedValue([{ id: 'only', createdById: 7 }]);
+        db.dutyHandover.findMany.mockRejectedValueOnce({ code: 'P2021' });
+        expect((await shiftBrief(db, input, now)).metrics[2].value).toBe(1);
+        db.dutyHandover.findMany.mockRejectedValueOnce(new Error('handover unavailable'));
+        await expect(shiftBrief(db, input, now)).rejects.toThrow('handover unavailable');
+        db.stockCount.findMany.mockRejectedValueOnce({ code: 'P2021' });
+        await expect(shiftBrief(db, input, now)).rejects.toMatchObject({ code: 'P2021' });
+    });
+
+    test('revoked access or an empty queue never reads transfer history', async () => {
+        const db = retail();
+        db.stockCount.findMany.mockResolvedValue([]);
+        expect((await shiftBrief(db, input, now)).metrics[2].value).toBe(0);
+        resolvePermissions.mockResolvedValue([]);
+        expect((await shiftBrief(db, input, now)).checked).toEqual(['Pending cover requests']);
+        expect(db.stockCount.findMany).toHaveBeenCalledTimes(1);
+        expect(db.dutyHandover.findMany).not.toHaveBeenCalled();
+    });
+});

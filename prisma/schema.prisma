@@ -6466,6 +6466,25 @@ model FloorHandover {
   @@index([tabId, status])
 }
 
+model DutyHandover {
+  id                String    @id @default(uuid())
+  businessProfileId String
+  kind              String
+  jobId             String
+  locationId        String?
+  jobVersion        DateTime
+  fromUserId        Int
+  toUserId          Int
+  fromShiftId       String
+  toShiftId         String
+  status            String    @default("PENDING")
+  createdAt         DateTime  @default(now())
+  expiresAt         DateTime
+  decidedAt         DateTime?
+
+  @@index([businessProfileId, kind, jobId, createdAt], map: "DutyHandover_scope")
+}
+
 model DineInTabItem {
   id            String   @id @default(uuid())
   dineInTabId   String

@@ -67,6 +67,7 @@ const EVENTS = Object.freeze({
     WAITER_CONFIRM_NEEDED: 'waiter_confirm_needed',
     WAITER_BILL_ASKED: 'waiter_bill_asked',
     FLOOR_TAB_UPDATED: 'floor_tab_updated',
+    DUTY_HANDOVER_CHANGED: 'duty_handover_changed',
     SHOP_ORDER_NEW: 'shop_order_new',
     SHOP_ORDER_UPDATED: 'shop_order_updated',
     // A table booking or the app waitlist changed (2026-12-08): to the

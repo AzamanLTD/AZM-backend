@@ -2,6 +2,38 @@ const { findActiveEmployment } = require('../businessSelection');
 const { resolvePermissions } = require('../../middleware/requirePermission');
 const { OPEN_SHIFT } = require('./shiftService');
 
+async function stockDuties(db, businessProfileId, userId) {
+    const where = { businessProfileId, status: { in: ['OPEN', 'COUNTED'] } };
+    // During rollout an older Prisma client only knows about the creator.
+    if (!db.dutyHandover?.findMany) {
+        return db.stockCount.count({ where: { ...where, createdById: userId } });
+    }
+    const open = await db.stockCount.findMany({
+        where, select: { id: true, createdById: true },
+    });
+    if (!open.length) return 0;
+    // Resolve the latest acceptance across all recipients before filtering
+    // by worker. A second transfer must remove the first recipient's duty.
+    let accepted;
+    try {
+        accepted = await db.dutyHandover.findMany({
+            where: {
+                businessProfileId, kind: 'STOCK', status: 'ACCEPTED',
+                jobId: { in: open.map(count => count.id) },
+            },
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            distinct: ['jobId'],
+            select: { jobId: true, toUserId: true },
+        });
+    } catch (error) {
+        // Only a missing handover table means the migration is still pending.
+        if (error.code !== 'P2021') throw error;
+        accepted = [];
+    }
+    const assigned = new Map(accepted.map(row => [row.jobId, row.toUserId]));
+    return open.filter(count => (assigned.get(count.id) ?? count.createdById) === userId).length;
+}
+
 // Only personal assignments. Never count the whole outlet's queue here.
 // The labels also tell the worker what this check actually covered.
 async function duties(db, employee, permissions) {
@@ -30,9 +62,7 @@ async function duties(db, employee, permissions) {
         }
         case 'RETAIL':
             if (can('retail.view')) {
-                return [['Stock counts', await db.stockCount.count({ where: {
-                    businessProfileId, createdById: userId, status: { in: ['OPEN', 'COUNTED'] },
-                } })]];
+                return [['Stock counts', await stockDuties(db, businessProfileId, userId)]];
             }
             break;
         case 'HOSPITALITY':
