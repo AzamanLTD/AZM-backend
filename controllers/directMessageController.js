@@ -1,3 +1,4 @@
+const transactionRecords = require('../services/chat/transactionRecords');
 // controllers/directMessageController.js
 // =============================================================================
 // AZAMAN V3 — DIRECT MESSAGING CONTROLLER
@@ -60,19 +61,23 @@ exports.getMessages = async (req, res) => {
         // The other friend's public face, so the thread header shows their
         // photo (the app read result.friend, which this route never sent).
         const friendId = friendship.requesterId === userId ? friendship.addresseeId : friendship.requesterId;
+        const records = req.query.view === 'transactions';
+        const where = records
+            ? { friendshipId, deletedAt: null, messageType: { in: transactionRecords.direct } }
+            : { friendshipId };
         const [messages, total, friend] = await Promise.all([
             prisma.directMessage.findMany({
-                where: { friendshipId },
+                where,
                 include: {
                     sender: {
                         select: { id: true, username: true, displayName: true, profilePictureUrl: true }
                     }
                 },
-                orderBy: { createdAt: 'desc' },
+                orderBy: records ? [{ createdAt: 'desc' }, { id: 'desc' }] : { createdAt: 'desc' },
                 skip,
                 take: limit
             }),
-            prisma.directMessage.count({ where: { friendshipId } }),
+            prisma.directMessage.count({ where }),
             // The header face is decoration: if it cannot be read, the
             // thread still opens and the header shows initials.
             Promise.resolve()
@@ -97,6 +102,7 @@ exports.getMessages = async (req, res) => {
         return res.status(200).json({
             success: true,
             messages: chronological,
+            ...(records ? { view: 'transactions' } : {}),
             friend: friend || null,
             disappearAfterSeconds: friendship.disappearAfterSeconds ?? null,
             total,
@@ -497,6 +503,10 @@ exports.deleteMessage = async (req, res) => {
 
         const msg = await prisma.directMessage.findUnique({ where: { id } });
         if (!msg || msg.senderId !== userId) return res.status(403).json({ error: 'Unauthorized' });
+
+        if (transactionRecords.isRecord(msg)) {
+            return res.status(409).json({ success: false, message: 'Transaction records stay in this chat.' });
+        }
 
         const [{ isStarred }] = await withOwnStars(prisma, 'direct', userId, [msg]);
         const updated = await prisma.directMessage.update({

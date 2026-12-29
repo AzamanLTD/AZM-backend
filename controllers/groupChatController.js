@@ -1,3 +1,4 @@
+const transactionRecords = require('../services/chat/transactionRecords');
 // controllers/groupChatController.js
 // =============================================================================
 // AZAMAN — GROUP CHAT CONTROLLER  (Master Sprint, 2026-05-27)
@@ -269,10 +270,11 @@ exports.getGroupMessagesPaginated = async (req, res) => {
     });
     if (!member) return res.status(403).json({ error: 'Not a member' });
 
+    const records = req.query.view === 'transactions';
     const query = {
-      where: { groupId },
+      where: records ? { groupId, deletedAt: null, type: { in: transactionRecords.group } } : { groupId },
       take: limit,
-      orderBy: { createdAt: 'desc' },
+      orderBy: records ? [{ createdAt: 'desc' }, { id: 'desc' }] : { createdAt: 'desc' },
       include: {
         sender: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } }
       }
@@ -292,6 +294,7 @@ exports.getGroupMessagesPaginated = async (req, res) => {
       success: true,
       messages: await withCurrentQuotes(prisma.groupMessage, { groupId }, own.map(visibleMessage)),
       nextCursor,
+      ...(records ? { view: 'transactions' } : {}),
       disappearAfterSeconds: await timerOfGroup(prisma, groupId),
     });
   } catch (error) { res.status(500).json({ error: 'Server error' }); }

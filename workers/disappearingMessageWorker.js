@@ -1,3 +1,4 @@
+const transactionRecords = require('../services/chat/transactionRecords');
 // workers/disappearingMessageWorker.js
 // =============================================================================
 // AZAMAN — DISAPPEARING MESSAGE SWEEP WORKER (Phase 2)
@@ -68,6 +69,7 @@ class DisappearingMessageWorker {
             // 2. Direct messages (DirectMessage)
             const dmDeleted = await this.prisma.directMessage.deleteMany({
                 where: {
+                    messageType: { notIn: transactionRecords.direct },
                     expiresAt: { lte: now },
                     deletedAt: null,
                 },
@@ -77,6 +79,7 @@ class DisappearingMessageWorker {
             // 3. Group messages (GroupMessage)
             const gmDeleted = await this.prisma.groupMessage.deleteMany({
                 where: {
+                    type: { notIn: transactionRecords.group },
                     expiresAt: { lte: now },
                     deletedAt: null,
                 },

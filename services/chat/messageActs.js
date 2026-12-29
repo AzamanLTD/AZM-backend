@@ -1,3 +1,4 @@
+const transactionRecords = require('./transactionRecords');
 // services/chat/messageActs.js
 // =============================================================================
 // Reacting to, editing and deleting one chat message, from the live connection.
@@ -153,6 +154,7 @@ async function remove({ prisma, io }, userId, { messageId, context } = {}) {
         model = prisma.directMessage;
         msg = await model.findUnique({ where: { id: messageId } });
         if (!msg || msg.senderId !== userId) return no('gone');
+        if (transactionRecords.isRecord(msg)) return no('transaction_record');
         if (msg.deletedAt) return OK;
         rooms = friendRooms(msg);
     } else if (context === 'group') {
@@ -163,6 +165,7 @@ async function remove({ prisma, io }, userId, { messageId, context } = {}) {
         const member = await membership(prisma, msg.groupId, userId);
         if (!member) return no('not_member');
         if (msg.senderId !== userId && member.role !== 'ADMIN') return no('not_allowed');
+        if (transactionRecords.isRecord(msg)) return no('transaction_record');
         if (msg.deletedAt) return OK;
         rooms = await groupRooms(prisma, msg.groupId);
     } else {
