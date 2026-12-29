@@ -263,6 +263,11 @@ router.get('/employees/me', wrap(async (req, res) => {
         effectivePermissions = await withFuelBoardAccess(prisma, {
             userId: req.user.id, businessProfileId: employee.businessProfileId, permissions: effectivePermissions,
         });
+    } else if (employee.businessProfile?.category === 'HOSPITALITY') {
+        const { withStayEventAccess } = require('../services/access/stayEventAccess');
+        effectivePermissions = await withStayEventAccess(prisma, {
+            userId: req.user.id, businessProfileId: employee.businessProfileId, permissions: effectivePermissions,
+        });
     }
     res.json({
         success: true,

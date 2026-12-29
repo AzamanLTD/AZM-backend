@@ -51,6 +51,7 @@ const PERMISSION_KEYS = {
     { key: 'hotel.rooms.manage',      label: 'Manage rooms',             module: 'Hotels' },
     { key: 'hotel.rates.manage',      label: 'Manage rate calendar',     module: 'Hotels' },
     { key: 'hotel.front_desk.manage', label: 'Front desk operations',    module: 'Hotels' },
+    { key: 'hotel.events.admit',      label: 'Admit event guests',       module: 'Hotels' },
     { key: 'hotel.housekeeping.manage', label: 'Manage housekeeping',   module: 'Hotels' },
     { key: 'hotel.housekeeping.inspect', label: 'Inspect housekeeping',  module: 'Hotels' },
     { key: 'hotel.guests.view',       label: 'View guests',              module: 'Hotels' },

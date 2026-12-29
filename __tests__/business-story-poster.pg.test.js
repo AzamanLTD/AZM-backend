@@ -134,6 +134,97 @@ run('business stories (real PostgreSQL)', () => {
         expect(await db.auditLog.count({ where: { targetType: 'STAY_EVENT', targetId: String(row.id), actorId: Number(owner) } })).toBe(2);
     });
 
+    it('requires an explicit hotel-wide door grant, independent of publishing, and rechecks it on scan', async () => {
+        const app = appForTest();
+        const businessProfileId = shops[0].id;
+        const key = 'hotel.events.admit';
+        const { EmployeeService } = require('../services/businessOS/employeeService');
+        const { resolveBusinessActor } = require('../services/businessActor');
+        const employees = new EmployeeService(db);
+        const actor = { id: shops[0].userId, permissions: ['*'] };
+        const hotel = data => db.businessProfile.update({ where: { id: businessProfileId }, data });
+        await hotel({ category: 'HOSPITALITY' });
+        const member = await db.businessEmployee.create({
+            data: { businessProfileId, userId: worker.id, role: 'MANAGER', permissions: ['marketing.publish'] },
+        });
+        const grant = permissions => employees.updatePermissions(member.id, businessProfileId, permissions, { actor });
+        const update = data => db.businessEmployee.update({ where: { id: member.id }, data });
+        const profile = () => resolveBusinessActor(db, {
+            user: { id: worker.id }, headers: { 'x-azaman-business': businessProfileId },
+        }, { forStaffProfile: true });
+        const eventStartsAt = new Date(Date.now() - 60000).toISOString();
+        const eventEndsAt = new Date(Date.now() + 3600000).toISOString();
+        const live = await story({ businessProfileId, eventStartsAt, eventEndsAt, expiresAt: eventEndsAt });
+        await db.stayEventRsvp.create({ data: { storyId: live.id, userId: friend.id } });
+        const path = '/api/stories/' + live.id;
+        const base = { businessProfileId, expectedStartsAt: eventStartsAt };
+        const as = r => r.set('x-member', String(worker.id)).set('x-azaman-business', businessProfileId);
+        const report = () => as(request(app).get('/api/stories/events/attendance')).query({ businessProfileId });
+        const schedule = () => as(request(app).get('/api/stories/events/manage')).query({ businessProfileId });
+        const issue = await request(app).post(path + '/entry-pass').set('x-member', String(friend.id)).send(base);
+        expect(issue.status).toBe(200);
+        const scan = () => as(request(app).post(path + '/admit')).send({ ...base, pass: issue.body.pass });
+        const refused = async () => {
+            for (const result of [await report(), await scan()]) {
+                expect(result.status).toBe(403);
+                expect(result.body).toMatchObject({ success: false, code: 'EVENT_PERMISSION', requiredPermission: key });
+            }
+        };
+        expect((await schedule()).status).toBe(200);
+        await refused();
+        await grant([key]);
+        expect((await schedule()).status).toBe(403);
+        expect((await as(request(app).put(path + '/schedule')).send({
+            ...base, expectedEndsAt: eventEndsAt, cancel: true,
+        })).status).toBe(403);
+        expect((await profile()).permissions).toEqual([key]);
+        expect((await report()).body.events).toMatchObject([{ id: live.id, attending: 1, admitted: 0 }]);
+        await update({ status: 'SUSPENDED' });
+        await refused();
+        await update({ status: 'ACTIVE' });
+        await hotel({ isSuspended: true });
+        await refused();
+        await hotel({ isSuspended: false, category: 'RETAIL' });
+        await refused();
+        await hotel({ category: 'HOSPITALITY' });
+
+        // A legacy full-access employee can still operate the door. A role
+        // restricted to one outlet cannot read the whole hotel's report.
+        await update({ permissions: ['*'] });
+        expect((await report()).status).toBe(200);
+        const location = await db.businessLocation.create({
+            data: { businessProfileId, label: 'Annex', address: 'Accra', latitude: 5.56, longitude: -0.18 },
+        });
+        const role = await db.businessRole.create({
+            data: { businessProfileId, key: 'DOOR', label: 'Event door', permissions: [key] },
+        });
+        try {
+            const assignment = await db.employeeRoleAssignment.create({
+                data: { employeeId: member.id, businessProfileId, locationId: location.id, roleId: role.id },
+            });
+            const edit = data => db.employeeRoleAssignment.update({ where: { id: assignment.id }, data });
+            await refused();
+            expect((await profile()).permissions).not.toContain(key);
+            expect((await profile()).permissions).not.toContain('*');
+            await grant([key]);
+            await edit({ locationId: null, revokes: [key] });
+            await refused();
+            await edit({ revokes: [], expiresAt: new Date(Date.now() - 1000) });
+            await refused();
+            await edit({ expiresAt: null });
+            expect((await report()).status).toBe(200);
+            await grant([]);
+            await refused();
+            await grant([key]);
+            expect((await scan()).status).toBe(200);
+            expect((await report()).body.events).toMatchObject([{ id: live.id, attending: 1, admitted: 1 }]);
+            expect((await scan()).status).toBe(409);
+        } finally {
+            await db.employeeRoleAssignment.deleteMany({ where: { roleId: role.id } });
+            await db.businessRole.delete({ where: { id: role.id } });
+        }
+    });
+
     it('rotates private passes and records only one admission across concurrent scanners', async () => {
         const app = appForTest();
         const businessProfileId = shops[0].id;

@@ -39,6 +39,16 @@ test('no two rights share a label, so a person can tell them apart', () => {
     expect(labels.filter((label, i) => labels.indexOf(label) !== i)).toEqual([]);
 });
 
+test('an owner can grant the Stay door separately without changing any staff defaults', () => {
+    const key = 'hotel.events.admit';
+    expect(ALL_KEYS.filter(k => k === key)).toEqual([key]);
+    expect(words.rightsInWords()).toContainEqual(expect.objectContaining({ key, group: 'ROOMS', label: 'Admit event guests' }));
+    for (const role of words.rolesInWords()) {
+        expect(role.permissions).not.toContain(key);
+        expect(role.permissions).not.toContain('*');
+    }
+});
+
 test('every role that can be given has its own words, its rights and kinds of business that exist', () => {
     const roles = words.rolesInWords();
     expect(roles.map((r) => r.role)).toEqual(ASSIGNABLE_EMPLOYEE_ROLES);
