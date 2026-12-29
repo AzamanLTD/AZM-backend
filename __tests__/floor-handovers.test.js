@@ -140,3 +140,15 @@ test('active and cancelled offers do not need manager intervention', async () =>
     await f.act('CANCEL', 1);
     expect((await manager()).review).toEqual([]);
 });
+
+test('desk handovers identify the branch and table without the guest label', async () => {
+    const f = fixture();
+    Object.assign(f.tab, { table: { label: 'T7' }, location: { label: 'East' }, guestLabel: 'Hidden guest' });
+    expect((await list(f.db, 'eat', 1)).eligible[0].label).toBe('East · T7');
+    await f.send();
+    const incoming = await list(f.db, 'eat', 2);
+    expect(incoming.offers[0].label).toBe('East · T7');
+    expect(JSON.stringify(incoming)).not.toContain('Hidden guest');
+    await f.act('DECLINE');
+    expect((await list(f.db, 'eat', 7, { canAssign: true })).review[0].label).toBe('East · T7');
+});

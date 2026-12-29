@@ -6,7 +6,17 @@ const reject = (statusCode, code, message) => Object.assign(new Error(message), 
 const changed = () => reject(409, 'HANDOVER_CHANGED', 'This handover changed. Refresh the floor.');
 const unavailable = () => reject(503, 'HANDOVERS_UNAVAILABLE', 'Table handovers are unavailable.');
 const open = { in: ['OPEN', 'FINALIZED'] };
-const columns = { id: true, locationId: true, waiterUserId: true, waiterAssignedAt: true };
+const columns = {
+    id: true, locationId: true, waiterUserId: true, waiterAssignedAt: true,
+    table: { select: { label: true } }, location: { select: { label: true } },
+};
+
+// Portal staff may not have an open floor snapshot. Never use guest names,
+// phone numbers or the tab identifier as the visible handover label.
+function venueLabel(tab) {
+    const name = tab.table?.label?.trim();
+    return name ? { label: [tab.location?.label?.trim(), name].filter(Boolean).join(' · ') } : {};
+}
 const lifetime = 10 * 60 * 1000;
 
 async function run(db, fn) {
@@ -54,7 +64,7 @@ async function unresolved(tx, businessProfileId, staff, now) {
         if (!t || t.locationId !== h.locationId || t.waiterUserId !== h.fromUserId ||
             t.waiterAssignedAt?.getTime() !== h.assignedAt?.getTime()) continue;
         if (h.status === 'DECLINED' || (h.status === 'PENDING' && !current(h, t, staff, now))) {
-            alerts.push({ tabId: t.id, waiterUserId: t.waiterUserId });
+            alerts.push({ tabId: t.id, waiterUserId: t.waiterUserId, ...venueLabel(t) });
         }
     }
     return alerts;
@@ -79,7 +89,7 @@ async function list(db, businessProfileId, userId, { canAssign = false } = {}) {
         const names = await usernames(tx, staff.map(s => s.userId));
         const peer = id => ({ id, username: names.get(id) || null });
         const offers = active.map(h => ({
-            id: h.id, tabId: h.tabId, expiresAt: h.expiresAt,
+            id: h.id, tabId: h.tabId, expiresAt: h.expiresAt, ...venueLabel(byId.get(h.tabId)),
             direction: h.fromUserId === userId ? 'OUT' : 'IN',
             peer: peer(h.fromUserId === userId ? h.toUserId : h.fromUserId),
         }));
@@ -88,7 +98,7 @@ async function list(db, businessProfileId, userId, { canAssign = false } = {}) {
             if (t.waiterUserId !== userId || taken.has(t.id) || !shift(staff, userId, t.locationId)) continue;
             const peers = staff.filter(s => s.userId !== userId && shift(staff, s.userId, t.locationId))
                 .map(s => peer(s.userId));
-            if (peers.length) eligible.push({ tabId: t.id, peers });
+            if (peers.length) eligible.push({ tabId: t.id, peers, ...venueLabel(t) });
         }
         return { offers, eligible, review };
     });
