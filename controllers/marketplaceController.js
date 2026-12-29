@@ -423,6 +423,7 @@ exports.promoteReviewToStory = async (req, res) => {
 
 // GET /api/marketplace/business/:id/stories — business stories (viral loop)
 exports.getBusinessStories = async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
     const prisma = req.app.get('prisma');
     try {
         const reviewSvc = require('../services/reviewStoryService');

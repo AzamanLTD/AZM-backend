@@ -247,6 +247,31 @@ exports.getViewers = async (req, res) => {
     } catch (err) { answerError(res, err, 'getViewers', 'We could not load who has seen this. Try again.'); }
 };
 
+exports.eventDiscovery = async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    try {
+        const events = await require('../services/stayEventLikes').discover(prismaOf(req), req.user.id);
+        return res.json({ success: true, events });
+    } catch (error) {
+        logger.error({ code: error.code }, '[stories] event discovery unavailable');
+        return res.status(500).json({ success: false, message: 'Events are unavailable right now.' });
+    }
+};
+
+exports.eventLike = async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    try {
+        const vote = await require('../services/stayEventLikes').like(prismaOf(req), req.params.id, req.user.id, req.body);
+        return res.json({ success: true, ...vote });
+    } catch (error) {
+        if (error instanceof StoryError) {
+            return res.status(error.status).json({ success: false, code: error.code, message: error.message });
+        }
+        logger.error({ code: error.code }, '[stories] event like unavailable');
+        return res.status(500).json({ success: false, message: 'Check your like again.' });
+    }
+};
+
 exports.eventResponse = async (req, res) => {
     res.set('Cache-Control', 'private, no-store');
     try {

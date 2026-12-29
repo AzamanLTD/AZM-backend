@@ -77,9 +77,12 @@ const getBusinessStories = async (prisma, { businessProfileId, viewerId = null }
     const stories = await prisma.story.findMany({
         where: {
             // Store links carry the public code. Portal and discovery use the internal ID.
-            ...(businessProfileId.startsWith('BIZ-')
-                ? { businessProfile: { bizId: businessProfileId } }
-                : { businessProfileId }),
+            ...(!businessProfileId.startsWith('BIZ-') ? { businessProfileId } : {}),
+            businessProfile: {
+                isSuspended: false,
+                ...(businessProfileId.startsWith('BIZ-') ? { bizId: businessProfileId } : {}),
+            },
+            audience: null,
             expiresAt: { gt: new Date() },
             hiddenAt: null,
         },
@@ -89,7 +92,8 @@ const getBusinessStories = async (prisma, { businessProfileId, viewerId = null }
 
     // The business posted it. Which worker did is told only to that worker, who
     // may delete it; the keys stay for the apps that read a name and a picture.
-    return withOffers(prisma, stories.map(({ businessProfile, ...story }) => ({
+    const annotated = await require('./stayEventLikes').attachLikes(prisma, stories, viewerId);
+    return withOffers(prisma, annotated.map(({ businessProfile, ...story }) => ({
         ...story, userId: story.userId === viewerId ? story.userId : null,
         user: { id: null, username: businessProfile?.businessName ?? null, profilePictureUrl: businessProfile?.logoUrl ?? null },
     })));

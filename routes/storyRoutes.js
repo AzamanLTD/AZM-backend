@@ -13,6 +13,8 @@ router.post('/',              protect, upload.single('file'), storyController.cr
 router.get('/feed',           protect, storyController.getFeed);
 router.get('/selling',        protect, storyController.getSelling);
 router.put('/from/:userId/mute', protect, storyController.muteAuthor);
+router.get('/events/discovery', protect, storyController.eventDiscovery);
+router.put('/:id/like', protect, require('../middleware/banGuardMiddleware').checkBan, storyController.eventLike);
 router.get('/events/manage', protect, storyController.manageEvents);
 router.get('/events/attendance', protect, storyController.eventAttendance);
 router.post('/:id/entry-pass', protect, storyController.eventPass);

@@ -10,7 +10,7 @@ jest.mock('../middleware/authMiddleware', () => ({ protect: (req, res, next) => 
     req.user = { id: Number(req.get('x-member')), role: 'USER' };
     next();
 } }));
-jest.mock('../middleware/banGuardMiddleware', () => ({ protectActive: (_req, _res, next) => next() }));
+jest.mock('../middleware/banGuardMiddleware', () => ({ ...jest.requireActual('../middleware/banGuardMiddleware'), protectActive: (_req, _res, next) => next() }));
 const express = require('express');
 const request = require('supertest');
 const storyRoutes = require('../routes/storyRoutes');
@@ -210,6 +210,62 @@ run('business stories (real PostgreSQL)', () => {
             expect.objectContaining({ id: second.id, attending: 0, admitted: 0 }),
         ]));
         expect(JSON.stringify(history)).not.toMatch(/userId|entryDigest|AZEVENT1|username/);
+    });
+
+    it('ranks public live events first, then independent likes with no identities or extra places', async () => {
+        const app = appForTest();
+        const discover = user => request(app).get('/api/stories/events/discovery').set('x-member', String(user));
+        const vote = (row, liked, user = friend.id, start = row.eventStartsAt) =>
+            request(app).put('/api/stories/' + row.id + '/like').set('x-member', String(user))
+                .send({ liked, userId: worker.id, expectedStartsAt: start.toISOString() });
+        const now = Date.now();
+        const time = offset => new Date(now + offset * 60000);
+        const post = (hotel, start, end = 60, extra = {}) => story({
+            businessProfileId: hotel.id, eventStartsAt: time(start), eventEndsAt: time(end),
+            expiresAt: time(end), caption: 'Show #event', ...extra,
+        });
+        const a = await post(shops[0], 5);
+        expect((await vote(a, true)).status).toBe(404);
+        await db.businessProfile.updateMany({ where: { id: { in: shops.map(s => s.id) } }, data: { category: 'HOSPITALITY' } });
+        const b = await post(shops[1], 10);
+        await db.stayEventRsvp.create({ data: { storyId: a.id, userId: friend.id } });
+        const mine = await discover(friend.id);
+        expect(mine.headers['cache-control']).toMatch(/private, no-store/);
+        expect(mine.body.events.map(e => e.story.id)).toEqual([a.id, b.id]);
+        expect(mine.body.events[0].story.likeCount).toBe(0);
+        for (const bad of [await post(shops[0], -10, -5), await post(shops[0], 8, 60, { hiddenAt: time(-1) }),
+            await post(shops[0], 8, 60, { audience: 'SELECTED' }), await story({ businessProfileId: shops[0].id })]) {
+            expect((await vote(bad, true, friend.id, time(8))).status).toBe(404);
+        }
+        expect((await vote(b, 'yes')).status).toBe(400);
+        expect((await vote(b, true, friend.id, time(12))).status).toBe(409);
+        const writes = await Promise.all([vote(b, true), vote(b, true)]);
+        for (const res of writes) {
+            expect(res.body).toEqual({ success: true, storyId: String(b.id), liked: true, likeCount: 1 });
+        }
+        const other = (await discover(worker.id)).body.events;
+        expect(other.map(e => e.story.id)).toEqual([b.id, a.id]);
+        expect(other[0].story).toMatchObject({ likeCount: 1, liked: false });
+        expect(JSON.stringify(other)).not.toMatch(/userId|eventLikes|eventRsvps|_count|email/);
+        const [poster] = await getBusinessStories(db, { businessProfileId: shops[1].bizId, viewerId: friend.id });
+        expect(poster).toMatchObject({ liked: true, likeCount: 1 });
+        expect((await vote(b, true, worker.id)).body.likeCount).toBe(2);
+        const live = await post(shops[0], -5);
+        expect((await discover(friend.id)).body.events.map(e => e.story.id)).toEqual([live.id, b.id]);
+        expect((await vote(live, true)).body.liked).toBe(true);
+        expect((await vote(b, false)).body.likeCount).toBe(1);
+        expect((await vote(b, false)).body.likeCount).toBe(1);
+        expect(await db.stayEventRsvp.count({ where: { storyId: b.id } })).toBe(0);
+        for (const data of [{ isPubliclyDiscoverable: false }, { isPausedByOwner: true }, { isSuspended: true }, { isTesting: true }]) {
+            await db.businessProfile.update({ where: { id: shops[0].id }, data });
+            expect((await vote(live, true)).status).toBe(404);
+            expect((await discover(friend.id)).body.events.map(e => e.story.id)).toEqual([b.id]);
+            await db.businessProfile.update({ where: { id: shops[0].id }, data: {
+                isPubliclyDiscoverable: true, isPausedByOwner: false, isSuspended: false, isTesting: false,
+            } });
+        }
+        await db.story.delete({ where: { id: live.id } });
+        expect(await db.stayEventLike.count({ where: { storyId: live.id } })).toBe(0);
     });
 
     it('reserves the last place once and releases it without exposing attendee identities', async () => {

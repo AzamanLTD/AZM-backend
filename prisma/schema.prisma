@@ -1005,6 +1005,7 @@ model User {
 
   createdAt           DateTime                @default(now())
   eventRsvps          StayEventRsvp[]
+  eventLikes          StayEventLike[]
   stories             Story[]
   storyHighlights     StoryHighlight[]
   storyCloseFriends   StoryCloseFriend[]      @relation("StoryCloseFriendOwner")
@@ -6132,6 +6133,18 @@ model SavedMomoAccount {
 // STORIES (TELEGRAM INSPIRED)
 // =============================================================================
 
+// A private preference for discovery. It grants no place or entry pass.
+model StayEventLike {
+  storyId   Int
+  userId    Int
+  createdAt DateTime @default(now())
+  story     Story    @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([storyId, userId])
+  @@index([userId, createdAt])
+}
+
 model StayEventRsvp {
   entryDigest    String?   @unique
   entryExpiresAt DateTime?
@@ -6161,6 +6174,7 @@ model Story {
   eventLocation String? @db.VarChar(120)
   eventCapacity Int?
   eventRsvps    StayEventRsvp[]
+  eventLikes    StayEventLike[]
   boostAzmSpent Decimal  @default(0.0) @db.Decimal(20, 8)
   createdAt     DateTime @default(now())
   // Azaman hid it after a report (services/contentHideService.js): nobody sees it.

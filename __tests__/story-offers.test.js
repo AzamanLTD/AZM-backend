@@ -220,6 +220,7 @@ describe('every read tells how it is now', () => {
         expect(await both(id)).toEqual({ items: [['mug', '45.50', 'PAUSED']], state: 'PAUSED' });
         db.tables.businessProfile[0].isSuspended = true;
         expect(await offersIn(id)).toEqual([]);
+        expect(await getBusinessStories(db, { businessProfileId: 'shop' })).toEqual([]);
     });
 
     test('a story without items has none; a failed read is unknown, and the stories still load', async () => {

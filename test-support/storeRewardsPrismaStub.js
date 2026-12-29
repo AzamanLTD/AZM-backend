@@ -138,6 +138,10 @@ function createStore(seed = {}) {
     const matches = (table, row, where) => Object.entries(expandWhere(table, where)).every(([k, cond]) => {
         if (k === 'OR') return cond.some((w) => matches(table, row, w));
         if (k === 'AND') return cond.every((w) => matches(table, row, w));
+        if (table === 'story' && k === 'businessProfile' && cond) {
+            const linked = tables.businessProfile.find((business) => business.id === row.businessProfileId);
+            return linked && matches('businessProfile', linked, cond);
+        }
         return matchValue(row[k], cond);
     });
 
