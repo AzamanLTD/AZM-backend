@@ -414,7 +414,15 @@ describeIf('Business OS — Shift Management', () => {
         const { ShiftService } = require('../services/businessOS/shiftService');
         const svc = new ShiftService(prisma);
 
-        await expect(svc.clockIn(testShift.id)).rejects.toThrow('Business scope is required');
+        // The shared Jest setup adds an owner context to legacy shift calls.
+        // Exercise the actual unwrapped service for this negative case.
+        let unscoped;
+        jest.isolateModules(() => {
+            const { ShiftService: UnwrappedShiftService } = require('../services/businessOS/shiftService');
+            unscoped = new UnwrappedShiftService(prisma);
+        });
+        await expect(unscoped.clockIn(testShift.id)).rejects.toThrow('Business scope is required');
+        expect((await prisma.shift.findUnique({ where: { id: testShift.id } })).clockInTime).toBeNull();
         const clockedIn = await onShiftAtBusiness(() => svc.clockIn(testShift.id));
         expect(clockedIn.status).toMatch(/CLOCKED_IN|LATE/);
 
