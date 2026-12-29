@@ -92,4 +92,4 @@ async function change(db, req) {
     }, { isolationLevel: 'ReadCommitted', timeout: 30000 });
 }
 
-module.exports = { list, change };
+module.exports = { list, change, authorised };

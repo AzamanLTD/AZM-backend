@@ -79,7 +79,7 @@ run('business stories (real PostgreSQL)', () => {
         const businessProfileId = shops[0].id;
         await db.businessProfile.update({ where: { id: businessProfileId }, data: { category: 'FOOD_BEVERAGE' } });
         const order = await db.businessOrder.create({ data: {
-            businessProfileId, customerId: friend.id, title: 'Lunch', orderRef: 'lunch-' + friend.id,
+            businessProfileId, customerId: friend.id, title: 'Lunch', orderRef: 'lunch-' + friend.id, currency: 'GHS', amountGhs: '25.00',
         } });
         try {
             const get = (path, user) => request(app).get('/api/storefront/me/orders' + path).set('x-member', String(user));
@@ -125,6 +125,84 @@ run('business stories (real PostgreSQL)', () => {
         const notices = await db.notification.findMany({ where: { userId: { in: [friend.id, worker.id] } }, orderBy: { createdAt: 'asc' } });
         expect(notices.map(n => [n.userId, n.actionPayload.type])).toEqual([[friend.id, 'EVENT_RESCHEDULED'], [friend.id, 'EVENT_CANCELLED']]);
         expect(await db.auditLog.count({ where: { targetType: 'STAY_EVENT', targetId: String(row.id), actorId: Number(owner) } })).toBe(2);
+    });
+
+    it('rotates private passes and records only one admission across concurrent scanners', async () => {
+        const app = appForTest();
+        const businessProfileId = shops[0].id;
+        const owner = shops[0].userId;
+        await db.businessProfile.updateMany({ where: { id: { in: shops.map(s => s.id) } }, data: { category: 'HOSPITALITY' } });
+        const eventStartsAt = new Date(Date.now() - 60000).toISOString();
+        const eventEndsAt = new Date(Date.now() + 3600000).toISOString();
+        const fixture = { businessProfileId, eventStartsAt, eventEndsAt, expiresAt: eventEndsAt, caption: 'Jazz #event' };
+        const first = await story(fixture);
+        const second = await story(fixture);
+        const upcoming = await story({ ...fixture, eventStartsAt: new Date(Date.now() + 300000) });
+        const where = { storyId: first.id, userId: friend.id };
+        await db.stayEventRsvp.createMany({ data: [where, { ...where, userId: worker.id }, { ...where, storyId: upcoming.id }] });
+        const base = { businessProfileId, expectedStartsAt: eventStartsAt };
+        const post = (id, action, member, data, header = businessProfileId) =>
+            request(app).post('/api/stories/' + id + '/' + action)
+                .set('x-member', String(member)).set('x-azaman-business', header).send(data);
+        const issue = () => post(first.id, 'entry-pass', friend.id, base);
+        const scan = (pass, actor = owner) => post(first.id, 'admit', actor, { ...base, pass });
+        const report = (actor = owner) => request(app).get('/api/stories/events/attendance')
+            .set('x-member', String(actor)).set('x-azaman-business', businessProfileId).query({ businessProfileId });
+        expect((await post(first.id, 'entry-pass', owner, { ...base, userId: friend.id })).status).toBe(403);
+        expect((await post(upcoming.id, 'entry-pass', friend.id, {
+            ...base, expectedStartsAt: upcoming.eventStartsAt.toISOString(),
+        })).status).toBe(409);
+        expect((await post(first.id, 'entry-pass', friend.id, { ...base, businessProfileId: shops[1].id })).status).toBe(409);
+        const prior = await issue();
+        expect(prior.headers['cache-control']).toContain('no-store');
+        expect(prior.body.pass).toMatch(/^AZEVENT1\.[A-Za-z0-9_-]{43}$/);
+        expect(Date.parse(prior.body.expiresAt) - Date.parse(prior.body.issuedAt)).toBe(120000);
+        expect(Date.parse(prior.body.expiresAt)).toBeLessThanOrEqual(Date.now() + 120000);
+        const stored = await db.stayEventRsvp.findFirst({ where });
+        expect(stored.entryDigest).not.toBe(prior.body.pass);
+        await db.stayEventRsvp.updateMany({ where, data: { entryExpiresAt: new Date(Date.now() - 1000) } });
+        expect((await scan(prior.body.pass)).status).toBe(409);
+        const replaced = await issue();
+        const { pass } = (await issue()).body;
+        expect((await scan(replaced.body.pass)).status).toBe(409);
+        expect((await scan(pass, friend.id)).status).toBe(403);
+        expect((await report(friend.id)).status).toBe(403);
+        expect((await post(first.id, 'admit', owner, { ...base, pass }, shops[1].id)).status).toBe(403);
+        expect((await post(first.id, 'admit', shops[1].userId, {
+            ...base, businessProfileId: shops[1].id, pass,
+        }, shops[1].id)).status).toBe(409);
+        expect((await post(second.id, 'admit', owner, { ...base, pass })).status).toBe(409);
+        await db.story.update({ where: { id: first.id }, data: { hiddenAt: new Date() } });
+        expect((await scan(pass)).status).toBe(409);
+        await db.story.update({ where: { id: first.id }, data: { hiddenAt: null } });
+        const pair = await Promise.all([scan(pass), scan(pass)]);
+        expect(pair.map(r => r.status).sort()).toEqual([200, 409]);
+        expect(pair.find(r => r.status === 200).body).toEqual({
+            success: true, storyId: String(first.id), businessProfileId, eventStartsAt, admittedAt: expect.any(String),
+        });
+        expect((await issue()).body).toMatchObject({ admittedAt: expect.any(String) });
+        expect((await issue()).body).not.toHaveProperty('pass');
+        expect(await db.stayEventRsvp.findFirst({ where })).toMatchObject({
+            admittedAt: expect.any(Date), entryDigest: null, entryExpiresAt: null,
+        });
+        expect((await report()).body.events).toEqual([second, first].map(row => ({
+            id: row.id, businessProfileId, eventStartsAt, eventEndsAt, caption: fixture.caption,
+            attending: row === first ? 2 : 0, admitted: row === first ? 1 : 0,
+        })));
+        const remaining = await post(first.id, 'entry-pass', worker.id, base);
+        const ended = new Date(Date.now() - 1000);
+        await db.story.updateMany({ where: { id: { in: [first.id, second.id] } }, data: { expiresAt: ended, eventEndsAt: ended } });
+        expect((await scan(remaining.body.pass)).status).toBe(409);
+        await svc.expireOldStories();
+        await svc.expireOldStories();
+        expect(await db.stayEventRsvp.count({ where: { storyId: first.id } })).toBe(0);
+        const history = (await report()).body.events;
+        expect(history).toHaveLength(2);
+        expect(history).toEqual(expect.arrayContaining([
+            expect.objectContaining({ id: first.id, attending: 2, admitted: 1 }),
+            expect.objectContaining({ id: second.id, attending: 0, admitted: 0 }),
+        ]));
+        expect(JSON.stringify(history)).not.toMatch(/userId|entryDigest|AZEVENT1|username/);
     });
 
     it('reserves the last place once and releases it without exposing attendee identities', async () => {

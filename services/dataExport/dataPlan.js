@@ -145,7 +145,7 @@ const SECTIONS = Object.freeze([
     list('stories', 'Story', mine('userId'), 'mediaUrl caption audience createdAt expiresAt'),
     list('storyHighlights', 'StoryHighlight', mine('userId'), 'title coverUrl createdAt'),
     list('storiesYouViewed', 'StoryView', mine('viewerId'), 'viewedAt', { with: { story: { select: { user: PERSON } } } }),
-    list('eventResponses', 'StayEventRsvp', mine('userId'), 'storyId createdAt', { noId: true }),
+    list('eventResponses', 'StayEventRsvp', mine('userId'), 'storyId createdAt admittedAt', { noId: true }),
     list('storyReactions', 'StoryReaction', mine('userId'), 'emoji createdAt', { with: { story: { select: { user: PERSON } } } }),
 
     // ── Orders and bookings ──────────────────────────────────────────────────
@@ -361,7 +361,7 @@ const LEFT_OUT = Object.freeze({
     ShopReceivingAccountVersion: 'earlier details of ShopReceivingAccount, kept encrypted with the payments made to them',
 
     DevicePairing: BUSINESS_RECORD, ShopReceiptGrant: BUSINESS_RECORD, ShopPaymentActivity: BUSINESS_RECORD, BusinessPayoutRequest: BUSINESS_RECORD,
-    PurchaseOrder: BUSINESS_RECORD, BusinessExpenseNote: BUSINESS_RECORD, StockCount: BUSINESS_RECORD, DineInTabLineSplit: BUSINESS_RECORD, KitchenOrder: BUSINESS_RECORD,
+    SupplierStatementEntry: BUSINESS_RECORD, PurchaseOrder: BUSINESS_RECORD, BusinessExpenseNote: BUSINESS_RECORD, StockCount: BUSINESS_RECORD, DineInTabLineSplit: BUSINESS_RECORD, KitchenOrder: BUSINESS_RECORD,
     FloorHandover: 'shared workplace record linking a table and both workers’ shifts; personal shifts are exported separately',
     DutyHandover: 'shared workplace record linking room or stock duties and both workers’ shifts; personal shifts and room tasks are exported separately',
     KitchenControl: BUSINESS_RECORD, PresenceBeacon: BUSINESS_RECORD, BusinessRole: BUSINESS_RECORD, EmployeeRoleAssignment: BUSINESS_RECORD,

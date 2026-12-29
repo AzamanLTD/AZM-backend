@@ -25,7 +25,13 @@ function details(body) {
 async function remove(prisma, { businessProfileId, id }) {
     const orders = await prisma.purchaseOrder.count({ where: { supplierId: id, businessProfileId } });
     if (orders > 0) refuse(409, 'SUPPLIER_HAS_ORDERS', 'You ordered from this supplier before, so they stay with those orders. Hide them instead.');
-    const gone = await prisma.supplier.deleteMany({ where: { id, businessProfileId } });
+    let gone;
+    try {
+        gone = await prisma.supplier.deleteMany({ where: { id, businessProfileId } });
+    } catch (error) {
+        if (error.code !== 'P2003') throw error;
+        refuse(409, 'SUPPLIER_IN_USE', 'Keep this supplier with their records. Hide them instead.');
+    }
     if (gone.count !== 1) refuse(404, 'SUPPLIER_NOT_FOUND', 'This supplier is not here any more.');
 }
 

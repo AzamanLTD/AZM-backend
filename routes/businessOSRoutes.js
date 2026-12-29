@@ -5423,6 +5423,18 @@ router.post('/finance/payout', requirePermission(['settings.manage', 'finance.pa
 
 // ── Suppliers ─────────────────────────────────────────────────────────────────
 
+const supplierStatement = require('../services/businessOS/supplierStatement');
+
+router.get('/retail/suppliers/:id/statement', requirePermission('retail.manage'), wrap(async (req, res) => {
+    const statement = await supplierStatement.read(getPrisma(req), req);
+    res.set('Cache-Control', 'no-store').json({ success: true, statement });
+}));
+
+router.post('/retail/suppliers/:id/statement', requirePermission('retail.manage'), wrap(async (req, res) => {
+    const entry = await supplierStatement.record(getPrisma(req), req);
+    res.json({ success: true, entry });
+}));
+
 // GET /api/business-os/retail/suppliers
 router.get('/retail/suppliers', requirePermission('retail.view'), wrap(async (req, res) => {
     const prisma = getPrisma(req);

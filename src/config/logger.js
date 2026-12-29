@@ -58,7 +58,7 @@ function serializeError(err) {
 
 // Never written out, at the top of a log entry, one level down, or in a request.
 const HIDDEN = [
-    'password', 'token', 'secret', 'otp', 'pin',
+    'password', 'pass', 'entryDigest', 'token', 'secret', 'otp', 'pin',
     'refreshToken', 'accessToken', 'idToken', 'fcmToken',
     'phone', 'phoneNumber', 'email',
 ];

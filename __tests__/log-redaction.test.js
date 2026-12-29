@@ -18,13 +18,14 @@ const run = (code) => {
 };
 
 const SECRETS = {
+    pass: 'AZEVENT1.private-test-pass', entryDigest: 'private-pass-digest',
     password: 'pass*word-1', token: 'token-1', refreshToken: 'refresh-1', accessToken: 'access-1', idToken: 'id-1',
     fcmToken: 'push-1', phone: '+233200000001', phoneNumber: '+233200000002', email: 'efua.mensah@example.com',
 };
 
 test('sign-in tokens, phone numbers and email addresses are hidden wherever an entry holds them', () => {
     const out = run(`const l=require('./src/config/logger');const s=${JSON.stringify(SECRETS)};
-        l.info(s,'top'); l.info({user:s},'one down'); l.info({userId:7,note:'kept'},'plain');`);
+        l.info({req:{body:s}},'request'); l.info(s,'top'); l.info({user:s},'one down'); l.info({userId:7,note:'kept'},'plain');`);
     expect(out).toContain('one down');
     expect(out).toContain('"userId":7,"note":"kept"');
     for (const value of Object.values(SECRETS)) expect(out).not.toContain(value);

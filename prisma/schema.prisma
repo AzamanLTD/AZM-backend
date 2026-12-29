@@ -3995,7 +3995,25 @@ model BusinessPrice {
 // PHASE 3 RETAIL: Suppliers, Purchase Orders, Stock Counts
 // =============================================================================
 
+model SupplierStatementEntry {
+  id          String   @id @default(uuid())
+  supplierId  String
+  supplier    Supplier @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  createdById Int
+  requestId   String   @db.Uuid
+  kind        String   @db.VarChar(8)
+  reference   String   @db.VarChar(80)
+  referenceKey String  @db.VarChar(240)
+  amountGhs   Decimal  @db.Decimal(12, 2)
+  createdAt   DateTime @default(now())
+
+  @@unique([supplierId, requestId])
+  @@unique([supplierId, kind, referenceKey])
+  @@index([supplierId, createdAt, id])
+}
+
 model Supplier {
+  statementEntries  SupplierStatementEntry[]
   id                String            @id @default(uuid())
   businessProfileId String
   name              String            @db.VarChar(200)
@@ -6080,6 +6098,9 @@ model SavedMomoAccount {
 // =============================================================================
 
 model StayEventRsvp {
+  entryDigest    String?   @unique
+  entryExpiresAt DateTime?
+  admittedAt     DateTime?
   storyId   Int
   userId    Int
   createdAt DateTime @default(now())

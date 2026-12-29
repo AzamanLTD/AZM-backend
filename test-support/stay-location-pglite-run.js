@@ -31,6 +31,15 @@ async function verify() {
             INSERT INTO "User" VALUES (1);
             INSERT INTO "StayEventRsvp" ("storyId","userId") VALUES (2,1);`);
         await assert.rejects(db.exec('INSERT INTO "StayEventRsvp" ("storyId","userId") VALUES (2,1)'), { code: '23505' });
+        await db.exec(fs.readFileSync(path.join(__dirname, '../prisma/migrations/20270104130000_stay_event_entry/migration.sql'), 'utf8'));
+        assert.deepEqual((await db.query('SELECT "entryDigest", "entryExpiresAt", "admittedAt" FROM "StayEventRsvp"')).rows,
+            [{ entryDigest: null, entryExpiresAt: null, admittedAt: null }]);
+        await assert.rejects(db.exec(`UPDATE "StayEventRsvp" SET "entryDigest" = 'digest'`), { code: '23514' });
+        await db.exec(`UPDATE "StayEventRsvp" SET "entryDigest" = 'digest', "entryExpiresAt" = '2030-01-01'`);
+        await assert.rejects(db.exec(`INSERT INTO "StayEventRsvp" ("storyId","userId","entryDigest","entryExpiresAt")
+            VALUES (3,1,'digest','2030-01-01')`), { code: '23505' });
+        await assert.rejects(db.exec(`UPDATE "StayEventRsvp" SET "admittedAt" = '2030-01-01'`), { code: '23514' });
+        await db.exec(`UPDATE "StayEventRsvp" SET "entryDigest" = NULL, "entryExpiresAt" = NULL, "admittedAt" = '2030-01-01'`);
         await db.exec('DELETE FROM "User" WHERE id = 1');
         assert.equal((await db.query('SELECT * FROM "StayEventRsvp"')).rows.length, 0);
     } finally {
