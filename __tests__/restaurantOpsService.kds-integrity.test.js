@@ -7,8 +7,9 @@ const { RestaurantOpsService } = require('../services/businessOS/restaurantOpsSe
 // fractional index reach the database and treated an empty item array as
 // "all served"; these unit proofs pin the replacement semantics.
 
-const txFor = (items, order) => ({
+const txFor = (items, order, status = 'PREPARING') => ({
     kitchenOrderItem: {
+        findFirst: jest.fn().mockResolvedValue({ status }),
         update: jest.fn().mockResolvedValue({}),
         findMany: jest.fn().mockResolvedValue(items),
     },
@@ -97,11 +98,11 @@ describe('RestaurantOpsService KDS item integrity', () => {
         const result = await svc.updateItemStatus('order-a', 'item-a', 'READY', 'business-a');
 
         expect(tx.kitchenOrderItem.update).toHaveBeenCalledWith(expect.objectContaining({
-            where: { id: 'item-a' },
+            where: { id: 'item-a', kitchenOrderId: 'order-a', status: 'PREPARING' },
             data: expect.objectContaining({ status: 'READY' }),
         }));
         expect(tx.kitchenOrder.update).toHaveBeenCalledWith(expect.objectContaining({
-            where: { id: 'order-a' },
+            where: { id: 'order-a', businessProfileId: 'business-a', status: 'PREPARING' },
             data: { status: 'READY', readyAt: expect.any(Date) },
         }));
         expect(result).toMatchObject({ id: 'order-a', status: 'READY' });
@@ -127,6 +128,7 @@ describe('RestaurantOpsService KDS item integrity', () => {
         const tx = txFor(
             [{ status: 'SERVED' }, { status: 'READY' }],
             { id: 'order-a', status: 'SERVED', items: [] },
+            'READY',
         );
         const prisma = {
             kitchenOrder: { findFirst: jest.fn().mockResolvedValue({ id: 'order-a', status: 'SERVED' }) },

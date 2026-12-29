@@ -89,6 +89,7 @@ run('kitchen routing, hold and pass (real PostgreSQL)', () => {
             await db.dineInTab.deleteMany({ where: { businessProfileId: { in: ids } } });
             await db.kitchenControl.deleteMany({ where: { businessProfileId: { in: ids } } });
             await db.businessEmployee.deleteMany({ where: { businessProfileId: { in: ids } } });
+            await db.businessRole.deleteMany({ where: { businessProfileId: { in: ids }, key: 'KDS_CONTINUITY' } });
             await db.businessTable.deleteMany({ where: { location: { businessProfileId: { in: ids } } } });
             await db.businessProduct.deleteMany({ where: { businessProfileId: { in: ids } } });
             await db.catalogSection.deleteMany({ where: { businessProfileId: { in: ids } } });
@@ -205,6 +206,80 @@ run('kitchen routing, hold and pass (real PostgreSQL)', () => {
         expect(read.status).toBe(200);
         return Object.fromEntries(read.body.tab.items.map((i) => [i.name, i.kitchenState]));
     };
+
+    test('the actual ticket outlet governs every cooking action and the assigned chef', async () => {
+        const r = await seedRestaurant();
+        const bp = r.profile.id;
+        const chef = await db.businessEmployee.findFirst({ where: { businessProfileId: bp, userId: r.chef.id } });
+        const role = await db.businessRole.create({
+            data: {
+                businessProfileId: bp, key: 'KDS_CONTINUITY', label: 'Osu kitchen',
+                permissions: ['restaurant.kitchen.view', 'restaurant.kitchen.manage'],
+            },
+        });
+        const assignment = await db.employeeRoleAssignment.create({
+            data: { businessProfileId: bp, roleId: role.id, employeeId: chef.id, locationId: r.location.id },
+        });
+        const make = (locationId, ticketNumber) => db.kitchenOrder.create({
+            data: {
+                businessProfileId: bp, locationId, ticketNumber, allergyAlerts: [],
+                items: { create: [{ name: 'Soup', quantity: 1, modifiers: [] }] },
+            },
+            include: { items: true },
+        });
+        const local = await make(r.location.id, 401);
+        const other = await make(r.otherBranch.id, 402);
+        const path = (id) => '/api/business-os/restaurant/kds/' + id;
+        asUser(r.chef);
+        const board = await api.board('?locationId=' + r.location.id);
+        expect(board.status).toBe(200);
+        expect(board.body.board.allOrders.map(t => t.id)).toEqual([local.id]);
+        expect((await api.board('?locationId=' + r.otherBranch.id)).status).toBe(403);
+        // Claiming the right branch in the body cannot move a different
+        // branch's ticket. Legacy actions that name no branch are safe too.
+        const fake = { locationId: r.location.id };
+        expect((await request(app).patch(path(other.id) + '/status').send({ ...fake, status: 'PREPARING' })).status).toBe(403);
+        expect((await api.bump(other.id)).status).toBe(403);
+        expect((await request(app).patch(path(other.id) + '/item-status').send({
+            ...fake, itemId: other.items[0].id, status: 'PREPARING',
+        })).status).toBe(403);
+        expect((await request(app).post(path(other.id) + '/assign-chef').send({
+            ...fake, employeeId: chef.id,
+        })).status).toBe(403);
+        asUser(r.owner);
+        const wrongChef = await request(app).post(path(other.id) + '/assign-chef').send({ employeeId: chef.id });
+        expect(wrongChef.status).toBe(403);
+        expect(wrongChef.body.code).toBe('CHEF_NOT_AT_OUTLET');
+        const untouched = await db.kitchenOrder.findUnique({ where: { id: other.id }, include: { items: true } });
+        expect(untouched).toMatchObject({ status: 'NEW', employeeId: null, items: [{ status: 'NEW' }] });
+
+        asUser(r.chef);
+        const start = await request(app).post(path(local.id) + '/assign-chef').send({
+            employeeId: chef.id, expectedStatus: 'NEW', expectedEmployeeId: null,
+        });
+        expect(start.status).toBe(200);
+        expect(start.body.order.status).toBe('PREPARING');
+        const stale = await request(app).post(path(local.id) + '/bump').send({ expectedStatus: 'NEW' });
+        expect(stale.status).toBe(409);
+        expect(stale.body.code).toBe('TICKET_CHANGED');
+        // Turning a hold off also releases tickets. It must check the same
+        // rights as an explicit release, even when no outlet was supplied.
+        expect((await api.hold({ on: false })).status).toBe(400);
+        expect((await api.release()).status).toBe(400);
+        expect((await api.hold({ on: false, locationId: r.otherBranch.id })).status).toBe(403);
+        expect((await api.release({ locationId: r.otherBranch.id })).status).toBe(403);
+        expect((await api.hold({ on: true, locationId: r.location.id })).status).toBe(200);
+        await db.employeeRoleAssignment.update({
+            where: { id: assignment.id }, data: { revokes: ['restaurant.kitchen.manage'] },
+        });
+        expect((await api.bump(local.id)).status).toBe(403);
+        expect((await api.hold({ on: false, locationId: r.location.id })).status).toBe(403);
+        expect((await api.release({ locationId: r.location.id })).status).toBe(403);
+        expect(await db.kitchenControl.findFirst({
+            where: { businessProfileId: bp, scopeKey: r.location.id },
+        })).toMatchObject({ holdActive: true });
+        expect((await db.kitchenOrder.findUnique({ where: { id: local.id } })).status).toBe('PREPARING');
+    });
 
     test('CONFIRM (the default): dishes wait for a waiter, who confirms or declines them', async () => {
         const r = await seedRestaurant();

@@ -90,6 +90,7 @@ describe('RestaurantOpsService business scoping', () => {
                 update: jest.fn(),
             },
         };
+        prisma.$transaction = jest.fn((work) => work(prisma));
         const svc = new RestaurantOpsService(prisma);
 
         await expect(svc.assignChef('order-b', 'employee-b', bpA))
@@ -110,13 +111,14 @@ describe('RestaurantOpsService business scoping', () => {
                 update: jest.fn(),
             },
         };
+        prisma.$transaction = jest.fn((work) => work(prisma));
         const svc = new RestaurantOpsService(prisma);
 
         await expect(svc.assignChef('order-b', 'employee-a', bpA))
             .rejects.toThrow('Kitchen order not found.');
         expect(prisma.kitchenOrder.findFirst).toHaveBeenCalledWith({
             where: { id: 'order-b', businessProfileId: bpA },
-            select: { id: true, status: true, startedAt: true },
+            select: { id: true, status: true, startedAt: true, locationId: true, employeeId: true, updatedAt: true },
         });
         expect(prisma.kitchenOrder.update).not.toHaveBeenCalled();
     });
@@ -128,15 +130,21 @@ describe('RestaurantOpsService business scoping', () => {
             businessEmployee: { findFirst: jest.fn().mockResolvedValue(employee) },
             kitchenOrder: {
                 // A NEW ticket: assigning a chef starts it (PREPARING).
-                findFirst: jest.fn().mockResolvedValue({ id: 'order-a', status: 'NEW', startedAt: null }),
+                findFirst: jest.fn().mockResolvedValue({
+                    id: 'order-a', status: 'NEW', startedAt: null, employeeId: null, locationId: 'east', updatedAt: new Date(100),
+                }),
                 update: jest.fn().mockResolvedValue(updated),
             },
         };
+        prisma.$transaction = jest.fn((work) => work(prisma));
         const svc = new RestaurantOpsService(prisma);
 
         await expect(svc.assignChef('order-a', 'employee-a', bpA)).resolves.toEqual(updated);
         expect(prisma.kitchenOrder.update).toHaveBeenCalledWith({
-            where: { id: 'order-a' },
+            where: {
+                id: 'order-a', businessProfileId: bpA, status: 'NEW',
+                employeeId: null, locationId: 'east', updatedAt: new Date(100),
+            },
             data: expect.objectContaining({ employeeId: 'employee-a', status: 'PREPARING' }),
         });
     });

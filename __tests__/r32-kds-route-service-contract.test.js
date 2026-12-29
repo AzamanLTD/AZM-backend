@@ -220,6 +220,86 @@ run('r32 D — KDS route/service contract (real PostgreSQL)', () => {
         expect(final.items.every(i => i.status === 'SERVED')).toBe(true);
     });
 
+    test('two assignments reviewed against the same NEW ticket start it exactly once', async () => {
+        const { biz, product, owner } = await seedBusiness(db);
+        const { owner: second } = await seedBusiness(db);
+        const firstChef = await db.businessEmployee.create({
+            data: { businessProfileId: biz.id, userId: owner.id, role: 'CHEF', permissions: [] },
+        });
+        const secondChef = await db.businessEmployee.create({
+            data: { businessProfileId: biz.id, userId: second.id, role: 'CHEF', permissions: [] },
+        });
+        const order = await mkOrder(biz, product);
+        const service = new RestaurantOpsService(db);
+        const review = { locationId: null, expectedStatus: 'NEW', expectedEmployeeId: null };
+        const results = await Promise.allSettled([firstChef, secondChef].map(
+            (chef) => service.assignChef(order.id, chef.id, biz.id, review),
+        ));
+        const winner = results.filter(r => r.status === 'fulfilled');
+        const denied = results.filter(r => r.status === 'rejected');
+        expect(winner).toHaveLength(1);
+        expect(denied).toHaveLength(1);
+        expect(denied[0].reason).toMatchObject({ code: 'TICKET_CHANGED', statusCode: 409 });
+        const latest = await db.kitchenOrder.findUnique({ where: { id: order.id } });
+        expect(latest).toMatchObject({
+            employeeId: winner[0].value.employeeId, status: 'PREPARING', startedAt: winner[0].value.startedAt,
+        });
+        const after = await service.updateOrderStatus(order.id, 'READY', biz.id);
+        await expect(service.assignChef(order.id, secondChef.id, biz.id, {
+            expectedUpdatedAt: new Date(+after.updatedAt - 1000).toISOString(),
+        })).rejects.toMatchObject({ code: 'TICKET_CHANGED' });
+        expect(await db.kitchenOrder.findUnique({ where: { id: order.id } })).toMatchObject({
+            status: 'READY', startedAt: latest.startedAt, readyAt: after.readyAt, employeeId: latest.employeeId,
+        });
+    });
+
+    test('a cook cannot revive a cancelled line or advance a ticket put on hold during review', async () => {
+        const { biz, product } = await seedBusiness(db);
+        for (const change of ['line', 'ticket']) {
+            const order = await mkOrder(biz, product);
+            const line = await db.kitchenOrderItem.findFirst({ where: { kitchenOrderId: order.id } });
+            // Pause between the fast validation read and the actual write.
+            // A second station commits while the original request waits.
+            const service = new RestaurantOpsService({
+                kitchenOrder: db.kitchenOrder,
+                kitchenOrderItem: db.kitchenOrderItem,
+                $transaction: async (work, options) => {
+                    if (change === 'line') {
+                        await db.kitchenOrderItem.update({ where: { id: line.id }, data: { status: 'CANCELLED' } });
+                    } else {
+                        await db.kitchenOrder.update({ where: { id: order.id }, data: { status: 'HELD' } });
+                    }
+                    return db.$transaction(work, options);
+                },
+            });
+            await expect(service.updateItemStatus(order.id, line.id, 'PREPARING', biz.id))
+                .rejects.toMatchObject({ code: 'TICKET_CHANGED', statusCode: 409 });
+            const current = await db.kitchenOrder.findUnique({ where: { id: order.id }, include: { items: true } });
+            expect(current.status).toBe(change === 'ticket' ? 'HELD' : 'NEW');
+            expect(current.items[0].status).toBe(change === 'line' ? 'CANCELLED' : 'NEW');
+        }
+    });
+
+    test('a chef cannot start a held or unconfirmed ticket, or take another ticket after suspension', async () => {
+        const { biz, product, owner } = await seedBusiness(db);
+        const service = new RestaurantOpsService(db);
+        const chef = await db.businessEmployee.create({
+            data: { businessProfileId: biz.id, userId: owner.id, role: 'CHEF', permissions: [] },
+        });
+        const order = await mkOrder(biz, product);
+        for (const status of ['HELD', 'PENDING']) {
+            await db.kitchenOrder.update({ where: { id: order.id }, data: { status } });
+            await expect(service.assignChef(order.id, chef.id, biz.id)).rejects.toMatchObject({
+                code: 'TICKET_NOT_IN_KITCHEN', statusCode: 409,
+            });
+            expect(await db.kitchenOrder.findUnique({ where: { id: order.id } })).toMatchObject({
+                employeeId: null, startedAt: null, status,
+            });
+        }
+        await db.businessEmployee.update({ where: { id: chef.id }, data: { status: 'SUSPENDED' } });
+        await expect(service.assignChef(order.id, chef.id, biz.id)).rejects.toThrow('Employee not found.');
+    });
+
     test('8. the KDS board now projects real items and the station view (legacy orderItems reads returned nothing)', async () => {
         const { biz, product } = await seedBusiness(db);
         const svc = new RestaurantOpsService(db);
