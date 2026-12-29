@@ -107,6 +107,7 @@ const APP_MIGRATIONS = Object.freeze([
     { name: '20270104170000_delivery_fee_offers', created: ['DeliveryFeeOffer'] },
     { name: '20270104173000_direct_device_delivery', created: ['DirectDeviceDelivery'] },
     { name: '20270104183000_station_fuel_requests', created: ['FuelRequest'] },
+    { name: '20270105190000_stay_event_likes', created: ['StayEventLike'] },
 ]);
 
 // The transaction and the lock limit are this installer's job.
