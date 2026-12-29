@@ -357,7 +357,7 @@ const _handOverError = (code, message) => Object.assign(new Error(message), { co
 
 // extraData: more columns written in the same claim (the shop handover step,
 // services/shopFulfilmentService), so the hand-over is one write.
-const markDelivered = async (prisma, { orderId, businessProfileId, deliveryNotes, extraData }) => {
+const markDelivered = async (prisma, { orderId, businessProfileId, deliveryNotes, extraData, pickupClaim }) => {
     const pre = await prisma.businessOrder.findUnique({ where: { id: orderId }, select: { escrowId: true } });
     const data = {
         ...(extraData || {}),
@@ -367,6 +367,8 @@ const markDelivered = async (prisma, { orderId, businessProfileId, deliveryNotes
     };
     // A suspended store cannot hand orders over (the claim fails for it).
     const claimWhere = { id: orderId, businessProfileId, status: 'PAID', businessProfile: { is: { isSuspended: false } } };
+    // The shop service supplies the reviewed order fields after checking the code.
+    if (pickupClaim) claimWhere.AND = pickupClaim;
     let updated;
     if (pre && pre.escrowId) {
         // An escrow-backed order is handed over only while its payment is
@@ -391,6 +393,7 @@ const markDelivered = async (prisma, { orderId, businessProfileId, deliveryNotes
         if (order.status !== 'PAID') {
             throw new Error(`Order must be in PAID status to mark as delivered. Current status: ${order.status}.`);
         }
+        if (pickupClaim) throw _handOverError('ORDER_CHANGED', 'This order just changed. Refresh and try again.');
         throw _handOverError('STORE_SUSPENDED', 'This store is suspended and cannot hand orders over.');
     }
     const order = await prisma.businessOrder.findUnique({ where: { id: orderId }, include: ORDER_INCLUDE });

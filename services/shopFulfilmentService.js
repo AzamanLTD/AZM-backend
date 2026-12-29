@@ -595,8 +595,21 @@ async function configuredCourier(tx, businessProfileId, courier, dispatch = fals
     return selected;
 }
 
+// An omitted version is a legacy client. Explicit null means staff reviewed an
+// order without a quote. Always compare against the latest row under the order
+// lock, including replaced quotes, whose versions remain visible to staff.
+function checkFeeVersion(expected, latest) {
+    if (expected === undefined) return;
+    if (expected !== null && (!Number.isInteger(expected) || expected <= 0 || expected > 2147483647)) {
+        fail(400, 'INVALID_DELIVERY_FEE', 'Check the delivery fee version.');
+    }
+    if (expected !== (latest?.version ?? null)) {
+        fail(409, 'FEE_CHANGED', 'The delivery offer changed. Open the order again.');
+    }
+}
+
 // A manual routing choice, never a dispatch or a change of fulfilment stage.
-async function chooseCourier(prisma, { businessProfileId, orderId, courier, previous }) {
+async function chooseCourier(prisma, { businessProfileId, orderId, courier, previous, expectedDeliveryFeeVersion }) {
     if (!businessProfileId || !orderId || typeof orderId !== 'string' || orderId.length > 64) {
         fail(404, 'ORDER_NOT_FOUND', 'Order not found.');
     }
@@ -608,7 +621,8 @@ async function chooseCourier(prisma, { businessProfileId, orderId, courier, prev
         const order = await tx.businessOrder.findFirst({
             where: { id: orderId, businessProfileId, ...shopOrders() },
             select: { status: true, shopCourier: true, shopStage: true, paymentMode: true,
-                fulfilment: true, awaitingShop: true, escrowId: true },
+                fulfilment: true, awaitingShop: true, escrowId: true,
+                deliveryFees: { ...ORDER_SELECT.deliveryFees, select: { version: true } } },
         });
         if (!order) fail(404, 'ORDER_NOT_FOUND', 'Order not found.');
         assertWorkable(order);
@@ -620,6 +634,7 @@ async function chooseCourier(prisma, { businessProfileId, orderId, courier, prev
             fail(409, 'ALREADY_SENT', 'Take back the delivery step before changing the rider.');
         }
         if (!sameCourier(order.shopCourier, previous)) fail(409, 'ORDER_CHANGED', 'Delivery changed. Refresh and try again.');
+        checkFeeVersion(expectedDeliveryFeeVersion, order.deliveryFees[0]);
         await tx.deliveryFeeOffer.updateMany({
             where: { orderId, replacedAt: null }, data: { replacedAt: new Date() },
         });
@@ -697,8 +712,9 @@ async function deliveryFee(db, { orderId, businessProfileId, userId, input = {},
     }, { isolationLevel: 'ReadCommitted' });
 }
 
-async function requireDeliveryApproval(tx, order, handover = false) {
+async function requireDeliveryApproval(tx, order, { handover = false, expectedDeliveryFeeVersion } = {}) {
     const fee = await tx.deliveryFeeOffer.findFirst({ where: { orderId: order.id }, orderBy: { version: 'desc' } });
+    checkFeeVersion(expectedDeliveryFeeVersion, fee);
     if (fee && (fee.replacedAt || fee.decision !== 'ACCEPTED' || !sameCourier(fee.courier, order.shopCourier) ||
         (handover && order.shopStage !== 'OUT_FOR_DELIVERY'))) {
         fail(409, 'DELIVERY_REVIEW', 'The customer must accept the delivery fee before dispatch and handover.');
@@ -747,8 +763,17 @@ async function wrongCode(prisma, order, { businessProfileId, actorId }) {
         SET "pickupFailedAttempts" = "pickupFailedAttempts" + 1,
             "pickupLockedAt" = CASE WHEN "pickupFailedAttempts" + 1 >= ${MAX_PICKUP_ATTEMPTS} THEN NOW() ELSE NULL END
         WHERE "id" = ${order.id} AND "businessProfileId" = ${businessProfileId} AND "pickupLockedAt" IS NULL
+            AND "pickupCodeVersion" = ${order.pickupCodeVersion} AND "status"::text = ${order.status}
         RETURNING "pickupFailedAttempts" AS attempts, "pickupLockedAt" AS "lockedAt"`;
     const row = rows && rows[0];
+    if (!row) {
+        const current = await prisma.businessOrder.findUnique({
+            where: { id: order.id }, select: { pickupCodeVersion: true, pickupLockedAt: true },
+        });
+        if (current?.pickupCodeVersion !== order.pickupCodeVersion || !current.pickupLockedAt) {
+            fail(409, 'ORDER_CHANGED', 'This order just changed. Refresh and ask for the current code.');
+        }
+    }
     const attempts = row ? Number(row.attempts) : MAX_PICKUP_ATTEMPTS;
     const locked = !row || Boolean(row.lockedAt);
     logger.warn({ orderId: order.id, businessProfileId, actorId: actorId ?? null, attempts, locked },
@@ -787,7 +812,7 @@ function announceNewOrder(order) {
 }
 
 /** `onMoved(order)` is for the caller to tell the customer; called only by the request that moved it. */
-async function moveStage(prisma, { businessProfileId, orderId, stage, expectedCourier = null, actorId = null, onMoved = null }) {
+async function moveStage(prisma, { businessProfileId, orderId, stage, expectedCourier = null, expectedDeliveryFeeVersion, actorId = null, onMoved = null }) {
     const target = String(stage || '').trim().toUpperCase();
     if (!STAGES.includes(target) || target === 'HANDED_OVER') {
         fail(400, 'INVALID_STAGE', 'Choose accepted, packed, ready or out for delivery.');
@@ -802,14 +827,14 @@ async function moveStage(prisma, { businessProfileId, orderId, stage, expectedCo
     if (target === 'OUT_FOR_DELIVERY' && !sameCourier(order.shopCourier ?? null, expectedCourier)) {
         fail(409, 'ORDER_CHANGED', 'Delivery changed. Refresh and check the delivery service before sending.');
     }
-    return staffView(await claimStage(prisma, order, { to: target, step: target, actorId, onMoved }));
+    return staffView(await claimStage(prisma, order, { to: target, step: target, actorId, onMoved, expectedDeliveryFeeVersion }));
 }
 
 /**
  * Claimed against the step read before, so two staff moving the same order at once
  * cannot move it backwards; its line in the history is written with it.
  */
-async function claimStage(prisma, order, { to, step, actorId, onMoved }) {
+async function claimStage(prisma, order, { to, step, actorId, onMoved, expectedDeliveryFeeVersion }) {
     const now = new Date();
     const tickets = require('./businessOS/orderTicketService');
     const { made, moved } = await prisma.$transaction(async (tx) => {
@@ -825,7 +850,7 @@ async function claimStage(prisma, order, { to, step, actorId, onMoved }) {
             data: { shopStage: to, shopStageAt: to ? now : null },
         });
         if (claimed.count === 0) fail(409, 'ORDER_CHANGED', 'This order just changed. Refresh and try again.');
-        if (dispatch) await requireDeliveryApproval(tx, order);
+        if (dispatch) await requireDeliveryApproval(tx, order, { expectedDeliveryFeeVersion });
         if (order.awaitingShop && step !== 'TAKEN_BACK') {
             // The row lock above also serializes the older price-offer flow.
             const [offer] = await tx.$queryRaw`SELECT version FROM "ShopOrderQuote"
@@ -942,11 +967,23 @@ async function handOver(prisma, { businessProfileId, orderId, code, collected, a
     if (!codeMatches(order, input.code)) await wrongCode(prisma, order, { businessProfileId, actorId });
 
     const now = new Date();
+    // A buyer may renew the code, or a worker may recall a delivery, while
+    // payment proof is checked. Claim only the handover we actually reviewed.
+    const pickupClaim = {
+        pickupCodeVersion: order.pickupCodeVersion, pickupLockedAt: null, customerId: order.customerId,
+        awaitingShop: false, fulfilment: order.fulfilment, shopStage: order.shopStage, shopStageAt: order.shopStageAt,
+        ...(order.fulfilment === 'DELIVERY' ? { shopCourier: { equals: order.shopCourier ?? Prisma.DbNull } } : {}),
+    };
     const handedOver = { shopStage: 'HANDED_OVER', shopStageAt: now, handedOverById: actorId ?? null };
     if (order.status === 'PAID') {
         // One write: the store's side of the escrow and the handover step.
         const { markDelivered } = require('./businessOrderService');
-        await markDelivered(prisma, { orderId: order.id, businessProfileId, deliveryNotes: order.deliveryNotes, extraData: handedOver });
+        try {
+            await markDelivered(prisma, { orderId: order.id, businessProfileId, deliveryNotes: order.deliveryNotes, extraData: handedOver, pickupClaim });
+        } catch (err) {
+            if (err.code === 'ORDER_CHANGED') fail(409, err.code, err.message);
+            throw err;
+        }
     } else {
         // A testing business is never paid, so there is no payment to confirm.
         if (order.isTestingStore) {
@@ -970,11 +1007,12 @@ async function handOver(prisma, { businessProfileId, orderId, code, collected, a
                 await tx.$queryRaw`SELECT id FROM "BusinessOrder" WHERE id=${order.id} FOR UPDATE`;
                 const current = await tx.businessOrder.findUniqueOrThrow({ where: { id: order.id },
                     select: { id: true, shopStage: true, shopCourier: true } });
-                await requireDeliveryApproval(tx, current, true);
+                await requireDeliveryApproval(tx, current, { handover: true });
             }
             return tx.businessOrder.updateMany({
-                where: { id: order.id, businessProfileId, status: 'AWAITING_PAYMENT', paymentMode: 'DIRECT', escrowId: null, pickupLockedAt: null,
-                    ...(requireExternalReceipt ? { amountGhs: order.amountGhs, customerId: order.customerId, currency: order.currency } : {}) },
+                where: { id: order.id, businessProfileId, status: 'AWAITING_PAYMENT', paymentMode: 'DIRECT', escrowId: null,
+                    ...pickupClaim, businessProfile: { is: { isSuspended: false } },
+                    ...(requireExternalReceipt ? { amountGhs: order.amountGhs, currency: order.currency } : {}) },
                 data: {
                     status: 'COMPLETED',
                     completedAt: now,
