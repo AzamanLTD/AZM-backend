@@ -107,6 +107,13 @@ run('business stories (real PostgreSQL)', () => {
         const change = (data, who) => as(request(app).put(path + '/schedule'), who).send({ businessProfileId, ...data });
         const going = { going: true, expectedStartsAt: eventStartsAt };
         expect((await as(request(app).put(path + '/rsvp'), friend.id).send(going)).status).toBe(200);
+        // Neither the original poster nor the venue owner can silently
+        // erase guests through the generic story menu, even on an old app.
+        for (const who of [worker.id, owner]) {
+            const blocked = await as(request(app).delete(path), who);
+            expect([blocked.status, blocked.body.code]).toEqual([409, 'EVENT_SCHEDULE_REQUIRED']);
+        }
+        expect(await db.stayEventRsvp.count({ where: { storyId: row.id } })).toBe(1);
         const result = await list();
         expect(result.status).toBe(200);
         expect(result.body.events).toMatchObject([{ id: row.id, attending: 1 }]);

@@ -91,6 +91,24 @@ const reply = (user, id, body) => as(user, 'post', `/api/stories/${id}/reply`, {
 const ids = (table) => db.tables[table].map((r) => r.id);
 
 describe('deleting a story', () => {
+    test.each([AMA, OWNER])('scheduled events cannot be deleted like ordinary stories by member %i', async (member) => {
+        db.tables.story.push(story(13, { businessProfileId: 'shop', eventStartsAt: LATER, eventEndsAt: new Date(+LATER + 60000) }));
+        db.tables.storyHighlightItem.push({ id: 3, storyId: 13, mediaUrl: FILE });
+        const res = await remove(member, 13);
+        expect([res.status, res.body.code]).toEqual([409, 'EVENT_SCHEDULE_REQUIRED']);
+        expect(ids('story')).toContain(13);
+        expect(ids('storyHighlightItem')).toContain(3);
+        expect(emitted).toHaveLength(0);
+        expect(deleteFromCloudinary).not.toHaveBeenCalled();
+    });
+
+    test('an unrelated viewer does not learn whether a protected listing has a schedule', async () => {
+        db.tables.story.push(story(13, { businessProfileId: 'shop', eventStartsAt: PAST, eventEndsAt: LATER }));
+        const res = await remove(KOJO, 13);
+        expect([res.status, res.body.code]).toEqual([403, 'NOT_YOUR_STORY']);
+        expect(ids('story')).toContain(13);
+    });
+
     test('the author removes it for everyone, with the copies kept in highlights', async () => {
         db.tables.storyHighlightItem.push({ id: 1, storyId: 10, mediaUrl: FILE }, { id: 2, storyId: 99, mediaUrl: 'x' });
         const res = await remove(AMA, 10);
