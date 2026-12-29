@@ -33,6 +33,13 @@ run('parcels (PostgreSQL)', () => {
     });
     const set = (id, status, more = {}, by = owner) => w.patch(by, `/transit/cargo/${id}/status`, { status, ...more });
     const code = async (r) => [r.status, r.body.code];
+    const version = parcel => ({ expectedTripId: parcel.transitTripId, expectedUpdatedAt: parcel.updatedAt });
+    const inTransit = async () => {
+        const { parcel, handoverCode } = (await add()).body;
+        await set(parcel.id, 'LOADED');
+        const live = (await set(parcel.id, 'IN_TRANSIT')).body.parcel;
+        return { id: live.id, path: `/transit/cargo/${live.id}`, guard: version(live), handoverCode };
+    };
 
     test('GH₵ 25 is GH₵ 25.00 in every answer, and an old parcel without a price in cedis says so', async () => {
         const made = await add();
@@ -304,6 +311,126 @@ run('parcels (PostgreSQL)', () => {
         await set(id, 'IN_TRANSIT');
         const proof = await w.patch(owner, `/transit/cargo/${id}/proof`, { proofOfDeliveryUrl: 'https://files.example/p.jpg' });
         expect(proof.body.cargo).toMatchObject({ status: 'DELIVERED', proofOfDeliveryUrl: 'https://files.example/p.jpg' });
+    });
+
+    test('a new trip or a stale waybill blocks every delivery path before a code is tried', async () => {
+        const { id, path, guard, handoverCode } = await inTransit();
+        const photo = { proofOfDeliveryUrl: 'https://files.example/parcel.jpg' };
+        const hand = (body) => w.post(owner, `${path}/handover`, { code: handoverCode, ...body });
+        for (const invalid of [
+            { expectedTripId: trip.id }, { expectedUpdatedAt: guard.expectedUpdatedAt },
+            { ...guard, expectedUpdatedAt: 0 }, { ...guard, expectedTripId: null },
+        ]) {
+            expect(await code(await hand(invalid))).toEqual([400, 'PARCEL_VERSION_INVALID']);
+        }
+        const replacement = await w.trip(biz, coach);
+        for (const stale of [
+            { ...guard, expectedTripId: replacement.id },
+            { ...guard, expectedUpdatedAt: '2020-01-01T00:00:00.000Z' },
+        ]) {
+            expect(await code(await hand({ ...stale, code: 'bad' }))).toEqual([409, 'PARCEL_CHANGED']);
+            expect(await code(await hand(stale))).toEqual([409, 'PARCEL_CHANGED']);
+            expect(await code(await w.patch(owner, `${path}/proof`, { ...photo, ...stale }))).toEqual([409, 'PARCEL_CHANGED']);
+            expect(await code(await set(id, 'DELIVERED', stale))).toEqual([409, 'PARCEL_CHANGED']);
+        }
+        expect(await w.db.cargoParcel.findUnique({ where: { id } })).toMatchObject({
+            status: 'IN_TRANSIT', handoverTries: 0, proofOfDeliveryUrl: null, deliveredAt: null,
+        });
+        expect((await hand({ ...guard, code: 'bad' })).body).toMatchObject({ code: 'CODE_WRONG', triesLeft: 4 });
+        expect(await code(await hand(guard))).toEqual([409, 'PARCEL_CHANGED']);
+        const fresh = version((await w.get(owner, path)).body.parcel);
+        expect((await hand(fresh)).body).toMatchObject({ changed: true, parcel: { status: 'DELIVERED' } });
+        expect((await hand(fresh)).body.changed).toBe(false);
+        expect(await code(await hand({ ...fresh, code: 'bad' }))).toEqual([409, 'PARCEL_CHANGED']);
+        expect(await code(await set(id, 'DELIVERED', fresh))).toEqual([409, 'PARCEL_CHANGED']);
+        expect(await code(await w.patch(owner, `${path}/proof`, photo))).toEqual([409, 'PARCEL_CHANGED']);
+    });
+
+    test('a collection reviewed on the previous leg cannot finish the onward trip', async () => {
+        const { transfer, parcel, handoverCode, receiver } = await connection();
+        const path = `/transit/cargo/${parcel.id}`;
+        const previous = version((await w.get(owner, path)).body.parcel);
+        expect((await transfer()).body.changed).toBe(true);
+        await set(parcel.id, 'LOADED');
+        const current = version((await set(parcel.id, 'IN_TRANSIT')).body.parcel);
+        w.notices.length = 0;
+        const collect = guard => w.post(owner, `${path}/handover`, { ...guard, code: handoverCode });
+        expect(await code(await collect(previous))).toEqual([409, 'PARCEL_CHANGED']);
+        expect(w.toldTo(receiver)).toHaveLength(0);
+        expect((await collect(current)).body.changed).toBe(true);
+        expect((await collect(current)).body.changed).toBe(false);
+        expect(await code(await collect(previous))).toEqual([409, 'PARCEL_CHANGED']);
+        expect(w.toldTo(receiver)).toHaveLength(1);
+    });
+
+    test('a photo can only finish an in-transit waybill, and the saved proof cannot be replaced', async () => {
+        const staff = await w.staff(biz, ['transit.cargo.manage', 'transit.cargo.view']);
+        const { parcel, handoverCode } = (await add()).body;
+        const path = `/transit/cargo/${parcel.id}`;
+        const url = 'https://files.example/first.jpg';
+        const attach = (by, guard, proofOfDeliveryUrl = url) => w.patch(by, `${path}/proof`, { ...guard, proofOfDeliveryUrl });
+        expect(await code(await attach(staff, version(parcel)))).toEqual([409, 'PARCEL_STEP']);
+        await set(parcel.id, 'LOADED');
+        const live = (await set(parcel.id, 'IN_TRANSIT')).body.parcel;
+        const guard = version(live);
+        const results = await Promise.all([attach(staff, guard), attach(staff, guard)]);
+        expect(results.map(r => r.body.changed).sort()).toEqual([false, true]);
+        for (const result of results) {
+            expect(result.body.parcel).toMatchObject({ status: 'DELIVERED', proofOfDeliveryUrl: url, transitTripId: trip.id });
+            expect(result.body.cargo).toEqual(result.body.parcel);
+        }
+        expect(await code(await attach(owner, guard))).toEqual([409, 'PARCEL_CHANGED']);
+        expect(await code(await attach(staff, guard, 'https://files.example/new.jpg'))).toEqual([409, 'PARCEL_CHANGED']);
+        expect(await code(await attach(staff, { ...guard, expectedTripId: 'wrong' }))).toEqual([409, 'PARCEL_CHANGED']);
+        expect(await code(await w.post(staff, `${path}/handover`, { code: handoverCode, ...guard }))).toEqual([409, 'PARCEL_CHANGED']);
+        const { parcel: saved, history } = (await w.get(staff, path)).body;
+        expect(saved).toMatchObject({ proofOfDeliveryUrl: url, handoverReview: { method: 'PROOF_LINK', independent: false } });
+        expect(history.filter(e => e.step === 'DELIVERED')).toHaveLength(1);
+    });
+
+    test('simultaneous code and photo handovers cannot claim each other’s result', async () => {
+        const { id, path, guard, handoverCode } = await inTransit();
+        const proofOfDeliveryUrl = 'https://files.example/pickup.jpg';
+        const [hand, photo] = await Promise.all([
+            w.post(owner, `${path}/handover`, { ...guard, code: handoverCode }),
+            w.patch(owner, `${path}/proof`, { ...guard, proofOfDeliveryUrl }),
+        ]);
+        expect([hand.status, photo.status].sort()).toEqual([200, 409]);
+        expect((hand.status === 409 ? hand : photo).body.code).toBe('PARCEL_CHANGED');
+        const { parcel, history } = (await w.get(owner, path)).body;
+        expect(parcel).toMatchObject({
+            id, status: 'DELIVERED', proofOfDeliveryUrl: photo.status === 200 ? proofOfDeliveryUrl : null,
+            handoverReview: { method: photo.status === 200 ? 'PROOF_LINK' : 'CODE' },
+        });
+        expect(history.filter(e => e.step === 'DELIVERED')).toHaveLength(1);
+    });
+
+    test('a previously authorized staff context cannot collect after access is withdrawn', async () => {
+        const cargo = require('../services/businessOS/cargoService');
+        const actor = await w.staff(biz, ['transit.cargo.manage']);
+        const { path, id, guard, handoverCode } = await inTransit();
+        const input = {
+            actor, parcelId: id, businessProfileId: biz.id, body: guard, code: handoverCode,
+            context: { businessProfileId: biz.id, isEmployee: true },
+        };
+        // A suspension after the desk was opened also stops the owner.
+        await w.db.businessProfile.update({ where: { id: biz.id }, data: { isSuspended: true } });
+        try {
+            await expect(cargo.handOver(w.db, {
+                ...input, actor: owner, context: { businessProfileId: biz.id, isBusinessOwner: true },
+            })).rejects.toMatchObject({ code: 'CARGO_ACCESS_CHANGED' });
+        } finally {
+            await w.db.businessProfile.update({ where: { id: biz.id }, data: { isSuspended: false } });
+        }
+        for (const data of [{ permissions: ['transit.cargo.view'] }, { permissions: ['*'], status: 'SUSPENDED' }]) {
+            await w.db.businessEmployee.update({ where: { id: actor.employee.id }, data });
+            await expect(cargo.handOver(w.db, input)).rejects.toMatchObject({ code: 'CARGO_ACCESS_CHANGED' });
+            await expect(cargo.attachProof(w.db, { ...input, url: 'https://files.example/p.jpg' })).rejects.toMatchObject({ code: 'CARGO_ACCESS_CHANGED' });
+            await expect(cargo.setStatus(w.db, { ...input, status: 'DELIVERED' })).rejects.toMatchObject({ code: 'CARGO_ACCESS_CHANGED' });
+        }
+        expect((await w.get(owner, path)).body.parcel).toMatchObject({ status: 'IN_TRANSIT', proofOfDeliveryUrl: null });
+        expect((await set(id, 'DELIVERED', guard)).body.changed).toBe(true);
+        expect((await set(id, 'DELIVERED', guard)).body.changed).toBe(false);
     });
 
     test('nobody without the right, or from another business, touches a parcel', async () => {

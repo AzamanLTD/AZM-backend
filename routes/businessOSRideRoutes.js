@@ -183,7 +183,7 @@ module.exports = function register(router, requirePermission, getBusinessProfile
     router.post('/transit/cargo/:id/review', runCargo, route((req, { prisma, businessProfileId }) => {
         req.res.set('Cache-Control', 'private, no-store');
         return cargo.reviewHandover(prisma, {
-            businessProfileId, parcelId: req.params.id, body: req.body || {}, actor: req.user,
+            businessProfileId, parcelId: req.params.id, body: req.body || {}, actor: req.user, context: req.businessContext,
         });
     }));
     router.post('/transit/cargo/:id/transfer', runCargo, route(async (req, { prisma, businessProfileId }) => {
@@ -209,17 +209,21 @@ module.exports = function register(router, requirePermission, getBusinessProfile
     })));
     router.patch('/transit/cargo/:id/status', runCargo, route(async (req, { prisma, businessProfileId }) => {
         const { status, reason } = req.body || {};
-        const out = await cargo.setStatus(prisma, { businessProfileId, parcelId: req.params.id, status, reason, actor: req.user });
+        const out = await cargo.setStatus(prisma, {
+            businessProfileId, parcelId: req.params.id, status, reason, actor: req.user, context: req.businessContext, body: req.body || {},
+        });
         return saved(req, out, ['IN_TRANSIT', 'DELIVERED', 'RETURNED', 'LOST'].includes(status) ? status : null);
     }));
     router.patch('/transit/cargo/:id/proof', runCargo, route(async (req, { prisma, businessProfileId }) => {
         const out = await saved(req, await cargo.attachProof(prisma, {
             businessProfileId, parcelId: req.params.id, url: (req.body || {}).proofOfDeliveryUrl, actor: req.user,
+            context: req.businessContext, body: req.body || {},
         }), 'DELIVERED');
         return { ...out, cargo: out.parcel };
     }));
     router.post('/transit/cargo/:id/handover', runCargo, route(async (req, { prisma, businessProfileId }) => saved(req, await cargo.handOver(prisma, {
         businessProfileId, parcelId: req.params.id, code: (req.body || {}).code, actor: req.user,
+        context: req.businessContext, body: req.body || {},
     }), 'DELIVERED')));
     router.post('/transit/cargo/:id/code', runCargo, route(async (req, { prisma, businessProfileId }) => saved(req, await cargo.renewCode(prisma, {
         businessProfileId, parcelId: req.params.id, actor: req.user,
