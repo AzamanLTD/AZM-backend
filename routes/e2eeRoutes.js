@@ -83,7 +83,7 @@ router.post('/devices', wrap(async (req, res) => {
 router.get('/keys/:userId', e2eeBundleLimiter, wrap(async (req, res) => {
     const targetUserId = parseInt(req.params.userId, 10);
     if (!Number.isInteger(targetUserId)) return res.status(400).json({ success: false, message: 'Invalid user id.' });
-    const bundle = await service(req).fetchBundle(targetUserId, { claimantId: req.user.id });
+    const bundle = await service(req).fetchBundle(targetUserId, { claimantId: req.user.id, friendshipId: req.query.friendshipId });
     if (!bundle) return res.status(404).json({ success: false, message: 'No active E2EE device for this user.' });
     res.json({ success: true, data: bundle });
 }));

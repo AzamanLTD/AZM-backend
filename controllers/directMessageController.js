@@ -146,6 +146,12 @@ exports.sendMessage = async (req, res) => {
     try {
         const { friendshipId } = req.params;
         const userId = req.user.id;
+        if (Object.hasOwn(req.body, 'e2ee')) {
+            const { status, body } = await require('../services/e2ee/friendRelay').relay({
+                prisma, io, userId, friendshipId, body: req.body,
+            });
+            return res.status(status).json(body);
+        }
         const {
             content,
             messageType,

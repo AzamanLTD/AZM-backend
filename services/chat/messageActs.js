@@ -99,6 +99,7 @@ async function react({ prisma, io, reacted }, userId, { messageId, emoji, contex
 
 /** Why [content] may not replace the words of [msg], or null. */
 function editRefusal(msg, type, content) {
+    if (msg.metadata?.e2ee) return 'not_allowed';
     if (Date.now() - new Date(msg.createdAt).getTime() > EDIT_WINDOW_MS) return 'too_old';
     // The same check a send passes: a money, bill or ticket card is a record
     // the server wrote, and nobody rewrites it.
