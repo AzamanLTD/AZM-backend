@@ -185,6 +185,57 @@ run('the room bill (real PostgreSQL)', () => {
         return method === 'get' ? r : r.send(body || {});
     };
 
+    test('a reviewed desk charge is committed with its receipt and concurrent submissions add only one line', async () => {
+        const h = await seedHotel();
+        const stay = await walkIn(h, await seedUser('g'));
+        const opened = await staff(h, 'post', `${stay.id}/open`, { roomId: h.room.id });
+        expect(opened.body.data).toMatchObject({ status: 'OPEN', reviewedCharges: true });
+        const initial = opened.body.data;
+        const body = {
+            name: 'Laundry', priceGhs: '7.10', quantity: 3,
+            expectedTabId: initial.tabId, expectedRoomId: h.room.id,
+            expectedItemIds: initial.items.map((item) => item.id),
+            expectedTotalGhs: initial.totals.totalGhs,
+        };
+        const post = (token, patch = {}) => {
+            const req = request(app).post(`/api/business-os/hotel/stays/${stay.id}/charges/reviewed`);
+            if (token) req.set('Idempotency-Key', token);
+            return req.send({ ...body, ...patch });
+        };
+        expect((await post(null)).body.code).toBe('IDEMPOTENCY_KEY_REQUIRED');
+        expect((await post(newKey(), { expectedRoomId: h.spare.id })).body.code).toBe('STAY_CHANGED');
+        expect((await post(newKey(), { expectedTotalGhs: '1.00' })).body.code).toBe('BILL_TOTAL_CHANGED');
+        const firstKey = newKey();
+        const [a, b] = await Promise.all([post(firstKey), post(firstKey)]);
+        const saved = [a, b].find((response) => response.status === 201);
+        expect(saved?.body).toEqual({
+            success: true, charge: {
+                reservationId: stay.id, roomId: h.room.id, tabId: initial.tabId, itemId: expect.any(String),
+            },
+        });
+        for (const response of [a, b]) {
+            if (response.status === 201) expect(response.text).toBe(saved.text);
+            else expect(response.body.code).toBe('IDEMPOTENCY_IN_PROGRESS');
+        }
+        expect((await post(firstKey)).text).toBe(saved.text);
+        expect((await post(firstKey, { priceGhs: '7.11' })).body.code).toBe('IDEMPOTENCY_PAYLOAD_CONFLICT');
+        expect((await post(newKey())).body.code).toBe('BILL_TOTAL_CHANGED');
+        const operation = await db.financialOperation.findFirst({ where: { key: firstKey, userId: h.owner.id } });
+        expect(operation).toMatchObject({ status: 'COMMITTED', statusCode: 201, responseBody: saved.text });
+        const latest = (await staff(h, 'get', `${stay.id}/bill`)).body.data;
+        expect(latest.items.filter((item) => item.name === 'Laundry')).toEqual([
+            expect.objectContaining({
+                id: saved.body.charge.itemId, unitPriceGhs: '7.10', quantity: 3, lineTotalGhs: '21.30', postedByHotel: true,
+            }),
+        ]);
+        // Two independent desk confirmations from the same review cannot both post.
+        body.expectedItemIds = latest.items.map((item) => item.id);
+        body.expectedTotalGhs = latest.totals.totalGhs;
+        const pair = await Promise.all([post(newKey()), post(newKey())]);
+        expect(pair.map((response) => response.status).sort()).toEqual([201, 409]);
+        expect(pair.find((response) => response.status === 409).body.code).toBe('BILL_TOTAL_CHANGED');
+    });
+
     test('R1: switch off — nothing opens, nothing is posted', async () => {
         await setSwitches(false);
         const h = await seedHotel();

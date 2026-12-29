@@ -143,6 +143,7 @@ const REGISTRY = {
     // The room bill (services/stayFolioService): the hotel's own staff post
     // charges, move a table onto a room, and take cash at the desk.
     'businessOSStayFolioRoutes.js|POST|/hotel/stays/:reservationId/charges': R(CLASS.BUSINESS, BUSINESS_REASON),
+    'businessOSStayFolioRoutes.js|POST|/hotel/stays/:reservationId/charges/reviewed': R(CLASS.BUSINESS, 'staff with bill viewing and posting rights add a reviewed room extra to their own business bill without collecting payment'),
     'businessOSStayFolioRoutes.js|POST|/hotel/stays/:reservationId/charge-table': R(CLASS.BUSINESS, BUSINESS_REASON),
     'businessOSStayFolioRoutes.js|POST|/hotel/stays/:reservationId/settle-cash': R(CLASS.BUSINESS, BUSINESS_REASON),
     'businessOSRoutes.js|POST|/retail/purchase-orders': R(CLASS.BUSINESS, BUSINESS_REASON),

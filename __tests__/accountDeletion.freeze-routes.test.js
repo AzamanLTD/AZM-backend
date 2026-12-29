@@ -115,6 +115,8 @@ describe('the decisions the owner named', () => {
     });
 
     test('the most specific entry wins over the mount default', () => {
+        expect(listedRule('POST', '/api/business-os/hotel/stays/:reservationId/charges/reviewed').action).toBe(DENY);
+        expect(classify('POST', '/api/business-os/hotel/stays/room-61/charges/reviewed').action).toBe(DENY);
         expect(listedRule('POST', '/api/trades/decline').action).toBe(ALLOW);
         expect(classify('POST', '/api/trades/initiate').action).toBe(DENY); // by the mount default
     });

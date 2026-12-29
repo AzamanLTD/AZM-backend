@@ -392,6 +392,34 @@ run('kitchen routing, hold and pass (real PostgreSQL)', () => {
         expect((await ticketsOf(tabId)).at(-1).status).toBe('NEW');
     });
 
+    test('admitting one ticket requires the reviewed branch and revision and leaves waiter courses alone', async () => {
+        const r = await seedRestaurant();
+        asUser(r.owner);
+        await api.setRouting('AUTO');
+        const tabId = await customerTab(r);
+        await api.hold({ on: true });
+        for (let i = 0; i < 2; i += 1) await api.staffAdd(tabId, { productId: r.jollof.id, quantity: 1 });
+        const [first, second] = await ticketsOf(tabId);
+        const reviewed = { orderIds: [first.id], locationId: r.location.id, expectedUpdatedAt: first.updatedAt.toISOString() };
+        asUser(r.chef);
+        for (const bad of [{ orderIds: [] }, { orderIds: null }, { ...reviewed, expectedUpdatedAt: 'bad' },
+            { ...reviewed, orderIds: [first.id, second.id] }, { ...reviewed, locationId: undefined }]) {
+            expect((await api.release(bad)).status).toBe(400);
+        }
+        for (const stale of [{ locationId: r.otherBranch.id }, { locationId: null }, { expectedUpdatedAt: new Date(0).toISOString() }]) {
+            expect((await api.release({ ...reviewed, ...stale })).body).toMatchObject({ released: [], skipped: 1 });
+        }
+        const held = await db.kitchenOrder.update({ where: { id: second.id }, data: { courseHeldAt: new Date() } });
+        expect((await api.release({ orderIds: [second.id] })).body).toMatchObject({ released: [], skipped: 1 });
+        expect((await api.release(reviewed)).body).toMatchObject({ skipped: 0, released: [
+            { id: first.id, status: 'NEW', locationId: r.location.id, courseHeldAt: null },
+        ] });
+        expect((await api.release(reviewed)).body).toMatchObject({ released: [], skipped: 1 });
+        expect(await db.kitchenOrder.findUnique({ where: { id: second.id } })).toMatchObject({
+            status: 'HELD', courseHeldAt: held.courseHeldAt,
+        });
+    });
+
     test('a branch hold holds that branch only; a business-wide release leaves a held branch alone', async () => {
         const r = await seedRestaurant();
         asUser(r.owner);

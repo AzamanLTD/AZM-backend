@@ -509,19 +509,29 @@ async function confirmOne(prisma, businessProfileId, orderId, actorId) {
 
 // HELD -> NEW. Named tickets, or every held ticket in the scope (the whole
 // business, or one branch), leaving out branches whose own hold is still on.
-async function release(prisma, businessProfileId, { orderIds, locationId, actorId } = {}) {
-    if (orderIds != null && (!Array.isArray(orderIds) || orderIds.some((id) => !isScopeId(id)))) {
-        throw fail('INVALID_INPUT', 'orderIds must be a list of ticket ids.');
+async function release(prisma, businessProfileId, { orderIds, locationId, actorId, expectedUpdatedAt } = {}) {
+    // A malformed selection must never release the whole queue.
+    const named = orderIds !== undefined;
+    if (named && (!Array.isArray(orderIds) || !orderIds.length || orderIds.some((id) => !isScopeId(id)))) {
+        throw fail('INVALID_INPUT', 'Choose at least one kitchen ticket.');
     }
-    const named = Array.isArray(orderIds) && orderIds.length > 0;
+    if (locationId != null && !isScopeId(locationId)) throw fail('INVALID_INPUT', 'Choose a valid outlet.');
+    if (expectedUpdatedAt !== undefined && (!named || orderIds.length !== 1 || locationId === undefined ||
+        typeof expectedUpdatedAt !== 'string' || !Number.isFinite(Date.parse(expectedUpdatedAt)) ||
+        new Date(expectedUpdatedAt).toISOString() !== expectedUpdatedAt)) {
+        throw fail('INVALID_INPUT', 'Review one ticket at its current outlet before releasing it.');
+    }
     const movedIds = await prisma.$transaction(async (tx) => {
         let rows;
         if (named) {
             rows = await tx.$queryRawUnsafe(
-                `UPDATE "KitchenOrder" SET "status" = 'NEW', "courseHeldAt" = NULL, "releasedAt" = NOW(), "releasedById" = $3, "sentAt" = NOW(), "updatedAt" = NOW()
+                `UPDATE "KitchenOrder" SET "status" = 'NEW', "releasedAt" = NOW(), "releasedById" = $3, "sentAt" = NOW(), "updatedAt" = NOW()
                   WHERE "id" = ANY($1::text[]) AND "businessProfileId" = $2 AND "status" = 'HELD'
+                    AND "courseHeldAt" IS NULL
+                    AND (NOT $4::boolean OR "locationId" IS NOT DISTINCT FROM $5::text)
+                    AND ($6::timestamp IS NULL OR "updatedAt" = $6::timestamp)
                   RETURNING "id"`,
-                orderIds, businessProfileId, actorId ?? null,
+                orderIds, businessProfileId, actorId ?? null, locationId !== undefined, locationId ?? null, expectedUpdatedAt ?? null,
             );
         } else {
             const holds = await holdMap(tx, businessProfileId, 'FOR SHARE');

@@ -92,6 +92,58 @@ run('shop stock movements (PostgreSQL)', () => {
         await db.$disconnect();
     });
 
+    test('the shelf separates app commitments, saleable units and inbound packs without double counting', async () => {
+        const rice = await addProduct(A.biz, A.owner, 13);
+        const buyer = await seedUser(db);
+        const first = await appOrder(buyer, rice, 2);
+        await appOrder(buyer, rice, 3);
+        const line = { productId: rice.id, productName: rice.name, unitCostGhs: '20.00' };
+        const po = await makePO([{ ...line, quantity: 4, unitsPerPack: 6 }, { ...line, quantity: 3 }]);
+        await db.purchaseOrderItem.update({ where: { id: po.items.find(i => i.unitsPerPack === 6).id }, data: { receivedQty: 1 } });
+        const read = async () => (await api('get', '/stock-overview')).body;
+        expect(await read()).toEqual({
+            success: true, businessProfileId: A.biz.id, nextCursor: null,
+            items: [{ id: rice.id, name: rice.name, sku: null, stockQty: 8, reservedQty: 5, incomingQty: 21 }],
+        });
+        await db.businessOrder.update({ where: { id: first.id }, data: { deliveredAt: new Date() } });
+        expect((await read()).items[0]).toMatchObject({ stockQty: 8, reservedQty: 3, incomingQty: 21 });
+        await db.purchaseOrderItem.update({ where: { id: po.items[0].id }, data: { receivedQty: 9 } });
+        expect((await read()).items[0].incomingQty).toBeNull();
+        await setPO(po.id, 'CANCELLED');
+        expect((await read()).items[0].incomingQty).toBe(0);
+    });
+
+    test('stock search is literal and scoped, keeps equal names and never includes untracked or inactive items', async () => {
+        const a = await addProduct(A.biz, A.owner, 0);
+        const b = await addProduct(A.biz, A.owner, 11);
+        const inactive = await addProduct(A.biz, A.owner, 6);
+        await addProduct(B.biz, B.owner, 12);
+        await addProduct(A.biz, A.owner, null);
+        await db.businessProduct.update({ where: { id: inactive.id }, data: { isActive: false } });
+        await db.businessProduct.update({ where: { id: a.id }, data: { name: b.name, sku: 'X_55%', barcode: '0174132' } });
+        const read = query => api('get', '/stock-overview' + query);
+        const first = (await read('?limit=1')).body;
+        expect(first.items).toHaveLength(1);
+        const cursor = first.nextCursor;
+        expect(cursor).toEqual(expect.any(String));
+        const second = (await read('?limit=1&cursor=' + cursor)).body;
+        expect(second.nextCursor).toBeNull();
+        expect([first.items[0].id, second.items[0].id]).toEqual([a.id, b.id].sort());
+        expect((await read('?q=rice')).body.items).toHaveLength(2);
+        for (const q of ['0174132', 'x_55', '%25']) {
+            expect((await read('?q=' + q)).body.items).toEqual([expect.objectContaining({ id: a.id, stockQty: 0 })]);
+        }
+        for (const query of ['?limit=0', '?limit=51', '?cursor=bad', '?q=rice&cursor=' + cursor]) {
+            expect((await read(query)).status).toBe(400);
+        }
+        as(B.owner);
+        expect((await read('?cursor=' + cursor)).status).toBe(400);
+        const cashier = await seedUser(db);
+        await db.businessEmployee.create({ data: { businessProfileId: A.biz.id, userId: cashier.id, role: 'STAFF', permissions: ['orders.view'], status: 'ACTIVE' } });
+        as(cashier);
+        expect((await read('')).status).toBe(403);
+    });
+
     test('1. a till sale takes stock once, and a repeat of it takes nothing', async () => {
         const counted = await addProduct(A.biz, A.owner, 10);
         const uncounted = await addProduct(A.biz, A.owner, null);
