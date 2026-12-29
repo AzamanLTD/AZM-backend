@@ -513,6 +513,9 @@ class RestaurantOpsService {
         });
         if (saved.count !== 1) throw changed();
         await routing().announce(this.prisma, [id]);
+        await require('../dineInWaiterBuzz').estimateChanged(this.prisma, {
+            id, businessProfileId, locationId, updatedAt,
+        });
         return { id, prepTimeMinutes, updatedAt };
     }
 

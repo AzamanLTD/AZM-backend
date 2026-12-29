@@ -51,15 +51,40 @@ function view(row) {
     return { id, supplierId, requestId, kind, reference, createdAt, amountGhs: row.amountGhs.toFixed(2) };
 }
 
+const PAGE = 50;
+
+// Entries are append-only. Resolve the last returned entry inside the selected
+// supplier so the client never supplies the sort time or another shop's anchor.
+async function olderThan(tx, supplierId, cursor) {
+    if (cursor === undefined) return {};
+    const invalid = () => refuse(400, 'INVALID_STATEMENT_CURSOR', 'Refresh the statement before loading older entries.');
+    if (typeof cursor !== 'string' || cursor.length !== 36 ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cursor)) invalid();
+    const entry = await tx.supplierStatementEntry.findFirst({
+        where: { supplierId, id: cursor }, select: { createdAt: true, id: true },
+    });
+    if (!entry) invalid();
+    return { OR: [
+        { createdAt: { lt: entry.createdAt } },
+        { createdAt: entry.createdAt, id: { lt: entry.id } },
+    ] };
+}
+
 function read(db, req) {
     const scope = context(req);
     const { supplierId } = scope;
     return db.$transaction(async tx => {
         await lock(tx, scope);
-        const entries = await tx.supplierStatementEntry.findMany({
-            where: { supplierId }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 51,
+        const boundary = await olderThan(tx, supplierId, req.query?.cursor);
+        const rows = await tx.supplierStatementEntry.findMany({
+            where: { supplierId, ...boundary }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: PAGE + 1,
         });
-        return { supplierId, ...await totals(tx, supplierId), entries: entries.slice(0, 50).map(view), hasMore: entries.length > 50 };
+        const entries = rows.slice(0, PAGE).map(view);
+        const hasMore = rows.length > PAGE;
+        // Writes take the same supplier lock. The balance is current for the
+        // whole statement even when reading older pages after a new payment.
+        return { supplierId, ...await totals(tx, supplierId), entries, hasMore,
+            nextCursor: hasMore ? entries[PAGE - 1].id : null };
     });
 }
 

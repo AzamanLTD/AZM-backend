@@ -216,6 +216,11 @@ run('the waiter\'s floor (real PostgreSQL)', () => {
         const edits = await Promise.all([revise(10), revise(25)]);
         expect(edits.map(e => e.status).sort()).toEqual([200, 409]);
         const { order } = edits.find(e => e.status === 200).body;
+        const notices = () => io.sent.filter(e => e.event === 'waiter_estimate_changed');
+        expect(notices()).toEqual([{
+            rooms: ['user_' + r.waiter.id], event: 'waiter_estimate_changed',
+            payload: { businessProfileId: r.profile.id },
+        }]);
         const [updated] = await ticketsOf(tabId);
         expect(updated).toMatchObject({ status: 'NEW', sentAt: ticket.sentAt, prepTimeMinutes: order.prepTimeMinutes });
         asUser(r.waiter);
@@ -230,6 +235,7 @@ run('the waiter\'s floor (real PostgreSQL)', () => {
         const ready = await api.bump(ticket.id);
         expect(ready.status).toBe(200);
         expect((await revise(5, { expectedUpdatedAt: ready.body.order.updatedAt })).status).toBe(409);
+        expect(notices()).toHaveLength(1);
         asUser(r.waiter);
         const floor = await attention();
         expect(floor.body.estimates).toBeUndefined();

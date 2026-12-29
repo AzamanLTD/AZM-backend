@@ -11,8 +11,9 @@
 // Called by kitchenRoutingService.announce() after every committed ticket
 // change, with the tickets it just loaded. Sends:
 //   • a live event to the waiter's own room (user_<id>):
-//       waiter_pass_ready     { tabId, tableLabel, orderId, ticketNumber, lines, text }
-//       waiter_confirm_needed { tabId, tableLabel, orderId, ticketNumber, lines, text }
+//       waiter_pass_ready       { businessProfileId, tabId, tableLabel, orderId, ticketNumber, lines, text }
+//       waiter_confirm_needed   { businessProfileId, tabId, tableLabel, orderId, ticketNumber, lines, text }
+//       waiter_estimate_changed { businessProfileId } (socket only, after an estimate edit)
 //       waiter_bill_asked     { tabId, tableLabel, text }
 //   • a push notification to the waiter's phone (FCM), when it has a token and
 //     they have not turned work notices off. Quiet hours never hold it back.
@@ -55,6 +56,7 @@ function tableName(order) {
 
 function payloadFor(order, text) {
     return {
+        businessProfileId: order.businessProfileId,
         tabId: order.dineInTabId,
         tableLabel: order.dineInTab?.table?.label || null,
         guestLabel: order.dineInTab?.guestLabel || null,
@@ -111,6 +113,36 @@ async function buzzWaiters(db, tickets, { created = new Set() } = {}) {
     }
 }
 
+// A revised time asks the assigned waiter's foreground app to refresh its
+// authorized floor read. An estimate is neither a ready dish nor a request
+// for service. Do not include customer data or raise a second lock-screen buzz.
+async function estimateChanged(db, { id, businessProfileId, locationId, updatedAt }) {
+    try {
+        if (!live.getLiveIO()) return;
+        const staff = await staffOnDuty(db, businessProfileId, new Date());
+        const allowed = staff.filter(s => s.can.some(allows => allows(locationId))).map(s => s.userId);
+        if (!allowed.length) return;
+        // A new version, handoff, ready dish or closed tab can supersede the
+        // update between confirmation and notification. Use the current waiter.
+        const order = await db.kitchenOrder.findFirst({
+            where: {
+                id, businessProfileId, locationId, updatedAt,
+                status: { in: ['NEW', 'PREPARING'] }, prepTimeMinutes: { gt: 0 },
+                dineInTab: { is: {
+                    businessProfileId, locationId, status: 'OPEN', waiterUserId: { in: allowed },
+                } },
+            },
+            select: { dineInTab: { select: { waiterUserId: true } } },
+        });
+        const recipient = order?.dineInTab?.waiterUserId;
+        if (allowed.includes(recipient)) {
+            live.emitUser(recipient, live.EVENTS.WAITER_ESTIMATE_CHANGED, { businessProfileId });
+        }
+    } catch (err) {
+        logger.warn({ code: err.code }, '[waiterBuzz] estimate refresh unavailable');
+    }
+}
+
 // A table asked for its bill. `tab`: { id, businessProfileId, locationId,
 // waiterUserId, table }. Never throws; answers how many people were told.
 async function buzzBill(db, { tab, text }) {
@@ -136,4 +168,4 @@ async function buzzBill(db, { tab, text }) {
     }
 }
 
-module.exports = { buzzWaiters, buzzBill, _internal: { sent, lineText, tableName } };
+module.exports = { buzzWaiters, buzzBill, estimateChanged, _internal: { sent, lineText, tableName } };

@@ -65,6 +65,7 @@ const EVENTS = Object.freeze({
     // waiter's own user_<id> room, and FLOOR_TAB_UPDATED to the kitchen rooms.
     WAITER_PASS_READY: 'waiter_pass_ready',
     WAITER_CONFIRM_NEEDED: 'waiter_confirm_needed',
+    WAITER_ESTIMATE_CHANGED: 'waiter_estimate_changed',
     WAITER_BILL_ASKED: 'waiter_bill_asked',
     FLOOR_TAB_UPDATED: 'floor_tab_updated',
     DUTY_HANDOVER_CHANGED: 'duty_handover_changed',

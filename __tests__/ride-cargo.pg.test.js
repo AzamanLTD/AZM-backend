@@ -151,6 +151,101 @@ run('parcels (PostgreSQL)', () => {
         expect(history.map((h) => h.step)).toEqual(['CREATED', 'LOADED', 'IN_TRANSIT', 'ARRIVED']);
     });
 
+    test('a different cargo manager reviews the exact record once, privately, after delivery', async () => {
+        const number = phone();
+        const customer = await account(number);
+        const { parcel } = (await add({ receiverPhone: number })).body;
+        const reviewer = await w.staff(biz, ['transit.cargo.manage', 'transit.cargo.view']);
+        const viewer = await w.staff(biz, ['transit.cargo.view']);
+        const path = `/transit/cargo/${parcel.id}`;
+        const review = async by => (await w.get(by, path)).body.parcel.handoverReview;
+        const submit = (by, record, decision) => w.post(by, `${path}/review`, {
+            deliveryId: record.deliveryId, version: record.version, decision,
+        });
+        expect(await review(owner)).toBeUndefined();
+        await set(parcel.id, 'LOADED');
+        await set(parcel.id, 'IN_TRANSIT');
+        await set(parcel.id, 'DELIVERED');
+        const pending = await review(reviewer);
+        expect(pending).toMatchObject({ method: 'WITHOUT_CODE', state: 'PENDING', independent: true });
+        expect((await review(owner)).independent).toBe(false);
+        w.notices.length = 0;
+        expect((await submit(viewer, pending, 'CHECKED')).status).toBe(403);
+        expect((await submit(other.owner, pending, 'CHECKED')).status).toBe(404);
+        expect(await code(await submit(owner, pending, 'CHECKED'))).toEqual([403, 'SECOND_REVIEWER']);
+        expect(await code(await submit(reviewer, { ...pending, deliveryId: 'old' }, 'CHECKED'))).toEqual([409, 'REVIEW_CHANGED']);
+        const answers = await Promise.all([submit(reviewer, pending, 'FOLLOW_UP'), submit(reviewer, pending, 'FOLLOW_UP')]);
+        expect(answers.map(a => a.body.changed).sort()).toEqual([false, true]);
+        expect(await code(await submit(reviewer, pending, 'CHECKED'))).toEqual([409, 'REVIEW_CHANGED']);
+        const flagged = await review(reviewer);
+        expect(flagged.state).toBe('FOLLOW_UP');
+        expect((await submit(reviewer, flagged, 'CHECKED')).body.review.state).toBe('CHECKED');
+        expect(await code(await submit(reviewer, flagged, 'FOLLOW_UP'))).toEqual([409, 'REVIEW_CHANGED']);
+        const staffView = (await w.get(owner, path)).body;
+        expect(staffView.history.map(e => e.step).slice(-2)).toEqual(['HANDOVER_FLAGGED', 'HANDOVER_CHECKED']);
+        const mine = (await w.get(customer, `/api/marketplace/transit/parcels/${parcel.id}`)).body.parcel;
+        expect(mine.steps.at(-1)).toMatchObject({ step: 'DELIVERED', handoverMethod: 'WITHOUT_CODE' });
+        expect(JSON.stringify(mine)).not.toMatch(/HANDOVER_FLAGGED|HANDOVER_CHECKED|handoverReview|actorId|reviewer|deliveryId/);
+        expect(w.notices).toHaveLength(0);
+    });
+
+    async function connection() {
+        const number = phone();
+        const receiver = await account(number);
+        const { parcel, handoverCode } = (await add({ receiverPhone: number })).body;
+        await set(parcel.id, 'LOADED');
+        await set(parcel.id, 'IN_TRANSIT');
+        await w.db.transitTrip.update({ where: { id: trip.id }, data: { status: 'ARRIVED' } });
+        const read = async () => (await w.get(owner, `/transit/cargo/${parcel.id}`)).body.parcel;
+        expect((await read()).transferArrivalId).toBeUndefined();
+        const arrival = await w.db.cargoParcelEvent.create({
+            data: { parcelId: parcel.id, tripId: trip.id, step: 'ARRIVED', status: 'IN_TRANSIT' },
+        });
+        expect((await read()).transferArrivalId).toBe(arrival.id);
+        const next = await w.trip(biz, coach, { origin: 'Kumasi', destination: 'Tamale', departureAt: new Date(Date.now() + 3 * DAY), arrivalAt: null });
+        const transfer = (over = {}, as = owner) => w.post(as, `/transit/cargo/${parcel.id}/transfer`, {
+            arrivalId: arrival.id, fromTripId: trip.id, tripId: next.id, origin: next.origin,
+            destination: next.destination, departureAt: next.departureAt.toISOString(), receivedAtStation: true, ...over,
+        });
+        w.notices.length = 0;
+        return { transfer, next, parcel, receiver, handoverCode };
+    }
+
+    test('two station taps record one receipt, preserve the collection code and do not claim delivery', async () => {
+        const { transfer, next, parcel, receiver, handoverCode } = await connection();
+        const staff = await w.staff(biz, ['transit.cargo.manage']);
+        const answers = await Promise.all([transfer({}, staff), transfer({}, staff)]);
+        expect(answers.map(a => a.status)).toEqual([200, 200]);
+        expect(answers.map(a => a.body.changed).sort()).toEqual([false, true]);
+        expect(w.toldTo(receiver)).toHaveLength(1);
+        expect(JSON.stringify(w.toldTo(receiver))).not.toContain('Tamale');
+        const page = (await w.get(owner, `/transit/cargo/${parcel.id}`)).body;
+        expect(page.parcel).toMatchObject({ status: 'PENDING', transitTripId: next.id, loadedAt: null, deliveredAt: null, waybillNumber: parcel.waybillNumber });
+        expect(page.parcel.transferArrivalId).toBeUndefined();
+        expect(page.history.filter(h => h.step === 'TRANSFER')).toHaveLength(1);
+        const mine = (await w.get(receiver, `/api/marketplace/transit/parcels/${parcel.id}`)).body.parcel;
+        expect(mine).toMatchObject({ status: 'PENDING', handoverCode, trip: { id: next.id } });
+        expect(mine.steps.at(-1)).toEqual({ step: 'TRANSFER', text: expect.any(String), at: expect.any(String) });
+    });
+
+    test('the station desk needs the exact arrival and onward departure, never a stale or foreign one', async () => {
+        const { transfer, next, parcel } = await connection();
+        const readOnly = await w.staff(biz, ['transit.cargo.view']);
+        expect((await transfer({}, readOnly)).status).toBe(403);
+        expect((await transfer({}, other.owner)).status).toBe(404);
+        expect(await code(await transfer({ receivedAtStation: false }))).toEqual([400, 'TRANSFER_REQUIRED']);
+        expect(await code(await transfer({ arrivalId: 'other' }))).toEqual([409, 'TRANSFER_CHANGED']);
+        expect(await code(await transfer({ destination: 'Accra' }))).toEqual([409, 'TRANSFER_CHANGED']);
+        const move = await w.post(owner, '/transit/cargo/move', { parcelIds: [parcel.id], tripId: next.id });
+        expect(await code(move)).toEqual([409, 'TRANSFER_REQUIRED']);
+        await w.db.transitTrip.update({ where: { id: next.id }, data: { origin: 'Kumasi East' } });
+        expect(await code(await transfer({ origin: 'Kumasi East' }))).toEqual([409, 'TRANSFER_STATION']);
+        await w.db.transitTrip.update({ where: { id: next.id }, data: { origin: 'Kumasi', status: 'DEPARTED' } });
+        expect(await code(await transfer())).toEqual([409, 'TRIP_CLOSED']);
+        expect(w.notices).toHaveLength(0);
+        expect(await w.db.cargoParcelEvent.count({ where: { parcelId: parcel.id, step: 'TRANSFER' } })).toBe(0);
+    });
+
     test('a cancelled trip lists its parcels, and they move together or not at all', async () => {
         const [a, b] = [(await add()).body.parcel, (await add()).body.parcel];
         await set(a.id, 'LOADED');

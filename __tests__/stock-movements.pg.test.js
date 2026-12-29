@@ -103,14 +103,50 @@ run('shop stock movements (PostgreSQL)', () => {
         const read = async () => (await api('get', '/stock-overview')).body;
         expect(await read()).toEqual({
             success: true, businessProfileId: A.biz.id, nextCursor: null,
-            items: [{ id: rice.id, name: rice.name, sku: null, stockQty: 8, reservedQty: 5, incomingQty: 21 }],
+            items: [{
+                id: rice.id, name: rice.name, sku: null, stockQty: 8, reservedQty: 5, incomingQty: 21,
+                draftIncomingQty: 0, undatedIncomingQty: 21, overdueIncomingQty: 0,
+            }],
         });
         await db.businessOrder.update({ where: { id: first.id }, data: { deliveredAt: new Date() } });
         expect((await read()).items[0]).toMatchObject({ stockQty: 8, reservedQty: 3, incomingQty: 21 });
         await db.purchaseOrderItem.update({ where: { id: po.items[0].id }, data: { receivedQty: 9 } });
-        expect((await read()).items[0].incomingQty).toBeNull();
+        expect((await read()).items[0]).toMatchObject({
+            incomingQty: null, draftIncomingQty: null, undatedIncomingQty: null, overdueIncomingQty: null,
+        });
         await setPO(po.id, 'CANCELLED');
-        expect((await read()).items[0].incomingQty).toBe(0);
+        expect((await read()).items[0]).toMatchObject({
+            incomingQty: 0, draftIncomingQty: 0, undatedIncomingQty: 0, overdueIncomingQty: 0,
+        });
+    });
+
+    test('only outstanding submitted units can be late or undated, with the whole Ghana due day still on time', async () => {
+        const rice = await addProduct(A.biz, A.owner, 13);
+        const today = new Date();
+        today.setUTCHours(0, 0, 0, 0);
+        const past = new Date(today.getTime() - 1);
+        const future = new Date(today.getTime() + 86400000);
+        const line = (status, expectedDate, quantity, receivedQty = 0, unitsPerPack = null) =>
+            db.purchaseOrder.create({ data: {
+                businessProfileId: A.biz.id, supplierId: supplier.id, createdById: A.owner.id,
+                poNumber: 'arrival-' + (++seq), status, expectedDate,
+                items: { create: { productId: rice.id, productName: rice.name, quantity, receivedQty, unitsPerPack } },
+            } });
+        await line('SUBMITTED', past, 4, 1, 6);
+        await line('SUBMITTED', past, 3, 1); // Older lines count singles.
+        await line('SUBMITTED', null, 3, 1, 5);
+        await line('SUBMITTED', null, 2);
+        await line('SUBMITTED', today, 7);
+        await line('SUBMITTED', future, 9);
+        await line('DRAFT', past, 2, 0, 6);
+        await line('DRAFT', null, 1);
+        await line('CANCELLED', past, 40);
+        await line('RECEIVED', past, 50, 1);
+        const answer = await api('get', '/stock-overview').expect(200);
+        expect(answer.body.items[0]).toMatchObject({
+            id: rice.id, stockQty: 13, incomingQty: 61,
+            draftIncomingQty: 13, undatedIncomingQty: 12, overdueIncomingQty: 20,
+        });
     });
 
     test('stock search is literal and scoped, keeps equal names and never includes untracked or inactive items', async () => {

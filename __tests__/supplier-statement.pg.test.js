@@ -93,6 +93,55 @@ run('supplier statements in PostgreSQL', () => {
             await write({ ...invoice(), amountGhs }).expect(400);
         }
     });
+    test('tied timestamps page once in order and a newer payment updates every page balance', async () => {
+        const supplierId = shops[0].supplier.id;
+        const entries = Array.from({ length: 102 }, (_, i) => ({
+            id: randomUUID(), supplierId, kind: 'INVOICE', amountGhs: '0.25', requestId: randomUUID(),
+            reference: String(i), referenceKey: String(i), createdById: shops[0].user.id,
+            createdAt: new Date(i < 100 ? '2020-01-02T00:00:00Z' : '2020-01-01T00:00:00Z'),
+        }));
+        await db.supplierStatementEntry.createMany({ data: entries });
+        const ordered = await db.supplierStatementEntry.findMany({
+            where: { supplierId }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], select: { id: true },
+        });
+        const page = async cursor => (await call('get').query(cursor ? { cursor } : {})
+            .expect('Cache-Control', 'no-store').expect(200)).body.statement;
+        const first = await page();
+        expect(first).toMatchObject({
+            hasMore: true, nextCursor: ordered[49].id, billedGhs: '25.50', paidGhs: '0.00', outstandingGhs: '25.50',
+        });
+        await write({ ...pay('late'), expectedOutstandingGhs: '25.50' }).expect(200);
+        const second = await page(first.nextCursor);
+        const last = await page(second.nextCursor);
+        expect(second).toMatchObject({ hasMore: true, nextCursor: ordered[99].id });
+        expect(last).toMatchObject({ hasMore: false, nextCursor: null });
+        for (const value of [second, last]) {
+            expect(value).toMatchObject({ supplierId, billedGhs: '25.50', paidGhs: '10.05', outstandingGhs: '15.45' });
+        }
+        expect([first, second, last].flatMap(s => s.entries.map(row => row.id))).toEqual(ordered.map(row => row.id));
+        expect(await page(first.nextCursor)).toEqual(second);
+        const finalFifty = await page(ordered[51].id);
+        expect(finalFifty.entries).toHaveLength(50);
+        expect(finalFifty).toMatchObject({ hasMore: false, nextCursor: null });
+        expect((await page(ordered[101].id)).entries).toEqual([]);
+    });
+
+    test('an unknown or foreign cursor cannot jump statements or bypass workplace access', async () => {
+        const mine = (await write(invoice()).expect(200)).body.entry.id;
+        const foreign = await db.supplierStatementEntry.create({ data: {
+            supplierId: shops[1].supplier.id, kind: 'INVOICE', amountGhs: '1.00', requestId: randomUUID(),
+            reference: 'Elsewhere', referenceKey: 'elsewhere', createdById: shops[1].user.id,
+        } });
+        for (const cursor of ['', 'invalid', randomUUID(), foreign.id, [mine, mine]]) {
+            const response = await call('get').query({ cursor }).expect(400);
+            expect(response.body).toMatchObject({ success: false, code: 'INVALID_STATEMENT_CURSOR' });
+            expect(response.body.statement).toBeUndefined();
+        }
+        await call('get', null).query({ cursor: mine }).expect(403);
+        await call('get', 1).query({ cursor: mine }).expect(403);
+        await call('get', 1, 1).query({ cursor: mine }).expect(404);
+    });
+
     test('older invoices count even when only fifty are returned', async () => {
         await db.supplierStatementEntry.createMany({ data: Array.from({ length: 53 }, (_, i) => ({
             supplierId: shops[0].supplier.id, kind: 'INVOICE', amountGhs: '0.10', requestId: randomUUID(),

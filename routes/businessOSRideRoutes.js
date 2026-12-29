@@ -176,7 +176,22 @@ module.exports = function register(router, requirePermission, getBusinessProfile
     router.get('/transit/cargo', seeCargo, route(async (req, { prisma, businessProfileId }) => ({
         parcels: await cargo.listParcels(prisma, { businessProfileId, tripId: req.query.tripId, status: req.query.status, waybill: req.query.waybill }),
     })));
-    router.get('/transit/cargo/:id', seeCargo, route((req, { prisma, businessProfileId }) => cargo.openParcel(prisma, { businessProfileId, parcelId: req.params.id })));
+    router.get('/transit/cargo/:id', seeCargo, route((req, { prisma, businessProfileId }) => {
+        req.res.set('Cache-Control', 'private, no-store');
+        return cargo.openParcel(prisma, { businessProfileId, parcelId: req.params.id, actor: req.user });
+    }));
+    router.post('/transit/cargo/:id/review', runCargo, route((req, { prisma, businessProfileId }) => {
+        req.res.set('Cache-Control', 'private, no-store');
+        return cargo.reviewHandover(prisma, {
+            businessProfileId, parcelId: req.params.id, body: req.body || {}, actor: req.user,
+        });
+    }));
+    router.post('/transit/cargo/:id/transfer', runCargo, route(async (req, { prisma, businessProfileId }) => {
+        req.res.set('Cache-Control', 'private, no-store');
+        return saved(req, await cargo.transferParcel(prisma, {
+            businessProfileId, parcelId: req.params.id, body: req.body || {}, actor: req.user,
+        }), 'TRANSFER');
+    }));
     router.post('/transit/cargo', runCargo, route(async (req, { prisma, businessProfileId }) => {
         const { parcel, handoverCode } = await cargo.addParcel(prisma, { businessProfileId, body: req.body || {}, actor: req.user });
         const { changed, ...out } = await saved(req, { parcel, handoverCode }, 'CREATED');

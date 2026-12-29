@@ -25,7 +25,7 @@ const { hashPhone } = require('../identity/phoneHash');
 const { seal, read } = require('../externalPaymentStore');
 const { parseCediAmount, isSent } = require('../cediAmount');
 const { tellPerson } = require('../tellBusiness');
-const { TRIP_OVER, refusal, saidTime } = require('./rideTrips');
+const { NOT_LEFT, TRIP_OVER, refusal, saidTime } = require('./rideTrips');
 
 const NEXT = Object.freeze({
     PENDING: ['LOADED', 'RETURNED', 'LOST'],
@@ -244,6 +244,55 @@ async function attachProof(prisma, { businessProfileId, parcelId, url, actor }) 
     });
 }
 
+// Terminal labels are operator-entered. Never infer a matching station from
+// a partial name, a vehicle assignment or the scheduled time of arrival.
+const terminal = value => typeof value === 'string' ? value.trim().replace(/\s+/g, ' ').toLowerCase() : '';
+const atStation = (parcel, trip, event) => parcel.status === 'IN_TRANSIT' &&
+    ['ARRIVED', 'COMPLETED'].includes(trip?.status) && terminal(trip.destination) &&
+    event?.step === 'ARRIVED' && event.status === 'IN_TRANSIT' && event.tripId === trip.id;
+
+/** Record the receiving desk's acknowledgement for a connecting departure.
+ * Both trips belong to this operator. This changes neither the recipient nor
+ * the code and is never a delivery to the customer. */
+async function transferParcel(prisma, { businessProfileId, parcelId, body, actor }) {
+    const { fromTripId, tripId, arrivalId, origin, destination, departureAt, receivedAtStation } = body;
+    if (receivedAtStation !== true || ![fromTripId, tripId, arrivalId].every(x => typeof x === 'string' && x.trim()) ||
+        fromTripId === tripId || !terminal(origin) || !terminal(destination) || typeof departureAt !== 'string') {
+        throw refusal(400, 'TRANSFER_REQUIRED', 'Check the waybill and confirm receipt at the connecting station.');
+    }
+    return prisma.$transaction(async tx => {
+        // Same lock order as crew departure: trips before parcels.
+        await tx.$queryRawUnsafe('SELECT "id" FROM "TransitTrip" WHERE "businessProfileId" = $1 AND "id" IN ($2, $3) ORDER BY "id" FOR UPDATE', businessProfileId, fromTripId, tripId);
+        const trips = await tx.transitTrip.findMany({ where: { businessProfileId, id: { in: [fromTripId, tripId] } }, ...TRIP });
+        const from = trips.find(t => t.id === fromTripId);
+        const to = trips.find(t => t.id === tripId);
+        if (!from || !to) throw refusal(404, 'TRIP_NOT_FOUND', 'Trip not found');
+        const parcel = await held(tx, { businessProfileId, parcelId });
+        const arrival = await tx.cargoParcelEvent.findFirst({
+            where: { parcelId: parcel.id, tripId: from.id, step: 'ARRIVED', status: 'IN_TRANSIT' },
+            orderBy: { at: 'desc' },
+        });
+        const stale = () => refusal(409, 'TRANSFER_CHANGED', 'The parcel or departure changed. Open the parcel again.');
+        if (arrival?.id !== arrivalId || terminal(to.origin) !== terminal(origin) ||
+            terminal(to.destination) !== terminal(destination) || +to.departureAt !== Date.parse(departureAt)) throw stale();
+        if (parcel.transitTripId === to.id && parcel.status === 'PENDING') {
+            const last = await tx.cargoParcelEvent.findFirst({ where: { parcelId: parcel.id }, orderBy: { at: 'desc' } });
+            if (last?.step === 'TRANSFER' && last.tripId === to.id && last.at >= arrival.at) return { parcel, changed: false };
+        }
+        if (parcel.transitTripId !== from.id || !atStation(parcel, from, arrival)) throw stale();
+        if (!NOT_LEFT.includes(to.status) || +to.departureAt <= Date.now() || +to.departureAt <= +arrival.at) {
+            throw refusal(409, 'TRIP_CLOSED', 'Choose a later departure that has not left.');
+        }
+        if (terminal(from.destination) !== terminal(to.origin) || terminal(to.destination) === terminal(to.origin)) {
+            throw refusal(409, 'TRANSFER_STATION', 'Choose a trip leaving the station where this parcel arrived.');
+        }
+        const text = `Received at ${from.destination.slice(0, 100)} for ${to.destination.slice(0, 100)}, ${saidTime(to.departureAt)}`;
+        return { changed: true, parcel: await step(tx, parcel, {
+            status: 'PENDING', name: 'TRANSFER', actor, text, extra: { transitTripId: to.id },
+        }) };
+    });
+}
+
 /** Parcels to another trip that has not left. All of them or none. They wait to be loaded there. */
 async function moveParcels(prisma, { businessProfileId, parcelIds, tripId, actor }) {
     const ids = Array.isArray(parcelIds) ? [...new Set(parcelIds.map(String))] : [];
@@ -259,6 +308,10 @@ async function moveParcels(prisma, { businessProfileId, parcelIds, tripId, actor
             const parcel = await held(tx, { businessProfileId, parcelId: id });
             if (parcel.transitTripId === trip.id) continue;
             if (!['PENDING', 'LOADED', 'IN_TRANSIT'].includes(parcel.status)) throw outOfOrder(parcel);
+            if (parcel.status === 'IN_TRANSIT' && await tx.cargoParcelEvent.findFirst({
+                where: { parcelId: parcel.id, tripId: parcel.transitTripId, step: 'ARRIVED', status: 'IN_TRANSIT' },
+                select: { id: true },
+            })) throw refusal(409, 'TRANSFER_REQUIRED', 'This parcel arrived. Confirm receipt at the station before sending it on.');
             moved.push(await step(tx, parcel, {
                 status: 'PENDING', name: 'MOVED', actor, text: `To ${trip.origin} to ${trip.destination}, ${saidTime(trip.departureAt)}`, extra: { transitTripId: trip.id },
             }));
@@ -318,6 +371,7 @@ const NOTICE = {
     RETURNED: { title: 'The parcel was returned', body: 'Open your parcels for the return details.' },
     LOST: { title: 'The operator is looking for the parcel', body: 'Contact the operator for an update.' },
     MOVED: { title: 'The parcel goes with another coach', body: 'Open your parcels to check the new departure.' },
+    TRANSFER: { title: 'Your parcel is at a connecting station', body: 'Open your parcels to see the next departure.' },
     NEW_CODE: { title: 'New code for your parcel', body: 'Open your parcels to see the code.', only: 'RECEIVER' },
 };
 
@@ -348,6 +402,7 @@ const SHOWN = {
     CREATED: () => 'Given to the operator', LOADED: () => 'On the coach', UNLOADED: () => 'Back at the station', IN_TRANSIT: () => 'On the way',
     ARRIVED: () => 'Arrived', DELIVERED: () => 'Handed over', RETURNED: () => 'Returned to the sender', LOST: () => 'The operator is looking for it',
     MOVED: () => 'Moved to another coach',
+    TRANSFER: () => 'Received at a connecting station for the next trip',
 };
 
 /** A parcel as its sender or receiver sees it: no phone number, no price, no staff names or notes. */
@@ -422,12 +477,59 @@ async function listParcels(db, { businessProfileId, tripId, status, waybill }) {
     return rows.map(parcelView);
 }
 
-async function openParcel(db, { businessProfileId, parcelId }) {
+// This is an internal second-person review of the delivery record. Never
+// resolve arbitrary URLs, confirm an identity or append a customer step.
+const reviewRecord = (row, events, actor) => {
+    if (row.status !== 'DELIVERED' || !row.deliveredAt) return null;
+    const matches = events.filter(e => e.step === 'DELIVERED' && e.status === row.status &&
+        e.tripId === row.transitTripId && +e.at === +row.deliveredAt);
+    if (matches.length !== 1 || !matches[0].actorId) return null;
+    const delivery = matches[0];
+    const method = Object.keys(HANDOVER_NOTES).find(key => HANDOVER_NOTES[key] === delivery.note);
+    if (!method) return null;
+    const checked = events.find(e => e.step === 'HANDOVER_CHECKED');
+    const flagged = events.find(e => e.step === 'HANDOVER_FLAGGED');
+    return {
+        deliveryId: delivery.id,
+        method,
+        state: checked ? 'CHECKED' : flagged ? 'FOLLOW_UP' : 'PENDING',
+        version: checked?.id || flagged?.id || delivery.id,
+        independent: Boolean(actor?.id && String(actor.id) !== String(delivery.actorId)),
+    };
+};
+
+async function reviewHandover(prisma, { businessProfileId, parcelId, actor, body }) {
+    const { deliveryId, version, decision } = body;
+    if (!['CHECKED', 'FOLLOW_UP'].includes(decision) || typeof version !== 'string' || typeof deliveryId !== 'string') {
+        throw refusal(400, 'REVIEW_REQUIRED', 'Choose a handover record and a review outcome.');
+    }
+    return prisma.$transaction(async tx => {
+        const parcel = await held(tx, { businessProfileId, parcelId });
+        const events = await tx.cargoParcelEvent.findMany({ where: { parcelId: parcel.id } });
+        const review = reviewRecord(parcel, events, actor);
+        const stale = () => refusal(409, 'REVIEW_CHANGED', 'Refresh the parcel to see its current handover record.');
+        if (!review || deliveryId !== review.deliveryId) throw stale();
+        if (!review.independent) throw refusal(403, 'SECOND_REVIEWER', 'Another member of the cargo team must review this handover.');
+        if (review.state === decision) return { changed: false, review };
+        if (review.state === 'CHECKED' || review.version !== version) throw stale();
+        const entry = await note(tx, parcel, {
+            step: decision === 'CHECKED' ? 'HANDOVER_CHECKED' : 'HANDOVER_FLAGGED', actor,
+        });
+        return { changed: true, review: reviewRecord(parcel, [...events, entry], actor) };
+    });
+}
+
+async function openParcel(db, { businessProfileId, parcelId, actor }) {
     const row = await db.cargoParcel.findFirst({
         where: { id: String(parcelId), businessProfileId }, include: { transitTrip: TRIP, events: { orderBy: { at: 'asc' } } },
     });
     if (!row) throw missing();
-    return { parcel: parcelView(row), history: row.events.map(eventView) };
+    const parcel = parcelView(row);
+    const arrival = row.events.findLast(e => atStation(row, row.transitTrip, e));
+    if (arrival) parcel.transferArrivalId = arrival.id;
+    const review = reviewRecord(row, row.events, actor);
+    if (review) parcel.handoverReview = review;
+    return { parcel, history: row.events.map(eventView) };
 }
 
 async function setPrice(db, { businessProfileId, parcelId, priceGhs }) {
@@ -439,5 +541,5 @@ async function setPrice(db, { businessProfileId, parcelId, priceGhs }) {
 
 module.exports = {
     NEXT, parcelView, addParcel, setStatus, handOver, renewCode, attachProof, moveParcels, waitingOn, noteSwap, alongWithTrip, tellParcels,
-    myParcels, myParcel, listParcels, openParcel, setPrice,
+    myParcels, myParcel, listParcels, openParcel, setPrice, transferParcel, reviewHandover,
 };
