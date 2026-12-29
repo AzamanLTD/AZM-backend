@@ -43,12 +43,15 @@ run('messages between a customer and a shop', () => {
 
     test('a question rings for the owner and for staff who answer customers, and opens the conversation', async () => {
         const s = await shopWithPeople();
-        expect((await ask(s)).status).toBe(200);
+        const question = await ask(s);
+        expect(question.status).toBe(200);
         await w.until(() => w.notices.length >= 2);
         await w.settle();
         expect(w.notices.map((n) => n.userId).sort()).toEqual([s.owner.id, s.answers.id].sort());
         for (const n of w.notices) {
-            expect(n.actionPayload).toMatchObject({ opens: 'CUSTOMER_CHAT', customerId: s.customer.id, businessId: s.biz.id });
+            expect(n.actionPayload).toMatchObject({
+                opens: 'CUSTOMER_CHAT', customerId: s.customer.id, businessId: s.biz.id, messageId: question.body.message.id,
+            });
             expect(n.body).toBe('Ama wrote to you about Kente tote. Open it to answer.');
             // What was written stays off a locked phone.
             expect(`${n.title} ${n.body}`).not.toMatch(/0244|red/);
@@ -86,7 +89,10 @@ run('messages between a customer and a shop', () => {
         const [n] = w.notices;
         expect(n.userId).toBe(s.customer.id);
         expect(n.title).toBe(`${s.biz.businessName} answered you`);
-        expect(n.actionPayload).toEqual({ type: 'STORE_MESSAGE', route: '/messages', businessId: s.biz.id, businessName: s.biz.businessName });
+        expect(n.actionPayload).toEqual({
+            type: 'STORE_MESSAGE', route: '/messages', businessId: s.biz.id,
+            businessName: s.biz.businessName, messageId: sent.body.message.id,
+        });
         // The customer's "messages" switch decides about it.
         expect(kindOf(n.category, n.actionPayload)).toBe('messages');
 

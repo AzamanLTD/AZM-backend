@@ -30,8 +30,10 @@ initializeFirebase();
 // What the push service answers for an address no phone uses any more.
 const GONE = new Set(['messaging/registration-token-not-registered', 'messaging/invalid-registration-token']);
 
-// The same name stands in the app.
-const ALERTS_CHANNEL = 'azaman_alerts';
+// Android keeps a channel's original sound. Use the version registered by
+// the app for the bundled tone and let the device honour the user's settings.
+const ALERTS_CHANNEL = 'azaman_alerts_v2';
+const ALERT_SOUND = 'azaman_incoming';
 
 /**
  * Send a Push Notification to a specific device
@@ -48,17 +50,15 @@ const sendPushNotification = async (fcmToken, title, body, data = {}) => {
         return;
     }
 
+    // Data-only updates must not create a blank banner or make a sound.
+    const visible = [title, body].some(text => typeof text === 'string' && text.trim());
     const message = {
         token: fcmToken,
-        notification: {
-            title: title,
-            body: body,
-        },
-        // Rings and shows on top at once, also on a phone that sleeps. The app
-        // makes the channel (push_notification_service.dart); one that has not
-        // yet falls back to the phone's ordinary one.
-        android: { priority: 'high', notification: { channelId: ALERTS_CHANNEL, defaultSound: true } },
-        apns: { payload: { aps: { sound: 'default' } } },
+        ...(visible ? {
+            notification: { title, body },
+            android: { priority: 'high', notification: { channelId: ALERTS_CHANNEL, sound: ALERT_SOUND } },
+            apns: { payload: { aps: { sound: `${ALERT_SOUND}.wav` } } },
+        } : {}),
         // 'data' must only contain strings. We ensure everything is a string here.
         data: Object.keys(data).reduce((acc, key) => {
             acc[key] = String(data[key]);

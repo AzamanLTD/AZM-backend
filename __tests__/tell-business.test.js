@@ -2,6 +2,7 @@ jest.mock('../src/config/logger', () => ({ error: jest.fn(), warn: jest.fn(), in
 
 const { tellBusiness, tellPerson, tellWorker, whoCanAnswer } = require('../services/tellBusiness');
 const { kindOf } = require('../services/notificationChoices');
+const { tellOtherSide } = require('../services/storeChatNotices');
 
 const STAFF = [
     { userId: 1, permissions: ['*'] }, // the owner is also on the staff list
@@ -19,6 +20,28 @@ function setUp({ send = jest.fn(async () => ({})), row = { id: 'n1', createdAt: 
     const parts = { prisma, notificationService: { sendNotification: send }, socketio: { to: jest.fn(() => ({ emit })) } };
     return { app: { get: (key) => parts[key] }, prisma, send, emit };
 }
+
+test('shop message alerts carry the same saved id on either side, never the text or draft key', async () => {
+    const { app, prisma, send } = setUp();
+    prisma.message = { findFirst: async () => null };
+    prisma.user = { findUnique: async () => ({ displayName: 'Ama' }) };
+    prisma.businessProfile.findUnique.mockResolvedValue({ businessName: 'Osu', userId: 1 });
+    const conversation = { businessProfileId: 'store', participantBId: 8, conversationId: 'thread' };
+    const privateFields = { content: 'customer text', localId: 'private draft' };
+    await tellOtherSide(app, { conversation, message: { ...privateFields, senderId: 8, id: 'question-1' } });
+    expect(send.mock.calls.map(([n]) => n.userId)).toEqual([1, 4]);
+    for (const [notice] of send.mock.calls) {
+        expect(notice.actionPayload).toMatchObject({
+            opens: 'CUSTOMER_CHAT', customerId: 8, businessId: 'store', messageId: 'question-1',
+        });
+    }
+    await tellOtherSide(app, { conversation, message: { ...privateFields, senderId: 1, id: 'answer-2' } });
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send.mock.calls[2][0]).toMatchObject({
+        userId: 8, actionPayload: { type: 'STORE_MESSAGE', businessId: 'store', messageId: 'answer-2' },
+    });
+    expect(JSON.stringify(send.mock.calls)).not.toMatch(/customer text|private draft/);
+});
 const asked = { businessProfileId: 'b', rights: ['reservations.manage'], title: 'A guest asks for a room', body: 'Kwame, 3 nights.', opens: 'RESERVATION', ids: { reservationId: 'r1' } };
 
 test('the owner once, and only active staff who can answer', async () => {

@@ -24,6 +24,7 @@ const { mutedUserIds } = require('./chatPreferenceService');
 const { PUSH_FIELDS, pushTo } = require('./notificationChoices');
 const { personName } = require('./names/personName');
 const { isAppOnScreen } = require('./onScreen');
+const notificationMessageId = require('./chat/notificationMessageId');
 
 const LINE_LENGTH = 100;
 
@@ -89,7 +90,7 @@ async function pushDirectMessage({ prisma, io, message, line }) {
                 title: personName(message.sender, 'A friend'),
                 body: line || lineOf(message),
                 withoutWords: 'Sent you a message',
-                data: { type: 'FRIEND_CHAT', friendshipId, senderId: String(senderId), route: `/friends/chat/${friendshipId}` },
+                data: { type: 'FRIEND_CHAT', friendshipId, senderId: String(senderId), route: `/friends/chat/${friendshipId}`, ...notificationMessageId(message) },
             }),
         });
     } catch (err) {
@@ -118,7 +119,7 @@ async function pushGroupMessage({ prisma, io, message }) {
                 title: group?.name || 'Group message',
                 body: named ? `${who} named you: ${line}` : `${who}: ${line}`,
                 withoutWords: named ? `${who} named you` : `${who} sent a message`,
-                data: { type: 'GROUP_CHAT', groupId, route: `/group/${groupId}` },
+                data: { type: 'GROUP_CHAT', groupId, route: `/group/${groupId}`, ...notificationMessageId(message) },
             }),
         });
     } catch (err) {

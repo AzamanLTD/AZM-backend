@@ -22,6 +22,7 @@
 
 const logger = require('../src/config/logger');
 const { tellBusiness, tellPerson } = require('./tellBusiness');
+const notificationMessageId = require('./chat/notificationMessageId');
 
 const MESSAGES_RIGHTS = Object.freeze(['customers.messages']);
 const STILL_WRITING_MS = 2 * 60 * 1000;
@@ -49,7 +50,7 @@ async function tellOtherSide(app, { conversation, message, about = null }) {
                 businessProfileId: conversation.businessProfileId, rights: MESSAGES_RIGHTS, except: customerId,
                 title: about ? 'A customer has a question' : 'New message from a customer',
                 body: `${customer?.displayName || 'A customer'} wrote to you${about ? ` about ${about}` : ''}. Open it to answer.`,
-                opens: 'CUSTOMER_CHAT', ids: { customerId },
+                opens: 'CUSTOMER_CHAT', ids: { customerId, ...notificationMessageId(message) },
             });
             return;
         }
@@ -60,7 +61,10 @@ async function tellOtherSide(app, { conversation, message, about = null }) {
             userId: customerId,
             title: `${business.businessName} answered you`,
             body: 'Open the message to read it.',
-            payload: { type: 'STORE_MESSAGE', route: '/messages', businessId: conversation.businessProfileId, businessName: business.businessName },
+            payload: {
+                type: 'STORE_MESSAGE', route: '/messages', businessId: conversation.businessProfileId,
+                businessName: business.businessName, ...notificationMessageId(message),
+            },
         });
     } catch (err) {
         logger.warn({ err: err && err.message }, '[storeChatNotices] not told');

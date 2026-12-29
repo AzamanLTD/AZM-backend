@@ -244,9 +244,21 @@ describe('sendPushNotification through the modular messaging API', () => {
         expect(message.data.amount).toBe('45.5');
         // …and the Flutter click_action default is preserved.
         expect(message.data.click_action).toBe('FLUTTER_NOTIFICATION_CLICK');
-        // It rings: high priority and the app's own loud channel, and a sound on an iPhone.
-        expect(message.android).toEqual({ priority: 'high', notification: { channelId: 'azaman_alerts', defaultSound: true } });
-        expect(message.apns.payload.aps.sound).toBe('default');
+        expect(message.android).toEqual({
+            priority: 'high', notification: { channelId: 'azaman_alerts_v2', sound: 'azaman_incoming' },
+        });
+        expect(message.android.notification).not.toHaveProperty('defaultSound');
+        expect(message.apns.payload.aps.sound).toBe('azaman_incoming.wav');
+    });
+
+    test('a data-only update has no alert, channel or sound', async () => {
+        const { service } = loadService({
+            FIREBASE_SERVICE_ACCOUNT: JSON.stringify(FAKE_SERVICE_ACCOUNT),
+        });
+        await service.sendPushNotification('device', '', ' ', { revision: 5 });
+        expect(mockSend).toHaveBeenCalledWith({
+            token: 'device', data: { revision: '5', click_action: 'FLUTTER_NOTIFICATION_CLICK' },
+        });
     });
 
     test('missing token: warns and never touches messaging', async () => {

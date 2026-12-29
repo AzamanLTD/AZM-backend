@@ -101,14 +101,14 @@ const groupRest = async (options) => {
 const GROUP = {
     recipients: [FRIEND, MEMBER],
     conversation: { groupId: 'g1' },
-    alert: ['Osu Runners', `ama: ${SECRET}`, { type: 'GROUP_CHAT', groupId: 'g1', route: '/group/g1' }],
+    alert: ['Osu Runners', `ama: ${SECRET}`, { type: 'GROUP_CHAT', groupId: 'g1', route: '/group/g1', messageId: 'new' }],
     withoutWords: 'ama sent a message',
 };
 const PATHS = [
     ['forward to a friend chat', forward('direct'), {
         recipients: [FRIEND],
         conversation: { friendshipId: 'f1' },
-        alert: ['ama', SECRET, { type: 'FRIEND_CHAT', friendshipId: 'f1', senderId: '1', route: '/friends/chat/f1' }],
+        alert: ['ama', SECRET, { type: 'FRIEND_CHAT', friendshipId: 'f1', senderId: '1', route: '/friends/chat/f1', messageId: 'new' }],
         withoutWords: 'Sent you a message',
     }],
     ['forward to a group', forward('group'), GROUP],
@@ -134,6 +134,7 @@ describe.each(PATHS)('%s', (_name, send, { recipients, conversation, alert, with
         await send({ people: { [FRIEND]: { notificationPrefs: { messageText: false } } } });
         const theirs = sendPushNotification.mock.calls.find((c) => c[0] === `tok-${FRIEND}`);
         expect(theirs.slice(1, 3)).toEqual([alert[0], withoutWords]);
+        expect(theirs[3]).toEqual(alert[2]);
         expect(JSON.stringify(theirs)).not.toContain('rent');
     });
 
@@ -179,6 +180,16 @@ describe.each(PATHS)('%s', (_name, send, { recipients, conversation, alert, with
         const { ok } = await send();
         expect(ok).toBe(true);
         expect(sendPushNotification).toHaveBeenCalled();
+    });
+});
+
+test.each([undefined, '', 'bad id', { id: 'private' }])('invalid stored id %p is omitted without substituting a draft', async (id) => {
+    await pushDirectMessage({
+        ...world(),
+        message: { id, localId: 'device-draft', friendshipId: 'f1', senderId: ME, receiverId: FRIEND, content: SECRET },
+    });
+    expect(sendPushNotification.mock.calls[0][3]).toEqual({
+        type: 'FRIEND_CHAT', friendshipId: 'f1', senderId: '1', route: '/friends/chat/f1',
     });
 });
 
