@@ -58,6 +58,7 @@ run('Stay room moves, first folio and checkout share a reservation', () => {
     afterAll(async () => {
         try {
             const where = { businessProfileId: { in: hotelIds } };
+            await db.businessLedgerEntry.deleteMany({ where });
             await db.dineInTab.deleteMany({ where });
             await db.hotelHousekeepingTask.deleteMany({ where });
             await db.reservation.deleteMany({ where });
@@ -149,4 +150,66 @@ run('Stay room moves, first folio and checkout share a reservation', () => {
         expect(b.tabId).toBe(a.tabId);
         expect(await db.dineInTabItem.count({ where: { dineInTabId: a.tabId } })).toBe(1);
     });
+
+    test('two desks retrying the same reviewed cash record return a single durable close', async () => {
+        const before = await bill(db);
+        const review = {
+            ...ids, actorId: hotel.userId, idempotencyKey: 'checkout-' + stay.id, cashReceived: '500.00',
+            expectedRoomId: source.id, expectedTabId: before.tabId,
+            expectedItemIds: before.items.map(item => item.id), expectedTotalGhs: before.totals.totalGhs,
+        };
+        const answers = await Promise.all([db, other].map(client => folio.settleRoomBillCash(client, review)));
+        expect(answers.filter(a => a.result.duplicate)).toHaveLength(1);
+        expect(answers.map(a => String(a.result.grandTotal))).toEqual(['300', '300']);
+        expect(await db.businessLedgerEntry.count({
+            where: { businessProfileId: hotel.id, sourceType: 'DINE_IN_CASH', sourceId: before.tabId },
+        })).toBe(1);
+    });
+
+    test.each(['another charge', 'an equal-price replacement'])(
+        'reviewed cash rejects %s committed while the desk waits for the stay lock',
+        async change => {
+            const desk = { ...ids, actorId: hotel.userId };
+            const added = await folio.postCharge(db, { ...desk, name: 'Laundry', priceGhs: '30.00' });
+            const before = await bill(db);
+            const review = {
+                ...desk, idempotencyKey: 'checkout-' + stay.id, cashReceived: '500.00',
+                expectedRoomId: source.id, expectedTabId: before.tabId,
+                expectedItemIds: before.items.map(item => item.id), expectedTotalGhs: before.totals.totalGhs,
+            };
+            let changed = false;
+            // The first raw query takes the stay lock. Only delay that query
+            // once, so a database retry must observe the committed edit.
+            const delayed = overlay(db, {
+                $transaction: (work, options) => db.$transaction(tx => work(overlay(tx, {
+                    $queryRaw: async (...args) => {
+                        if (!changed && String(args[0]).includes('FROM "Reservation"')) {
+                            changed = true;
+                            if (change === 'another charge') {
+                                await folio.postCharge(other, { ...desk, name: 'Breakfast', priceGhs: '12.00' });
+                            } else {
+                                await other.$transaction(async writer => {
+                                    await writer.$queryRaw`SELECT id FROM "Reservation" WHERE id = ${stay.id} FOR UPDATE`;
+                                    await writer.$queryRaw`SELECT id FROM "DineInTab" WHERE id = ${before.tabId} FOR UPDATE`;
+                                    await writer.dineInTabItem.update({
+                                        where: { id: added.item.id }, data: { id: 'replacement-' + stay.id, name: 'Pressing' },
+                                    });
+                                });
+                            }
+                        }
+                        return tx.$queryRaw(...args);
+                    },
+                })), options),
+            });
+            await expect(folio.settleRoomBillCash(delayed, review)).rejects.toMatchObject({ code: 'BILL_CHANGED' });
+            expect(changed).toBe(true);
+            const after = await bill(other);
+            expect(after.status).toBe('OPEN');
+            expect(after.items.map(item => item.id)).not.toEqual(review.expectedItemIds);
+            if (change === 'an equal-price replacement') expect(after.totals.totalGhs).toBe(review.expectedTotalGhs);
+            expect(await other.businessLedgerEntry.count({
+                where: { businessProfileId: hotel.id, sourceType: 'DINE_IN_CASH', sourceId: before.tabId },
+            })).toBe(0);
+        },
+    );
 });

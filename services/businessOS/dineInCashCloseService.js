@@ -12,7 +12,7 @@
 //   • accepted client-shaped tip/cash values through blind parseFloat.
 //
 // Contract (mirrors the canonical PosOrderService settlement boundary):
-//   • one serializable transaction covers the idempotency claim, the
+//   • one transaction covers the idempotency claim, the
 //     OPEN -> PAID CAS transition, and the BusinessLedgerEntry;
 //   • totals are re-derived from the durable tab items (never the client);
 //   • tax comes from every default tax preset of the business, each flat one
@@ -204,11 +204,6 @@ class DineInCashCloseService {
         for (let attempt = 0; attempt < SERIALIZABLE_RETRY_LIMIT; attempt += 1) {
             try {
                 const result = await this.prisma.$transaction(async (tx) => {
-                    // Re-check inside the transaction: a same-key contender may
-                    // have committed between the fast-path lookup and now.
-                    const txCommitted = await this._findIdempotentClose(businessProfileId, key, fingerprint, tx);
-                    if (txCommitted) return this._replayResult(txCommitted);
-
                     // Move, checkout and cash review all lock the reservation before the tab.
                     if (roomReview) {
                         const [stay] = await tx.$queryRaw`SELECT "serviceItemId", status FROM "Reservation"
@@ -219,7 +214,14 @@ class DineInCashCloseService {
                     }
                     // The lock a share payment and a proof take too, so cash
                     // and any of those cannot both pay this bill.
-                    if (typeof tx.$queryRawUnsafe === 'function') await sharedBills.lockTabRow(tx, tabId);
+                    if (roomReview || typeof tx.$queryRawUnsafe === 'function') await sharedBills.lockTabRow(tx, tabId);
+
+                    // Repeat the lookup after any wait on the desk. An identical
+                    // retry must get the original receipt, even if it queued
+                    // behind the first writer on this reservation.
+                    const txCommitted = await this._findIdempotentClose(businessProfileId, key, fingerprint, tx);
+                    if (txCommitted) return this._replayResult(txCommitted);
+
                     const tab = await tx.dineInTab.findUnique({ where: { id: tabId }, include: { items: true, invoice: true } });
                     if (!tab || tab.businessProfileId !== businessProfileId) {
                         throw fail('TAB_NOT_FOUND', 'Open tab not found.');
@@ -413,7 +415,15 @@ class DineInCashCloseService {
                         // Every default preset, applied or not, as exact strings.
                         taxLines: saleTax.taxLinesForResponse(taxResult.lines, saleCurrency),
                     };
-                }, { isolationLevel: 'Serializable' });
+                }, {
+                    // A reviewed room has a fixed reservation and tab. Both
+                    // rows are locked through commit, just as they are for
+                    // posting charges. Use a fresh statement snapshot after
+                    // waiting on those locks. A charge can insert a line
+                    // without updating either parent, so a snapshot from
+                    // before the wait could settle a stale set of items.
+                    isolationLevel: roomReview ? 'ReadCommitted' : 'Serializable',
+                });
                 await require('../ownerActivity').activity(this.prisma, 'dineInTab', tabId);
                 // The guest's page is waiting to hear that it is paid.
                 if (!result.duplicate && io && result.tab?.customerId != null) {
