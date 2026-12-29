@@ -8,39 +8,52 @@ async function duties(db, employee, permissions) {
     const { businessProfileId, userId, id: employeeId } = employee;
     const can = key => permissions.includes('*') || permissions.includes(key);
     switch (employee.businessProfile.category) {
-        case 'FOOD_BEVERAGE':
+        case 'FOOD_BEVERAGE': {
+            // A cook can also wait tables. Keep the two queues independent,
+            // including when one is empty. These checks never transfer a job.
+            const checks = [];
             if (can('restaurant.floor.serve') || can('restaurant.dinein.manage')) {
-                return ['Open tabs', await db.dineInTab.count({ where: {
+                checks.push(db.dineInTab.count({ where: {
                     businessProfileId, waiterUserId: userId, status: { in: ['OPEN', 'FINALIZED'] },
-                } })];
+                } }).then(count => ['Open tabs', count]));
             }
-            break;
+            // Match the board's read gate. Pending approval and held courses
+            // are not yet work the cook can start. Ready dishes await handoff.
+            if (can('restaurant.kitchen.view') || can('restaurant.dinein.manage')) {
+                checks.push(db.kitchenOrder.count({ where: {
+                    businessProfileId, employeeId,
+                    status: { in: ['NEW', 'PREPARING', 'READY'] },
+                    NOT: { businessOrder: { is: { status: { in: ['CANCELLED', 'REFUNDED'] } } } },
+                } }).then(count => ['Kitchen tickets', count]));
+            }
+            return Promise.all(checks);
+        }
         case 'RETAIL':
             if (can('retail.view')) {
-                return ['Stock counts', await db.stockCount.count({ where: {
+                return [['Stock counts', await db.stockCount.count({ where: {
                     businessProfileId, createdById: userId, status: { in: ['OPEN', 'COUNTED'] },
-                } })];
+                } })]];
             }
             break;
         case 'HOSPITALITY':
             if (can('hotel.housekeeping.manage')) {
-                return ['Room tasks', await db.hotelHousekeepingTask.count({ where: {
+                return [['Room tasks', await db.hotelHousekeepingTask.count({ where: {
                     businessProfileId, employeeId, status: { in: ['PENDING', 'IN_PROGRESS', 'FAILED'] },
-                } })];
+                } })]];
             }
             break;
         case 'LOGISTICS':
             if (can('transit.trips.view')) {
-                return ['Active trips', await db.driverAssignment.count({ where: {
+                return [['Active trips', await db.driverAssignment.count({ where: {
                     businessProfileId, employeeId, userId, status: { in: ['CHECKED_IN', 'ON_DUTY'] },
                     // A trip can finish before the driver signs off.
                     trip: { is: { businessProfileId, status: { notIn: ['CANCELLED', 'ARRIVED', 'COMPLETED'] } } },
-                } })];
+                } })]];
             }
             break;
     }
     // Fuel has no personal pump ledger in the launch edition.
-    return null;
+    return [];
 }
 
 function refuse(statusCode, message) {
@@ -67,7 +80,7 @@ async function shiftBrief(db, { userId, businessProfileId, shiftId }, now = new 
     const start = new Date(now);
     start.setUTCHours(0, 0, 0, 0);
     const tomorrow = new Date(start.getTime() + 86400000);
-    const [upcoming, cover, assignment] = await Promise.all([
+    const [upcoming, cover, assignments] = await Promise.all([
         db.shift.count({ where: { ...scope, status: 'SCHEDULED', startTime: { gt: now, lt: tomorrow } } }),
         db.shiftSwap.count({ where: {
             businessProfileId, requestingEmployeeId: employee.id, requestingUserId: userId,
@@ -75,11 +88,10 @@ async function shiftBrief(db, { userId, businessProfileId, shiftId }, now = new 
         } }),
         resolvePermissions(db, userId, businessProfileId).then(rights => duties(db, employee, rights)),
     ]);
-    const checks = [['Pending cover requests', cover]];
-    if (assignment) checks.push(assignment);
+    const checks = [['Pending cover requests', cover], ...assignments];
     return {
         businessProfileId, shiftId,
-        metrics: [['Later today', upcoming], ['Cover requests', cover], ...(assignment ? [assignment] : [])]
+        metrics: [['Later today', upcoming], ['Cover requests', cover], ...assignments]
             .map(([label, value]) => ({ label, value })),
         checked: checks.map(([label]) => label),
         items: checks.filter(([, count]) => count > 0).map(([label, count]) => ({ text: label + ': ' + count })),

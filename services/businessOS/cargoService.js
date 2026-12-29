@@ -344,7 +344,7 @@ const SHOWN = {
 };
 
 /** A parcel as its sender or receiver sees it: no phone number, no price, no staff names or notes. */
-const ownView = (row, userId) => {
+const ownView = (row, userId, includeCode = false) => {
     const receiver = row.receiverUserId === userId;
     return {
         id: row.id,
@@ -357,7 +357,7 @@ const ownView = (row, userId) => {
         operator: { id: row.businessProfile.id, name: row.businessProfile.businessName, logoUrl: row.businessProfile.logoUrl || null },
         trip: row.transitTrip,
         // To say at handover; the sender may pass it on.
-        handoverCode: CLOSED.includes(row.status) ? null : reads(row),
+        handoverCode: includeCode && !CLOSED.includes(row.status) ? reads(row) : null,
         steps: row.events.filter((e) => SHOWN[e.step]).map((e) => ({ step: e.step, text: SHOWN[e.step](), at: e.at })),
         createdAt: row.createdAt,
     };
@@ -365,14 +365,25 @@ const ownView = (row, userId) => {
 const OWN = { transitTrip: TRIP, events: { orderBy: { at: 'asc' } }, businessProfile: { select: { id: true, businessName: true, logoUrl: true } } };
 const mine = (userId) => ({ OR: [{ receiverUserId: userId }, { senderUserId: userId }] });
 
-const myParcels = async (db, { userId }) => (await db.cargoParcel.findMany({
-    where: mine(userId), include: OWN, orderBy: { createdAt: 'desc' }, take: 50,
-})).map((row) => ownView(row, userId));
+const boundary = require('./parcelBoundary');
+
+async function myParcels(db, { userId, cursor }) {
+    // Both predicates use OR internally. A cursor can only narrow membership.
+    const rows = await db.cargoParcel.findMany({
+        where: { AND: [mine(userId), boundary(cursor, 'desc')] },
+        include: OWN, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 51,
+    });
+    const last = rows[49];
+    return {
+        parcels: rows.slice(0, 50).map(row => ownView(row, userId)),
+        nextCursor: rows.length > 50 ? last.createdAt.toISOString() + '~' + last.id : null,
+    };
+}
 
 async function myParcel(db, { userId, parcelId }) {
     const row = await db.cargoParcel.findFirst({ where: { id: String(parcelId), ...mine(userId) }, include: OWN });
     if (!row) throw missing();
-    return ownView(row, userId);
+    return ownView(row, userId, true);
 }
 
 // ── Reading, for the business ────────────────────────────────────────────────

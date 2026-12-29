@@ -62,6 +62,10 @@ async function createWalkIn(prisma, businessProfileId, body, { actorId = null, n
     const deposit = parseGhsRate(depositGhs, 'depositGhs') || null;
     if (!businessProfileId) throw new Error('Business profile context is required.');
     const guest = readGuest(body);
+    const reviewed = body.expectedTotalGhs !== undefined || body.expectedArrivalDay !== undefined;
+    const stale = () => fail(409, 'WALK_IN_CHANGED', 'The date, room or price changed. Review the room again.');
+    const expected = parseGhsRate(body.expectedTotalGhs, 'expectedTotalGhs');
+    if (reviewed && (!expected || body.expectedArrivalDay !== dayText(now))) throw stale();
     const dayStay = asksForDay(body.stay);
     const nights = readWhole(body.nights, 1, { min: 1, max: MAX_NIGHTS }, 'INVALID_NIGHTS', `Say how many nights, from 1 to ${MAX_NIGHTS}.`);
     const people = readWhole(body.partySize ?? body.guests, null, { min: 1, max: 50 }, 'INVALID_GUESTS', 'Say how many guests.');
@@ -89,6 +93,7 @@ async function createWalkIn(prisma, businessProfileId, body, { actorId = null, n
     // Cedis first: nights with the hotel's cedi rates make a cedi stay. A day
     // stay is the room's day price once.
     const total = dayStay ? dayPriceOf(room) : nightlyGhsTotal(await findNightlyRates(prisma, room, start, end));
+    if (reviewed && (!total || !total.equals(expected))) throw stale();
     if (dayStay && !total) throw fail(409, 'NO_PRICE', roomAvailability.reasonText('NO_PRICE', { dayStay }));
     if (deposit && total && total.lt(deposit)) {
         throw fail(400, 'DEPOSIT_TOO_LARGE', `The deposit is more than the stay, which is GH₵ ${total.toFixed(2)}.`);
@@ -123,10 +128,23 @@ async function createWalkIn(prisma, businessProfileId, body, { actorId = null, n
         // Exactly one walk-in or room move turns the room from AVAILABLE; the
         // other's whole booking is undone.
         const claim = await tx.hotelRoom.updateMany({
-            where: { id: room.id, businessProfileId, status: 'AVAILABLE' },
+            where: { id: room.id, businessProfileId, status: 'AVAILABLE',
+                ...(reviewed ? { capacity: room.capacity, roomType: room.roomType } : {}) },
             data: { status: 'OCCUPIED', currentReservationId: reservation.id, checkedInAt: now, checkoutDueAt: end },
         });
         if (claim.count === 0) throw fail(409, 'ROOM_NOT_READY', 'Room is not available');
+        if (reviewed) {
+            // The transaction now holds the booking and room locks. Reprice
+            // using this room and the effective overrides before committing.
+            const live = await tx.hotelRoom.findFirst({ where: { id: room.id, businessProfileId } });
+            if (!live) throw stale();
+            const finalTotal = dayStay ? dayPriceOf(live) : nightlyGhsTotal(await findNightlyRates(tx, live, start, end));
+            if (!finalTotal || !finalTotal.equals(expected)) throw stale();
+            if (dayStay) {
+                const current = await hoursFromNow(tx, businessProfileId, now);
+                if (+current.start !== +start || +current.end !== +end) throw stale();
+            }
+        }
         return reservation;
     });
 }
