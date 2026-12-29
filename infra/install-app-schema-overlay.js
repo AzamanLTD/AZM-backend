@@ -108,6 +108,7 @@ const APP_MIGRATIONS = Object.freeze([
     { name: '20270104173000_direct_device_delivery', created: ['DirectDeviceDelivery'] },
     { name: '20270104183000_station_fuel_requests', created: ['FuelRequest'] },
     { name: '20270105190000_stay_event_likes', created: ['StayEventLike'] },
+    { name: '20270106100000_shop_stock_transfers', created: ['StockTransferAction'] },
 ]);
 
 // The transaction and the lock limit are this installer's job.
@@ -121,7 +122,11 @@ function migrationSql(name) {
 async function isThere(client, [table, column]) {
     const { rows } = await client.query(
         `SELECT 1 FROM information_schema.columns
-          WHERE table_schema = current_schema() AND table_name = $1 AND ($2::text IS NULL OR column_name = $2) LIMIT 1`,
+          WHERE table_schema = current_schema() AND table_name = $1 AND ($2::text IS NULL OR column_name = $2)
+          AND ($1 <> 'StockTransferAction' OR EXISTS (
+            SELECT 1 FROM pg_indexes WHERE schemaname = current_schema()
+            AND tablename = 'StockTransferAction' AND indexname = 'StockTransferAction_one_dispatch'
+          )) LIMIT 1`,
         [table, column || null],
     );
     return rows.length > 0;

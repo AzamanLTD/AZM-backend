@@ -364,6 +364,7 @@ function shapeAdjust(row, at, facts) {
     const { productId, name, before = null, after = null } = row.metadata || {};
     const product = facts.products.get(productId);
     return movement({
+        ...(['DISPATCH', 'RECEIVE', 'RETURN'].includes(row.metadata?.transferKind) ? { transferKind: row.metadata.transferKind } : {}),
         id: `adjust:${row.id}`, kind: 'ADJUST', at, ref: row.metadata?.orderRef || null, by: row.actorName || null, lineCount: 1,
         lines: [line({
             productId: product ? productId : null, name: name || product?.name || null, photoUrl: photoOf(product),
