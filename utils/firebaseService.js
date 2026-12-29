@@ -19,6 +19,7 @@
 // =============================================================================
 
 const logger = require('../src/config/logger');
+const { createHash } = require('node:crypto');
 const providerActivity = require('../src/observability/providerActivity');
 const { getApps } = require('firebase-admin/app');
 const { initializeFirebase, _parseServiceAccount } = require('./firebaseApp');
@@ -34,6 +35,20 @@ const GONE = new Set(['messaging/registration-token-not-registered', 'messaging/
 // the app for the bundled tone and let the device honour the user's settings.
 const ALERTS_CHANNEL = 'azaman_alerts_v2';
 const ALERT_SOUND = 'azaman_incoming';
+
+// Only a single saved chat message can be cleared from the Android tray.
+// Keep account and conversation identifiers out of the visible system tag.
+// The app derives this same key in delivered_chat_alerts.dart.
+function chatTag(data) {
+    const kind = data.type === 'FRIEND_CHAT' ? 'friend' : data.type === 'GROUP_CHAT' ? 'group' : null;
+    const thread = kind === 'friend' ? data.friendshipId : data.groupId;
+    const valid = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value)
+        && value !== 'null' && value !== 'undefined';
+    if (!kind || !valid(thread) || !valid(data.messageId) || typeof data.recipientId !== 'string'
+        || !/^[1-9][0-9]{0,18}$/.test(data.recipientId)) return {};
+    const key = `${data.recipientId}|${kind}:${thread}|${data.messageId}`;
+    return { tag: `azm-chat-v1-${createHash('sha256').update(key).digest('hex')}` };
+}
 
 /**
  * Send a Push Notification to a specific device
@@ -56,7 +71,7 @@ const sendPushNotification = async (fcmToken, title, body, data = {}) => {
         token: fcmToken,
         ...(visible ? {
             notification: { title, body },
-            android: { priority: 'high', notification: { channelId: ALERTS_CHANNEL, sound: ALERT_SOUND } },
+            android: { priority: 'high', notification: { channelId: ALERTS_CHANNEL, sound: ALERT_SOUND, ...chatTag(data) } },
             apns: { payload: { aps: { sound: `${ALERT_SOUND}.wav` } } },
         } : {}),
         // 'data' must only contain strings. We ensure everything is a string here.
