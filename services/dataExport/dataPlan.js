@@ -165,6 +165,16 @@ const SECTIONS = Object.freeze([
         id: 'orderId',
         with: { order: { select: { ...pick('orderRef status currency amountGhs completedAt cancelledAt'), businessProfile: BUSINESS, items: only('name quantity unitPriceGhs lineTotalGhs notes') } } },
     }),
+    // Export the buyer's price history. Cart lines are JSON, so select
+    // their public fields explicitly as well as the columns of the row.
+    list('cartOffers', 'CartOffer', mine('customerId'),
+        'items subtotalGhs totalGhs offeredTotalGhs createdAt offeredAt expiresAt consumedAt', {
+            shape: row => ({
+                ...row,
+                items: Array.isArray(row.items) ? row.items.filter(item => item && typeof item === 'object')
+                    .map(({ name, quantity, variants, unitGhs }) => ({ name, quantity, variants, unitGhs })) : [],
+            }),
+        }),
     list('orderQuotes', 'ShopOrderQuote', mine('buyer'), 'original total created expiresAt decision decidedAt', { noId: true, with: { order: only('orderRef') } }),
     list('orderReceipts', 'ShopReceipt', mine('buyer'), 'amount created updated', { id: 'orderId', with: { order: only('orderRef') } }),
     list('paymentsToBusinesses', 'OutsidePayment', mine('payer'), 'kind amount received status test createdAt confirmedAt refundState refundAmount refundReference refundOwedAt refundSentAt refundReceivedAt', {

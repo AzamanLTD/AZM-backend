@@ -165,13 +165,13 @@ async function applyToOrder(prisma, { userId, grantId, orderId, idempotencyKey, 
         result = await prisma.$transaction(async (tx) => {
             const order = await tx.businessOrder.findFirst({
                 where: { id: orderId, customerId: userId, businessProfileId: grant0.businessProfileId },
-                select: { id: true, status: true, currency: true, amountGhs: true, orderRef: true, escrowId: true, ticketId: true, promotionId: true },
+                select: { id: true, status: true, currency: true, amountGhs: true, orderRef: true, escrowId: true, ticketId: true, promotionId: true, discountAmount: true },
             });
             if (!order) throw new StoreRewardsError('ORDER_MISMATCH', 'That order is not yours at the store this voucher is for.', 409);
             if (order.status !== 'AWAITING_PAYMENT') throw new StoreRewardsError('ORDER_NOT_OPEN', 'A voucher can only be applied to an order that is waiting for payment.', 409);
             const total = pesewasOf(order.amountGhs);
             if (order.currency !== 'GHS' || total === null) throw new StoreRewardsError('ORDER_NOT_CEDI', 'Vouchers apply to cedi orders only.', 409);
-            if (order.promotionId) throw new StoreRewardsError('DISCOUNT_ALREADY_ON_ORDER', 'This order already has a promotion applied; one discount per order.', 409);
+            if (order.promotionId || Number(order.discountAmount) > 0) throw new StoreRewardsError('DISCOUNT_ALREADY_ON_ORDER', 'This order already has a discount.', 409);
             if (await tx.storeRewardGrant.count({ where: { redeemedOrderId: order.id, status: 'REDEEMED' } })) {
                 throw new StoreRewardsError('ORDER_HAS_VOUCHER', 'That order already has a voucher used on it.', 409);
             }

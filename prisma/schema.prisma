@@ -3726,9 +3726,9 @@ model BusinessPromotion {
   discountType         String   @db.VarChar(20) // PERCENT | FLAT | BUY_X_GET_Y
   discountValue        Decimal  @db.Decimal(10, 4) // percent or flat USDC amount; 0 when amountOffGhs says it
   amountOffGhs         Decimal? @db.Decimal(12, 2) // FLAT in cedis
-  buyQuantity          Int? // for BUY_X_GET_Y: X
+  buyQuantity          Int? // for BUY_X_GET_Y: X, or units for MIN_QUANTITY
   getQuantity          Int? // for BUY_X_GET_Y: Y
-  scope                String   @db.VarChar(30) // ORDER | PRODUCT | FIRST_TIME | MIN_SPEND
+  scope                String   @db.VarChar(30) // ORDER | PRODUCT | FIRST_TIME | MIN_SPEND | MIN_QUANTITY
   minSpendUsdc         Decimal? @db.Decimal(20, 8)
   minSpendGhs          Decimal? @db.Decimal(12, 2) // the lowest order, in cedis
   applicableProductIds String[] // empty = all products
@@ -10735,4 +10735,28 @@ model AccountEvent {
   @@index([userId, id(sort: Desc)])
   @@index([kind, at(sort: Desc)])
   @@index([at])
+}
+
+// A private quote belongs to one customer, shop and support conversation.
+// This is a snapshot of merchandise, never a payment or stock reservation.
+model CartOffer {
+  id                String   @id @default(uuid())
+  businessProfileId String
+  customerId        Int
+  conversationId    String
+  messageId         String   @unique
+  signature         String
+  items             Json
+  subtotalGhs       Decimal  @db.Decimal(20, 2)
+  totalGhs          Decimal  @db.Decimal(20, 2)
+  offeredTotalGhs   Decimal? @db.Decimal(20, 2)
+  offeredById       Int?
+  offeredAt         DateTime?
+  expiresAt         DateTime
+  orderId           String?  @unique
+  consumedAt        DateTime?
+  createdAt         DateTime @default(now())
+
+  @@index([businessProfileId, customerId, createdAt])
+  @@index([expiresAt])
 }

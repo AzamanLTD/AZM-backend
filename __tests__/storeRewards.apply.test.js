@@ -299,6 +299,18 @@ describe('who and what a voucher is never applied to', () => {
         expect(String(w.o(promo).amountGhs)).toBe('50.00');
     });
 
+    test('a private cart price cannot take another voucher online or at the till', async () => {
+        const { w, apply, grant } = await held();
+        const orderId = w.order(ANA, { escrow: false, extra: { discountAmount: '8.70' } });
+        const expected = { code: 'DISCOUNT_ALREADY_ON_ORDER', status: 409 };
+        await expect(redemptionSvc.quoteForOrder(w.prisma, { userId: ANA, grantId: grant.id, orderId, now: NOW })).rejects.toMatchObject(expected);
+        await expect(apply(orderId, 'cart-offer-key')).rejects.toMatchObject(expected);
+        const { code } = await redemptionSvc.requestCode(w.prisma, { userId: ANA, grantId: grant.id, now: NOW });
+        await expect(redemptionSvc.redeem(w.prisma, { businessProfileId: BIZ, actorUserId: 99, code, orderId, now: NOW })).rejects.toMatchObject(expected);
+        expect(String(w.o(orderId).amountGhs)).toBe('50.00');
+        expect(w.prisma.tables.storeRewardGrant.find(g => g.id === grant.id)).toMatchObject({ reservedOrderId: null, status: 'AVAILABLE' });
+    });
+
     test('an order that is paid, cancelled or refunded', async () => {
         const { w, apply } = await held();
         for (const status of ['PAID', 'CANCELLED', 'REFUNDED', 'COMPLETED']) {

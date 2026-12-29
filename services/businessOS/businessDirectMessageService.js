@@ -39,6 +39,7 @@ const logger = require('../../src/config/logger');
 
 // Customer chats are private. The owner and full-access admins read them;
 // an employee needs this right (every active employee could read every chat).
+const carts = require('../cartOffers');
 const MESSAGES_RIGHT = 'customers.messages';
 
 const fail = (status, code, message) => {
@@ -516,6 +517,95 @@ class BusinessDirectMessageService {
         return { message: customerMessage(message) };
     }
 
+    async askAboutCart({ user, businessId, text, items, expectedTotalGhs, localId: retry }) {
+        const bizId = requireId(businessId, 'businessId');
+        const question = requireId(text, 'Message text');
+        const { ok, localId } = readLocalId(retry);
+        if (!ok || !localId || question.length > 2000) throw fail(400, 'INVALID_INPUT', 'Check your message and try again.');
+        const business = await this.prisma.businessProfile.findUnique({
+            where: { id: bizId }, select: { ...PROFILE_SELECT, userId: true, isSuspended: true },
+        });
+        if (!business || business.isSuspended || !['RETAIL', 'FOOD_BEVERAGE'].includes(resolveExperience(business).vertical)) {
+            throw fail(404, 'STORE_NOT_FOUND', 'Store not found.');
+        }
+        if (business.userId === user.id) throw fail(403, 'OWN_STORE', 'You cannot ask your own store.');
+        await assertRiderNotBlocked(this.prisma, { businessProfileId: bizId, riderId: user.id });
+        const snapshot = await carts.snapshot(this.prisma, { businessProfileId: bizId, customerId: user.id, items, expectedTotalGhs });
+        const conv = await this._ensureSupportThread(bizId, user.id, {
+            openerId: business.userId, createdById: user.id, supportOnly: true,
+        });
+        const units = snapshot.items.reduce((sum, l) => sum + l.quantity, 0);
+        const content = 'About my cart (' + units + (units === 1 ? ' item' : ' items') + ', GH₵' + snapshot.totalGhs + ')\n' + question;
+        const { message } = await this._appendMessage({
+            conv, senderId: user.id, content, viewerIsStaff: false, localId, about: 'a cart',
+            commitCart: (tx, created) => tx.cartOffer.create({
+                data: { ...snapshot, messageId: created.id, conversationId: conv.conversationId },
+            }),
+        });
+        const saved = await this.prisma.cartOffer.findUnique({ where: { messageId: message.id } });
+        if (!saved || saved.signature !== snapshot.signature || message.text !== content) {
+            throw fail(409, 'CART_CHANGED', 'This request has already been used for another message.');
+        }
+        return { message: customerMessage(message) };
+    }
+
+    async _cartAccess({ user, businessId, userId, adminScope }) {
+        const businessProfileId = requireId(businessId, 'businessId');
+        const customerId = parseUserId(userId);
+        const context = await this._resolveStaffContext(user, businessProfileId, adminScope);
+        const conv = await this._findConversation(businessProfileId, customerId);
+        if (!conv || conv.channel !== 'CUSTOMER_SUPPORT' || conv.participantBId !== customerId) {
+            throw fail(404, 'THREAD_NOT_FOUND', 'Conversation not found.');
+        }
+        const scope = { businessProfileId, customerId, conversationId: conv.conversationId };
+        await assertRiderNotBlocked(this.prisma, { businessProfileId, riderId: customerId, staffId: user.id });
+        const rights = context.isBusinessOwner ? ['*'] : await resolvePermissions(this.prisma, user.id, businessProfileId);
+        const active = context.isBusinessOwner || await this.prisma.businessEmployee.findFirst({
+            where: { businessProfileId, userId: user.id, status: 'ACTIVE' }, select: { id: true },
+        });
+        const canOffer = Boolean(active && !context.isAdminImpersonation && user.id !== customerId &&
+            (rights.includes('*') || rights.includes('marketing.promotions.manage')));
+        return { conv, scope, canOffer };
+    }
+
+    async cartQuestions(args) {
+        const { scope, canOffer } = await this._cartAccess(args);
+        const rows = await this.prisma.cartOffer.findMany({ where: scope, orderBy: { createdAt: 'desc' }, take: 30 });
+        const completedPurchases = canOffer && rows.length ? await this.prisma.businessOrder.count({
+            where: {
+                businessProfileId: scope.businessProfileId, customerId: scope.customerId,
+                currency: 'GHS', status: 'COMPLETED', completedAt: { not: null }, amountGhs: { gt: 0 },
+                OR: [{ paymentMode: 'DIRECT', shopStage: 'HANDED_OVER' }, { escrow: { status: 'SETTLED', currency: 'GHS' } }],
+            },
+        }) : null;
+        return { canOffer, completedPurchases, carts: rows.map(carts.view) };
+    }
+
+    async offerCart(args) {
+        const { conv, scope, canOffer } = await this._cartAccess(args);
+        if (!canOffer) throw fail(403, 'OFFER_FORBIDDEN', 'Only a store manager with promotions access can offer a price.');
+        const { user, offeredTotalGhs } = args;
+        const row = await carts.review(this.prisma, {
+            ...scope, cartId: requireId(args.cartId, 'cartId'), offeredTotalGhs,
+        });
+        let cart;
+        await this._appendMessage({
+            conv, senderId: user.id, viewerIsStaff: true,
+            content: 'We can offer GH₵' + offeredTotalGhs + ' for your GH₵' + carts.view(row).totalGhs +
+                ' cart. Open the same cart to review the price before checkout.',
+            commitCart: async tx => {
+                // A role can be revoked during the reprice. No message should
+                // announce an offer unless that same transaction can issue it.
+                const fresh = await new BusinessDirectMessageService(tx)._cartAccess(args);
+                if (!fresh.canOffer || fresh.scope.conversationId !== row.conversationId) {
+                    throw fail(403, 'OFFER_FORBIDDEN', 'Check your store access again.');
+                }
+                cart = await carts.issue(tx, row, offeredTotalGhs, user.id);
+            },
+        });
+        return { cart };
+    }
+
     // POST /trip-question: a passenger asks a coach operator about a trip.
     // The trip is the reason the caller may open the support thread: one that
     // is still to leave, or one the caller has a booking on (whatever became
@@ -674,13 +764,14 @@ class BusinessDirectMessageService {
     }
 
     // One transaction: the message AND the conversation preview commit together.
-    async _appendMessage({ conv, senderId, content, viewerIsStaff, localId = null, about = null }) {
+    async _appendMessage({ conv, senderId, content, viewerIsStaff, localId = null, about = null, commitCart = null }) {
         const scope = { conversationId: conv.conversationId, senderId };
         const store = (db) => db.message.create({
             data: { ...scope, messageType: 'TEXT', content, ...(localId ? { localId, sendOnceId: localId } : {}) },
         });
         const write = (keep) => this.prisma.$transaction(async (tx) => {
             const message = await keep(tx);
+            if (commitCart) await commitCart(tx, message);
             await tx.businessConversation.update({
                 where: { id: conv.id },
                 data: {

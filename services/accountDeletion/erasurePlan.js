@@ -82,6 +82,7 @@ const CLASSIFICATION = Object.freeze({
     ShopOrderProblem: LS(['note', 'answerNote'], 'what the person and the shop wrote is blanked; what was asked, answered and agreed stays with the order'),
     ShopReceiptGrant: L(ACTION.ERASE, 'delegated review access'),
     ShoppingCode: L(ACTION.ERASE, 'digests of the code this person last showed at a till'),
+    CartOffer: L(ACTION.ERASE, 'remove the customer’s private basket requests and prices. The order remains in the books. Offers made as staff belong to the business.'),
     TillBasket: L(ACTION.ERASE, 'baskets a till rang up with this person beside them; the sale is an order of its own'),
     TillReceipt: L(ACTION.SCRUB, 'the person is taken off the receipts they kept; the shop\'s sale stays, and never named them'),
     RideSearchHistory: L(ACTION.ERASE, 'recent Ride searches'),
@@ -392,6 +393,7 @@ const STATEMENTS = Object.freeze([
     del('businessBookmark', 'businessBookmark', byUser('customerId')),
     del('savedProduct', 'savedProduct', byUser('userId')),
     del('shoppingCode', 'shoppingCode', byUser('userId')),
+    del('cartOffer', 'cartOffer', byUser('customerId')),
     del('tillBasket', 'tillBasket', byUser('customerId')),
     del('businessRecommendationFeedback', 'businessRecommendationFeedback', byUser('userId')),
 

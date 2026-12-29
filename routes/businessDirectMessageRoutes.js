@@ -112,6 +112,24 @@ router.post('/send', protect, protectActive, refuseStickers, wrap(async (req, re
     return res.json({ success: true, message: result.message });
 }));
 
+// No user-supplied price, role or message metadata can create an offer.
+const cartRoute = (action) => wrap(async (req, res) => {
+    try {
+        const args = req.method === 'GET' ? req.query : req.body;
+        const result = await getService(req)[action]({
+            ...args, user: req.user, adminScope: req.adminBusinessScope ?? null,
+        });
+        return res.json({ success: true, ...result });
+    } catch (err) {
+        if (Number.isInteger(err.status) && err.status < 500) throw err;
+        return res.status(503).json({ success: false, message: 'Cart discussions are temporarily unavailable.' });
+    }
+});
+
+router.post('/cart-question', protect, protectActive, refuseStickers, cartRoute('askAboutCart'));
+router.get('/cart-questions', protect, protectActive, cartRoute('cartQuestions'));
+router.post('/cart-offer', protect, protectActive, cartRoute('offerCart'));
+
 // POST /api/direct-messages/product-question { businessId, productId, text }
 // The signed-in customer asks a shop about a product on its public shelf.
 // The customer is always the caller; a userId in the body is not read.
