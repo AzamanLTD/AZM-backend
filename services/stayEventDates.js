@@ -10,7 +10,7 @@ function utc(value) {
 
 async function forPost(db, body, { linkedBizId, file, offers, audience }) {
     if (body.eventStartsAt === undefined && body.eventEndsAt === undefined) {
-        if (body.eventLocation !== undefined) {
+        if (body.eventLocation !== undefined || body.eventCapacity !== undefined) {
             throw new StoryError(400, 'EVENT_FORMAT', 'Only a scheduled Stay event can have a location.');
         }
         return null;
@@ -26,6 +26,14 @@ async function forPost(db, body, { linkedBizId, file, offers, audience }) {
         !/(^|\s)#event(?=\s|$)/i.test(body.caption) || body.caption.length > 500) {
         throw new StoryError(400, 'EVENT_FORMAT', 'Use a hotel photo or video with #event and no product offers.');
     }
+    let eventCapacity;
+    if (body.eventCapacity !== undefined) {
+        const raw = body.eventCapacity;
+        if (!['number', 'string'].includes(typeof raw) || !/^[1-9][0-9]{0,5}$/.test(String(raw)) || Number(raw) > 100000) {
+            throw new StoryError(400, 'EVENT_CAPACITY', 'Choose a whole number between 1 and 100,000.');
+        }
+        eventCapacity = Number(raw);
+    }
     let eventLocation;
     if (body.eventLocation !== undefined) {
         const value = body.eventLocation;
@@ -39,7 +47,7 @@ async function forPost(db, body, { linkedBizId, file, offers, audience }) {
     if (business?.category !== 'HOSPITALITY') {
         throw new StoryError(400, 'EVENT_HOTEL', 'Only Stay venues can schedule events.');
     }
-    return { eventStartsAt, eventEndsAt, ...(eventLocation && { eventLocation }) };
+    return { eventStartsAt, eventEndsAt, ...(eventCapacity && { eventCapacity }), ...(eventLocation && { eventLocation }) };
 }
 
 module.exports = { forPost };

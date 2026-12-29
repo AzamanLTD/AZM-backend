@@ -70,7 +70,7 @@ const retailCost = require('../services/retailCostService');
 const stockMovements = require('../services/businessOS/stockMovementService');
 const stockCounts = require('../services/businessOS/stockCountService');
 const invoiceDesk = require('../services/businessOS/invoiceDesk');
-const { receivePurchaseOrder, listPurchaseOrders } = require('../services/businessOS/purchaseReceiveService');
+const { receivePurchaseOrder, purchaseLedger } = require('../services/businessOS/purchaseReceiveService');
 const suppliers = require('../services/businessOS/supplierService');
 const { withPapers } = require('../services/businessOS/spendingService');
 const sizeStock = require('../services/sizeStock');
@@ -5486,7 +5486,7 @@ router.get('/retail/purchase-orders', requirePermission('retail.view'), wrap(asy
     const bpId = await getBusinessProfileId(req);
     if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
 
-    res.json({ success: true, purchaseOrders: await listPurchaseOrders(prisma, bpId) });
+    res.json({ success: true, ...await purchaseLedger(prisma, bpId) });
 }));
 
 // POST /api/business-os/retail/purchase-orders

@@ -13,6 +13,8 @@ router.post('/',              protect, upload.single('file'), storyController.cr
 router.get('/feed',           protect, storyController.getFeed);
 router.get('/selling',        protect, storyController.getSelling);
 router.put('/from/:userId/mute', protect, storyController.muteAuthor);
+router.get('/:id/rsvp', protect, storyController.eventResponse);
+router.put('/:id/rsvp', protect, storyController.eventResponse);
 router.post('/:id/view',      protect, storyController.markViewed);
 router.post('/:id/reply',     protect, storyController.replyToStory);
 router.get('/:id/action',     protect, storyController.getAction);

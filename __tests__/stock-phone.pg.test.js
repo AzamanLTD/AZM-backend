@@ -30,6 +30,23 @@ run('stock looked after from a phone (real PostgreSQL)', () => {
     };
     const item = (p, quantity, more = {}) => ({ productId: p.id, productName: p.name, quantity, unitCostGhs: '10.00', ...more });
 
+    test('an older open pack order still counts after a hundred newer orders', async () => {
+        const s = await shop();
+        const rice = await s.product('Rice');
+        const older = await s.order([item(rice, 4, { unitsPerPack: 6 })]);
+        await w.db.purchaseOrderItem.update({ where: { id: older.items[0].id }, data: { receivedQty: 1 } });
+        await w.db.purchaseOrder.createMany({ data: Array.from({ length: 100 }, (_, i) => ({
+            businessProfileId: s.biz.id, supplierId: s.supplier.id, createdById: s.owner.id,
+            status: 'RECEIVED', poNumber: 'received-' + i, createdAt: new Date(Date.now() + 1000),
+        })) });
+        const other = await shop();
+        await other.order([item(await other.product('Rice'), 7)]);
+        const answer = await w.call(s.owner, 'get', '/retail/purchase-orders');
+        expect(answer.body.purchaseOrders).toHaveLength(100);
+        expect(answer.body.purchaseOrders.some(order => order.id === older.id)).toBe(false);
+        expect(answer.body.incomingUnits).toEqual({ [rice.id]: 18 });
+    });
+
     test('a short delivery puts on the shelf only what came, and says so in the history', async () => {
         const s = await shop();
         const [rice, oil, salt] = [await s.product('Rice'), await s.product('Oil'), await s.product('Salt')];

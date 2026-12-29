@@ -46,6 +46,7 @@ class StoryService {
                 businessProfileId: linkedBizId || null,
                 expiresAt: event?.eventEndsAt ?? new Date(Date.now() + 24 * 60 * 60 * 1000),
                 ...(event && { eventStartsAt: event.eventStartsAt, eventEndsAt: event.eventEndsAt }),
+                ...(event?.eventCapacity && { eventCapacity: event.eventCapacity }),
                 ...(event?.eventLocation && { eventLocation: event.eventLocation }),
                 ...(audience ? { audience } : {}),
                 ...(offers ? { offers: { create: offerRows(offers) } } : {}),

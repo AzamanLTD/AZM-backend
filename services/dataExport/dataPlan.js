@@ -145,6 +145,7 @@ const SECTIONS = Object.freeze([
     list('stories', 'Story', mine('userId'), 'mediaUrl caption audience createdAt expiresAt'),
     list('storyHighlights', 'StoryHighlight', mine('userId'), 'title coverUrl createdAt'),
     list('storiesYouViewed', 'StoryView', mine('viewerId'), 'viewedAt', { with: { story: { select: { user: PERSON } } } }),
+    list('eventResponses', 'StayEventRsvp', mine('userId'), 'storyId createdAt', { noId: true }),
     list('storyReactions', 'StoryReaction', mine('userId'), 'emoji createdAt', { with: { story: { select: { user: PERSON } } } }),
 
     // ── Orders and bookings ──────────────────────────────────────────────────

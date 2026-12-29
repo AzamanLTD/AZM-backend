@@ -37,7 +37,7 @@ run('business stories (real PostgreSQL)', () => {
     const person = () => { seq += 1; return db.user.create({ data: { username: `${TAG}-${seq}`, email: `${TAG}-${seq}@example.com`, password: 'x', profilePictureUrl: FILE('face') } }); };
     const story = (over = {}) => db.story.create({ data: { userId: worker.id, mediaUrl: FILE('x'), expiresAt: new Date(Date.now() + 3_600_000), ...over } });
 
-    beforeAll(() => { db = new PrismaClient(); });
+    beforeAll(() => { db = new PrismaClient({ datasourceUrl: process.env.TEST_DATABASE_URL }); });
     beforeEach(async () => {
         await cleanup();
         deleteFromCloudinary.mockClear();
@@ -54,6 +54,50 @@ run('business stories (real PostgreSQL)', () => {
         }
     });
     afterAll(async () => { await cleanup(); await db.$disconnect(); });
+
+    it('reserves the last place once and releases it without exposing attendee identities', async () => {
+        const { respond } = require('../services/stayEventRsvp');
+        const { forPost } = require('../services/stayEventDates');
+        const linkedBizId = shops[0].id;
+        await db.businessProfile.update({ where: { id: linkedBizId }, data: { category: 'HOSPITALITY' } });
+        const input = { linkedBizId, file: {} };
+        const body = { caption: 'Jazz #event', eventStartsAt: new Date(Date.now() + 60000).toISOString(),
+            eventEndsAt: new Date(Date.now() + 3600000).toISOString() };
+        for (const eventCapacity of [0, '01', '1.5', [], false, 100001]) {
+            await expect(forPost(db, { ...body, eventCapacity }, input)).rejects.toMatchObject({ code: 'EVENT_CAPACITY' });
+        }
+        const event = await forPost(db, { ...body, eventCapacity: '1' }, input);
+        const { id } = await svc.create({ authorId: worker.id, mediaUrl: FILE('show'), caption: body.caption, linkedBizId, event });
+        const ids = [friend.id, (await person()).id];
+        const peer = new PrismaClient({ datasourceUrl: process.env.TEST_DATABASE_URL });
+        try {
+            const results = await Promise.allSettled(ids.map((userId, i) => respond(i ? peer : db, id, userId, { going: true })));
+            const winner = results.findIndex(r => r.status === 'fulfilled');
+            expect(winner).toBeGreaterThanOrEqual(0);
+            expect(results[1 - winner].reason).toMatchObject({ status: 409, code: 'EVENT_FULL' });
+            expect(await respond(db, id, ids[winner], { going: true })).toEqual({
+                storyId: String(id), capacity: 1, attending: 1, going: true,
+            });
+            expect(await respond(peer, id, ids[1 - winner])).toMatchObject({ attending: 1, going: false });
+            for (let i = 0; i < 2; i++) {
+                expect(await respond(db, id, ids[winner], { going: false })).toMatchObject({ attending: 0, going: false });
+            }
+            expect(await respond(peer, id, ids[1 - winner], { going: true })).toMatchObject({ attending: 1 });
+            await db.story.update({ where: { id }, data: { eventStartsAt: new Date(Date.now() - 5000) } });
+            await expect(respond(db, id, ids[winner], { going: true })).rejects.toMatchObject({ code: 'RSVP_CLOSED' });
+            await db.story.update({ where: { id }, data: { hiddenAt: new Date() } });
+            await expect(respond(db, id, ids[winner])).rejects.toMatchObject({ status: 404 });
+            await db.story.delete({ where: { id } });
+            expect(await db.stayEventRsvp.count({ where: { storyId: id } })).toBe(0);
+        } finally { await peer.$disconnect(); }
+    });
+
+    it('rejects non-events and non-boolean responses', async () => {
+        const { respond } = require('../services/stayEventRsvp');
+        const { id } = await story();
+        await expect(respond(db, id, friend.id, { going: 'false' })).rejects.toMatchObject({ status: 400 });
+        await expect(respond(db, id, friend.id, { going: true })).rejects.toMatchObject({ status: 404 });
+    });
 
     it('keeps a scheduled hotel event visible to followers through its end and respects moderation', async () => {
         const { forPost } = require('../services/stayEventDates');
