@@ -58,6 +58,7 @@ function validCategories(list) {
 }
 
 const forms = {
+  "corners": ["classic", "soft", "square", "round"],
   "masthead": ["classic", "poster", "rule"], "hero": ["classic", "stories", "pair"], "detail": ["classic", "editorial", "poster"], "navigation": ["classic", "dock", "strip"],
   "card": [
     "classic",
