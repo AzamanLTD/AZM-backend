@@ -8,8 +8,9 @@
 //   group         "Osu Runners"           "Ama Mensah: See you at six"
 //   named in it   "Osu Runners"           "Ama Mensah named you: @kofi hello"
 //
-// Nobody who has the app in front of them is told (services/onScreen.js), nobody who muted the chat, and never the
-// sender. Somebody named with @ in a muted group is told all the same: that
+// Active phones receive a temporary preview instead of an offline push.
+// The sender never gets either. Somebody named with @ in a muted group
+// can still receive the offline push under the existing mention rule: that
 // message is meant for them. The person's own choices, and whether the words
 // may be shown on a locked screen, are asked by services/notificationChoices.js.
 //
@@ -23,7 +24,8 @@ const logger = require('../src/config/logger');
 const { mutedUserIds } = require('./chatPreferenceService');
 const { PUSH_FIELDS, pushTo } = require('./notificationChoices');
 const { personName } = require('./names/personName');
-const { isAppOnScreen } = require('./onScreen');
+const { activeApps, preview } = require('./chat/foregroundPreview');
+const notificationMessageId = require('./chat/notificationMessageId');
 
 const LINE_LENGTH = 100;
 
@@ -57,16 +59,27 @@ function names(text, username) {
 
 // `recipients` is [{ userId, user, named }], the user read with PUSH_FIELDS.
 // `noticeFor` writes one person's notice.
-async function tellThoseAway({ prisma, io, conversation, recipients, noticeFor }) {
-    const reachable = recipients.filter((r) => r.user?.fcmToken);
-    const looking = await Promise.all(reachable.map((r) => isAppOnScreen(io, r.userId)));
-    const away = reachable.filter((_, i) => !looking[i]);
+async function tellRecipients({ prisma, io, conversation, senderId, sender, recipients, noticeFor }) {
+    const others = recipients.filter(r => r.user && r.userId !== senderId);
+    const active = await activeApps(io, others);
+    const away = others.filter(r => !active.has(r.userId) && r.user.fcmToken);
+    await Promise.all([
+        preview({ prisma, io, conversation, senderId, sender, recipients: others, active, noticeFor })
+            .catch(() => logger.warn('[chatPreview] privacy checks unavailable, preview withheld')),
+        tellThoseAway({ prisma, conversation, away, noticeFor }),
+    ]);
+}
+
+async function tellThoseAway({ prisma, conversation, away, noticeFor }) {
     if (away.length === 0) return;
 
     const muted = await mutedUserIds(prisma, conversation, away.map((r) => r.userId));
     const targets = away.filter((r) => r.named || !muted.has(r.userId));
 
-    const sent = await Promise.allSettled(targets.map((r) => pushTo(r.user, noticeFor(r))));
+    const sent = await Promise.allSettled(targets.map((r) => {
+        const notice = noticeFor(r);
+        return pushTo(r.user, { ...notice, data: { ...notice.data, recipientId: String(r.userId) } });
+    }));
     for (const result of sent) {
         if (result.status === 'rejected') logger.error({ err: result.reason }, '[chatOfflinePush] push failed (non-fatal)');
     }
@@ -81,15 +94,15 @@ async function pushDirectMessage({ prisma, io, message, line }) {
         if (!io) return;
         const { friendshipId, senderId, receiverId } = message;
         const user = await prisma.user.findUnique({ where: { id: receiverId }, select: PUSH_FIELDS });
-        await tellThoseAway({
-            prisma, io,
+        await tellRecipients({
+            prisma, io, senderId, sender: message.sender,
             conversation: { friendshipId },
             recipients: [{ userId: receiverId, user }],
             noticeFor: () => ({
                 title: personName(message.sender, 'A friend'),
                 body: line || lineOf(message),
                 withoutWords: 'Sent you a message',
-                data: { type: 'FRIEND_CHAT', friendshipId, senderId: String(senderId), route: `/friends/chat/${friendshipId}` },
+                data: { type: 'FRIEND_CHAT', friendshipId, senderId: String(senderId), route: `/friends/chat/${friendshipId}`, ...notificationMessageId(message) },
             }),
         });
     } catch (err) {
@@ -103,22 +116,22 @@ async function pushGroupMessage({ prisma, io, message }) {
         if (!io) return;
         const { groupId, senderId } = message;
         const members = await prisma.groupMember.findMany({
-            where: { groupId, removedAt: null, userId: { not: senderId }, user: { fcmToken: { not: null } } },
+            where: { groupId, removedAt: null, userId: { not: senderId } },
             select: { userId: true, user: { select: { ...PUSH_FIELDS, username: true } } },
         });
         if (members.length === 0) return;
         const group = await prisma.groupChat.findUnique({ where: { id: groupId }, select: { name: true } });
         const who = personName(message.sender, 'Someone');
         const line = lineOf(message);
-        await tellThoseAway({
-            prisma, io,
+        await tellRecipients({
+            prisma, io, senderId, sender: message.sender,
             conversation: { groupId },
             recipients: members.map((m) => ({ ...m, named: names(message.content, m.user?.username) })),
             noticeFor: ({ named }) => ({
                 title: group?.name || 'Group message',
                 body: named ? `${who} named you: ${line}` : `${who}: ${line}`,
                 withoutWords: named ? `${who} named you` : `${who} sent a message`,
-                data: { type: 'GROUP_CHAT', groupId, route: `/group/${groupId}` },
+                data: { type: 'GROUP_CHAT', groupId, route: `/group/${groupId}`, ...notificationMessageId(message) },
             }),
         });
     } catch (err) {

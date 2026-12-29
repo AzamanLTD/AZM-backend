@@ -18,6 +18,7 @@ jest.mock('../utils/firebaseService', () => ({ sendPushNotification: jest.fn(asy
 
 const { sendPushNotification } = require('../utils/firebaseService');
 const { lineOf, names, pushDirectMessage, pushGroupMessage } = require('../services/chatOfflinePush');
+const { followScreen } = require('../services/onScreen');
 const actions = require('../controllers/messageActionController');
 const { GroupChatService } = require('../services/groupChatService');
 const { schemaCheckedPrisma } = require('./helpers/schemaCheckedPrisma');
@@ -54,7 +55,7 @@ function world({ online = [], muted = [], people = {}, removed = [], handlers = 
                 const rows = [ME, FRIEND, MEMBER].map((userId) => ({ userId, user: users[userId] }));
                 return rows.filter((r) => r.userId !== where.userId.not
                     && !(where.removedAt === null && removed.includes(r.userId))
-                    && r.user.fcmToken !== where.user.fcmToken.not);
+                    && (!where.user?.fcmToken || r.user.fcmToken !== where.user.fcmToken.not));
             },
         },
         groupChat: { findUnique: async () => ({ name: 'Osu Runners' }), update: async () => ({}) },
@@ -70,7 +71,8 @@ function world({ online = [], muted = [], people = {}, removed = [], handlers = 
     const channel = { to: () => channel, except: () => channel, emit: jest.fn() };
     const io = {
         ...channel,
-        in: (room) => ({ fetchSockets: presence || (async () => online.filter((id) => `user_${id}` === room).map(() => ({ handshake: { headers: {} }, data: {} }))) }),
+        in: (rooms) => ({ fetchSockets: presence || (async () => online.filter(id => [rooms].flat().includes(`user_${id}`))
+            .map(id => ({ rooms: new Set([`user_${id}`]), handshake: { headers: {} }, data: {} }))) }),
     };
     return { prisma, io, lookups };
 }
@@ -101,14 +103,14 @@ const groupRest = async (options) => {
 const GROUP = {
     recipients: [FRIEND, MEMBER],
     conversation: { groupId: 'g1' },
-    alert: ['Osu Runners', `ama: ${SECRET}`, { type: 'GROUP_CHAT', groupId: 'g1', route: '/group/g1' }],
+    alert: ['Osu Runners', `ama: ${SECRET}`, { type: 'GROUP_CHAT', groupId: 'g1', route: '/group/g1', messageId: 'new' }],
     withoutWords: 'ama sent a message',
 };
 const PATHS = [
     ['forward to a friend chat', forward('direct'), {
         recipients: [FRIEND],
         conversation: { friendshipId: 'f1' },
-        alert: ['ama', SECRET, { type: 'FRIEND_CHAT', friendshipId: 'f1', senderId: '1', route: '/friends/chat/f1' }],
+        alert: ['ama', SECRET, { type: 'FRIEND_CHAT', friendshipId: 'f1', senderId: '1', route: '/friends/chat/f1', messageId: 'new' }],
         withoutWords: 'Sent you a message',
     }],
     ['forward to a group', forward('group'), GROUP],
@@ -117,6 +119,186 @@ const PATHS = [
 const pushed = () => sendPushNotification.mock.calls.map((c) => c[0]).sort();
 const tokens = (ids) => ids.map((id) => `tok-${id}`);
 
+describe('temporary previews in a foreground app', () => {
+    function phone(userId, id, active = true, headers = {}) {
+        const socket = {
+            id, user: { id: userId }, rooms: new Set([id, `user_${userId}`]),
+            handshake: { headers }, data: { sid: 'same-session' },
+            volatile: { emit: jest.fn() },
+            on: (event, fn) => { socket[event] = fn; },
+        };
+        followScreen(socket);
+        if (active != null) socket.app_on_screen(active);
+        return socket;
+    }
+    const direct = {
+        id: 'stored', friendshipId: 'f1', senderId: ME, receiverId: FRIEND,
+        sender: { id: ME, username: 'ama' }, content: SECRET, localId: 'local-only',
+    };
+    const group = { id: 'in-group', groupId: 'g1', senderId: ME, sender: direct.sender, content: '@kofi hello' };
+
+    test('sends once to each active phone, with no token required, no user-room fanout and no push', async () => {
+        const first = phone(FRIEND, 'a');
+        const second = phone(FRIEND, 'b');
+        const other = phone(MEMBER, 'other');
+        const wrong = phone(MEMBER, 'wrong');
+        wrong.rooms.add(`user_${FRIEND}`);
+        const sender = phone(ME, 'sender');
+        const portal = phone(FRIEND, 'browser', true, { origin: 'https://portal.example' });
+        const hidden = phone(FRIEND, 'sleep', false);
+        const old = phone(FRIEND, 'old', null);
+        const excluded = [other, wrong, sender, portal, hidden, old];
+        const w = world({ presence: async () => [first, first, second, ...excluded], people: { [FRIEND]: { fcmToken: null } } });
+        await pushDirectMessage({ ...w, message: direct });
+        for (const device of [first, second]) {
+            expect(device.volatile.emit).toHaveBeenCalledTimes(1);
+            expect(device.volatile.emit).toHaveBeenCalledWith('chat_preview', {
+                userId: '2', title: 'ama', body: SECRET,
+                data: { messageId: 'stored', type: 'FRIEND_CHAT', friendshipId: 'f1', senderId: '1', route: '/friends/chat/f1' },
+            });
+            expect(device.data.sid).toBe('same-session');
+        }
+        for (const device of excluded) expect(device.volatile.emit).not.toHaveBeenCalled();
+        expect(w.io.emit).not.toHaveBeenCalled();
+        expect(pushed()).toEqual([]);
+    });
+
+    test('batches active group lookups, hides words per account and pushes only to the absent member', async () => {
+        const member = phone(FRIEND, 'app');
+        const presence = jest.fn(async () => [member]);
+        const w = world({ presence, people: { [FRIEND]: { fcmToken: null, notificationPrefs: { messageText: false } } } });
+        await pushGroupMessage({ ...w, message: group });
+        expect(presence).toHaveBeenCalledTimes(1);
+        expect(member.volatile.emit).toHaveBeenCalledWith('chat_preview', {
+            userId: '2', title: 'Osu Runners', body: 'ama named you',
+            data: { messageId: 'in-group', type: 'GROUP_CHAT', groupId: 'g1', route: '/group/g1', senderId: '1', senderName: 'ama' },
+        });
+        expect(pushed()).toEqual(tokens([MEMBER]));
+    });
+
+    test('a group shows its actual writer only on the live banner, without adding fields to the other member’s push', async () => {
+        const original = process.env.CLOUDINARY_CLOUD_NAME;
+        process.env.CLOUDINARY_CLOUD_NAME = 'azaman-test';
+        try {
+            const phoneA = phone(FRIEND, 'app');
+            const profilePictureUrl = 'https://res.cloudinary.com/azaman-test/image/upload/v1/azaman/users/avatars/a.jpg';
+            const sender = { ...direct.sender, displayName: 'Ama Mensah', profilePictureUrl };
+            const handlers = { user: { findUnique: jest.fn() } };
+            const w = world({
+                presence: async () => [phoneA], handlers,
+                people: { [FRIEND]: { notificationPrefs: { messageText: false } } },
+            });
+            await pushGroupMessage({ ...w, message: {
+                ...group, sender, senderPhotoUrl: 'https://outside.example', senderName: 'not Ama',
+            } });
+            expect(handlers.user.findUnique).not.toHaveBeenCalled();
+            expect(phoneA.volatile.emit).toHaveBeenCalledWith('chat_preview', {
+                userId: '2', title: 'Osu Runners', body: 'Ama Mensah named you',
+                data: {
+                    messageId: 'in-group', type: 'GROUP_CHAT', groupId: 'g1', route: '/group/g1',
+                    senderId: '1', senderName: 'Ama Mensah', senderPhotoUrl: profilePictureUrl,
+                },
+            });
+            expect(sendPushNotification.mock.calls[0][3]).toEqual({
+                messageId: 'in-group', type: 'GROUP_CHAT', groupId: 'g1', route: '/group/g1', recipientId: '3',
+            });
+        } finally {
+            if (original === undefined) delete process.env.CLOUDINARY_CLOUD_NAME;
+            else process.env.CLOUDINARY_CLOUD_NAME = original;
+        }
+    });
+
+    test.each(['/uploads/avatars/a.png', 'https://lh3.googleusercontent.com/a-/account_x=s96-c'])(
+        'a personal preview uses the stored avatar at %s', async profilePictureUrl => {
+            const device = phone(FRIEND, 'phone');
+            const w = world({ presence: async () => [device] });
+            await pushDirectMessage({ ...w, message: { ...direct, sender: { ...direct.sender, profilePictureUrl } } });
+            expect(device.volatile.emit.mock.calls[0][1].data).toEqual({
+                messageId: 'stored', type: 'FRIEND_CHAT', friendshipId: 'f1', senderId: '1',
+                route: '/friends/chat/f1', senderPhotoUrl: profilePictureUrl,
+            });
+            expect(pushed()).toEqual([]);
+        });
+
+    test.each([
+        [ME, 'https://external.example/avatars/a.png'],
+        [ME, '/uploads/proofs/id.png'],
+        [ME, 'https://lh3.googleusercontent.com/a/x?token=secret'],
+        [ME, 'https://lh3.googleusercontent.com.external.example/a/x'],
+        [MEMBER, '/uploads/avatars/a.png'],
+        [ME, null],
+    ])('rejects an untrusted photo on sender %s (%s) while keeping the message', async (id, profilePictureUrl) => {
+        const device = phone(FRIEND, 'phone');
+        const w = world({ presence: async () => [device] });
+        await pushDirectMessage({ ...w, message: {
+            ...direct, sender: { ...direct.sender, id, profilePictureUrl },
+            senderAvatar: '/uploads/avatars/forged.png', metadata: { senderPhotoUrl: '/uploads/avatars/forged.png' },
+        } });
+        expect(device.volatile.emit.mock.calls[0][1].data).toEqual({
+            messageId: 'stored', type: 'FRIEND_CHAT', friendshipId: 'f1', senderId: '1', route: '/friends/chat/f1',
+        });
+    });
+
+    test('two active group members use one preference read and one block read', async () => {
+        const first = phone(FRIEND, 'a');
+        const second = phone(MEMBER, 'b');
+        const blocks = jest.fn(async () => [{ blockerId: MEMBER, blockedId: ME }]);
+        const w = world({ presence: async () => [first, second], handlers: { userBlock: { findMany: blocks } } });
+        await pushGroupMessage({ ...w, message: group });
+        expect(first.volatile.emit).toHaveBeenCalledTimes(1);
+        expect(second.volatile.emit).not.toHaveBeenCalled();
+        expect(pushed()).toEqual([]);
+        expect(blocks).toHaveBeenCalledTimes(1);
+        expect(w.lookups).toEqual([{
+            groupId: 'g1', userId: { in: [FRIEND, MEMBER] }, OR: [{ mutedAt: { not: null } }, { archivedAt: { not: null } }],
+        }]);
+    });
+
+    test.each([
+        ['silent app', { pushEnabled: false }],
+        ['messages disabled', { kinds: { messages: false } }],
+        ['quiet hours', { quietHoursEnabled: true, quietStart: '00:00', quietEnd: '23:59', timeZone: 'UTC' }],
+    ])('suppresses foreground text and push for %s', async (_why, notificationPrefs) => {
+        const device = phone(FRIEND, 'app');
+        jest.useFakeTimers({ now: new Date('2026-12-29T15:00:00Z') });
+        try {
+            const w = world({ people: { [FRIEND]: { notificationPrefs } }, presence: async () => [device] });
+            await pushDirectMessage({ ...w, message: direct });
+            expect(device.volatile.emit).not.toHaveBeenCalled();
+            expect(pushed()).toEqual([]);
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
+    test.each(['mutedAt', 'archivedAt'])('a group mention never bypasses %s on a visible phone', async field => {
+        const device = phone(FRIEND, 'app');
+        const w = world({
+            presence: async () => [device], removed: [MEMBER],
+            handlers: { chatPreference: { findMany: async ({ where }) =>
+                where.OR?.some(rule => rule[field]) ? [{ userId: FRIEND }] : [] } },
+        });
+        await pushGroupMessage({ ...w, message: group });
+        expect(device.volatile.emit).not.toHaveBeenCalled();
+        expect(pushed()).toEqual([]);
+    });
+
+    test.each(['blocked', 'check failed', 'backgrounded', 'no stored id', 'changed account'])('withholds stale or private previews: %s', async why => {
+        const device = phone(FRIEND, 'app');
+        const blocks = async () => {
+            if (why === 'blocked') return [{ blockerId: ME, blockedId: FRIEND }];
+            if (why === 'check failed') throw new Error('unavailable');
+            if (why === 'backgrounded') device.app_on_screen(false);
+            if (why === 'changed account') device.user.id = MEMBER;
+            return [];
+        };
+        const w = world({ presence: async () => [device], handlers: { userBlock: { findMany: blocks } } });
+        await pushDirectMessage({ ...w, message: why === 'no stored id' ? { ...direct, id: null } : direct });
+        expect(device.volatile.emit).not.toHaveBeenCalled();
+        expect(pushed()).toEqual([]);
+    });
+});
+
 describe.each(PATHS)('%s', (_name, send, { recipients, conversation, alert, withoutWords }) => {
     const others = recipients.filter((id) => id !== FRIEND);
 
@@ -124,8 +306,8 @@ describe.each(PATHS)('%s', (_name, send, { recipients, conversation, alert, with
         const { ok, lookups } = await send();
         expect(ok).toBe(true);
         expect(pushed()).toEqual(tokens(recipients));
-        for (const [, ...rest] of sendPushNotification.mock.calls) {
-            expect(rest).toEqual(alert);
+        for (const [token, ...rest] of sendPushNotification.mock.calls) {
+            expect(rest).toEqual([alert[0], alert[1], { ...alert[2], recipientId: token.slice(4) }]);
         }
         expect(lookups).toEqual([{ ...conversation, userId: { in: recipients }, mutedAt: { not: null } }]);
     });
@@ -134,6 +316,7 @@ describe.each(PATHS)('%s', (_name, send, { recipients, conversation, alert, with
         await send({ people: { [FRIEND]: { notificationPrefs: { messageText: false } } } });
         const theirs = sendPushNotification.mock.calls.find((c) => c[0] === `tok-${FRIEND}`);
         expect(theirs.slice(1, 3)).toEqual([alert[0], withoutWords]);
+        expect(theirs[3]).toEqual({ ...alert[2], recipientId: String(FRIEND) });
         expect(JSON.stringify(theirs)).not.toContain('rent');
     });
 
@@ -179,6 +362,16 @@ describe.each(PATHS)('%s', (_name, send, { recipients, conversation, alert, with
         const { ok } = await send();
         expect(ok).toBe(true);
         expect(sendPushNotification).toHaveBeenCalled();
+    });
+});
+
+test.each([undefined, '', 'bad id', { id: 'private' }])('invalid stored id %p is omitted without substituting a draft', async (id) => {
+    await pushDirectMessage({
+        ...world(),
+        message: { id, localId: 'device-draft', friendshipId: 'f1', senderId: ME, receiverId: FRIEND, content: SECRET },
+    });
+    expect(sendPushNotification.mock.calls[0][3]).toEqual({
+        type: 'FRIEND_CHAT', friendshipId: 'f1', senderId: '1', route: '/friends/chat/f1', recipientId: String(FRIEND),
     });
 });
 

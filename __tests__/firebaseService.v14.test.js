@@ -244,9 +244,44 @@ describe('sendPushNotification through the modular messaging API', () => {
         expect(message.data.amount).toBe('45.5');
         // …and the Flutter click_action default is preserved.
         expect(message.data.click_action).toBe('FLUTTER_NOTIFICATION_CLICK');
-        // It rings: high priority and the app's own loud channel, and a sound on an iPhone.
-        expect(message.android).toEqual({ priority: 'high', notification: { channelId: 'azaman_alerts', defaultSound: true } });
-        expect(message.apns.payload.aps.sound).toBe('default');
+        expect(message.android).toEqual({
+            priority: 'high', notification: { channelId: 'azaman_alerts_v2', sound: 'azaman_incoming' },
+        });
+        expect(message.android.notification).not.toHaveProperty('defaultSound');
+        expect(message.apns.payload.aps.sound).toBe('azaman_incoming.wav');
+    });
+
+    test('a data-only update has no alert, channel or sound', async () => {
+        const { service } = loadService({
+            FIREBASE_SERVICE_ACCOUNT: JSON.stringify(FAKE_SERVICE_ACCOUNT),
+        });
+        await service.sendPushNotification('device', '', ' ', { revision: 5 });
+        expect(mockSend).toHaveBeenCalledWith({
+            token: 'device', data: { revision: '5', click_action: 'FLUTTER_NOTIFICATION_CLICK' },
+        });
+    });
+
+    test('chat notification tags match the app and isolate each reader, thread and saved message', async () => {
+        const { service } = loadService({ FIREBASE_SERVICE_ACCOUNT: JSON.stringify(FAKE_SERVICE_ACCOUNT) });
+        const direct = { type: 'FRIEND_CHAT', recipientId: '71', friendshipId: 'f-8', messageId: 's9' };
+        const tag = async data => {
+            await service.sendPushNotification('device', 'A message', 'Hi', data);
+            const [message] = mockSend.mock.calls.at(-1);
+            expect(message.apns.payload.aps).toEqual({ sound: 'azaman_incoming.wav' });
+            return message.android.notification.tag;
+        };
+        const first = await tag(direct);
+        expect(first).toBe('azm-chat-v1-a7b21b9786d26faeab29ac85838f795bee9a1aa2b77892d124031ddf77ad107b');
+        expect(await tag({ type: 'GROUP_CHAT', recipientId: '71', groupId: 'g-1', messageId: 'm1' }))
+            .toBe('azm-chat-v1-cae83b46f277efe5320b65f2b47f214f5d71e99416416a1c874c82864dfb2a48');
+        const other = [];
+        for (const change of [{ recipientId: '72' }, { friendshipId: 'f-9' }, { messageId: 's10' }, { type: 'GROUP_CHAT', groupId: 'f-8' }]) {
+            other.push(await tag({ ...direct, ...change }));
+        }
+        expect(new Set([first, ...other]).size).toBe(5);
+        for (const change of [{ type: 'ORDER' }, { recipientId: '' }, { friendshipId: 'bad|id' }, { messageId: 'null' }]) {
+            expect(await tag({ ...direct, ...change })).toBeUndefined();
+        }
     });
 
     test('missing token: warns and never touches messaging', async () => {

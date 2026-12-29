@@ -15,9 +15,13 @@
 const logger = require('../src/config/logger');
 
 const isBrowser = (socket) => Boolean(socket.handshake?.headers?.origin);
+const appInFront = (socket) => !isBrowser(socket) && socket.data?.onScreen !== false;
 
 /** Listens to one connection telling whether its app is on screen. */
 function followScreen(socket) {
+    // Remote Socket.IO adapters include data, but not our local socket.user.
+    // Only the authenticated connection supplies the account, never an event.
+    if (socket.user?.id) socket.data = { ...socket.data, screenUserId: String(socket.user.id) };
     socket.on('app_on_screen', (value) => {
         if (typeof value === 'boolean') socket.data = Object.assign(socket.data || {}, { onScreen: value });
     });
@@ -28,7 +32,7 @@ async function isAppOnScreen(io, userId) {
     if (!io || typeof io.in !== 'function') return false;
     try {
         const sockets = await io.in(`user_${userId}`).fetchSockets();
-        return sockets.some((socket) => !isBrowser(socket) && socket.data?.onScreen !== false);
+        return sockets.some(appInFront);
     } catch (err) {
         // An extra alert is better than a missed one.
         logger.warn({ err: err && err.message }, '[onScreen] could not be read; the alert goes out');
@@ -36,4 +40,4 @@ async function isAppOnScreen(io, userId) {
     }
 }
 
-module.exports = { followScreen, isAppOnScreen };
+module.exports = { followScreen, isAppOnScreen, appInFront };
