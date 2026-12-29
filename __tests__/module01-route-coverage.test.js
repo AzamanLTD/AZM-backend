@@ -70,8 +70,22 @@ const DOCUMENTED_EXCEPTIONS = {
         'Reads the canonical permission catalog/role templates — vocabulary only, zero business data. Any authenticated business member may read it so non-owner permission managers can render their own delegation ceiling.',
 };
 
-function buildInventory() {
-    const src = fs.readFileSync(ROUTES_FILE, 'utf8');
+// A handover is a privileged operation even when both people work here.
+// The named middleware selects exactly one right from the duty being handled.
+// Read both literal keys from that guard, rather than exempting these paths
+// from permission checks or accepting either grant for both duties.
+function dutyPermissions(src) {
+    const guard = /^const dutyAccess = .*?=> \{([\s\S]*?)^\};/m.exec(src)?.[1];
+    if (!guard) return null;
+    const body = guard.replace(/\s+/g, ' ').trim();
+    if (!body.startsWith("const kind = req.method === 'GET' ? req.query.kind : req.body?.kind;")) return null;
+    if (!body.includes("if (kind !== 'ROOM' && kind !== 'STOCK') { return res.status(400)")) return null;
+    const keys = /return requirePermission\(kind === 'ROOM' \? '([^']+)' : '([^']+)'\)\(req, res, next\);$/.exec(body);
+    return keys ? keys.slice(1) : null;
+}
+
+function buildInventory(src = fs.readFileSync(ROUTES_FILE, 'utf8')) {
+    const dutyKeys = dutyPermissions(src);
     const lines = src.split('\n');
     const routeRe = /router\.(get|post|patch|delete|put)\(\s*'([^']+)'/;
     const inventory = [];
@@ -83,10 +97,14 @@ function buildInventory() {
         // requirePermission('key') or requirePermission(['key', 'other']).
         const guardMatch = /requirePermission\((\[[^\]]*\]|'[^']+')\)/.exec(segment);
         const keys = guardMatch ? [...guardMatch[1].matchAll(/'([^']+)'/g)].map((k) => k[1]) : [];
+        const duty = /^,\s*dutyAccess,\s*dutyHandler\('(list|offer|decide)'\)\);/.exec(
+            lines[i].slice(m.index + m[0].length),
+        );
         inventory.push({
             method: m[1].toUpperCase(),
             path: m[2],
-            permission: guardMatch ? (keys.length ? keys : ['(empty list)']) : null,
+            permission: duty ? dutyKeys : guardMatch ? (keys.length ? keys : ['(empty list)']) : null,
+            dutyOperation: duty?.[1],
         });
     }
     return inventory;
@@ -130,6 +148,26 @@ describe('r26/P1 — route-coverage inventory (businessOSRoutes.js)', () => {
             expect(classify({ method, path }).valid).toBe(false);
         }
         expect(classify({ method: 'GET', path: path + '/team' }).valid).toBe(false);
+    });
+
+    test('the three handover routes enforce the matching room or stock management right', () => {
+        const duties = inventory.filter(r => r.dutyOperation || r.path.startsWith('/duty-handovers'));
+        expect(duties.map(r => [r.method, r.path, r.dutyOperation])).toEqual([
+            ['GET', '/duty-handovers', 'list'],
+            ['POST', '/duty-handovers', 'offer'],
+            ['POST', '/duty-handovers/:id', 'decide'],
+        ]);
+        for (const route of duties) {
+            expect(route.permission).toEqual(['hotel.housekeeping.manage', 'retail.manage']);
+            expect(classify(route)).toEqual({ kind: 'GUARDED', valid: true });
+        }
+    });
+
+    test('a missing duty guard or an unrecognized selector fails closed', () => {
+        const source = fs.readFileSync(ROUTES_FILE, 'utf8');
+        const read = src => buildInventory(src).find(r => r.method === 'GET' && r.path === '/duty-handovers');
+        expect(classify(read(source.replace("dutyAccess, dutyHandler('list')", "dutyHandler('list')"))).valid).toBe(false);
+        expect(classify(read(source.replace("kind !== 'ROOM' && kind !== 'STOCK'", "kind !== 'ROOM'"))).valid).toBe(false);
     });
 
     test('every guarded route uses a known catalog key', () => {

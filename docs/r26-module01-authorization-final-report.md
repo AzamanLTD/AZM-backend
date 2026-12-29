@@ -44,6 +44,18 @@ OWNER role at the service boundary. This is that pass.
 - Guard vocabulary is the canonical catalog (config/permissionTemplates.js),
   not legacy underscore strings.
 
+### Duty handover permissions
+
+The business OS router uses the same `dutyAccess` middleware for the list
+(`GET /duty-handovers`), offer (`POST /duty-handovers`) and decision
+(`POST /duty-handovers/:id`). It reads the kind from the query on GET and
+the body on POST. ROOM requires `hotel.housekeeping.manage`. STOCK requires
+`retail.manage`. Unknown kinds are rejected before the handler runs.
+The handler checks the selected workplace against the authenticated scope
+and takes the acting user from the session. The coverage inventory checks
+all three bindings and the two catalog keys in their selector order.
+These routes have no self-service exemption.
+
 ### 4. Catalog (config/permissionTemplates.js)
 - `ALL_PERMISSION_KEYS` is the single authoritative vocabulary; role
   templates reference only catalog rows. Vocabulary and templates no longer

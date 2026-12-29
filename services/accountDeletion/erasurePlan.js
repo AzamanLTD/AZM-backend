@@ -250,6 +250,8 @@ const CLASSIFICATION = Object.freeze({
     LoyaltyCard: L(ACTION.RETAIN_SHARED, SHARED),
     Shift: L(ACTION.RETAIN_SHARED, SHARED),
     ShiftSwap: L(ACTION.RETAIN_SHARED, SHARED),
+    FloorHandover: L(ACTION.RETAIN_SHARED, 'the business and the other worker share the table assignment history; the closed account becomes anonymous'),
+    DutyHandover: L(ACTION.RETAIN_SHARED, 'the business and the other worker share room and stock assignments; the latest accepted transfer still determines responsibility'),
     TimeOffRequest: L(ACTION.RETAIN_SHARED, SHARED),
     EmployeeFeedback: L(ACTION.RETAIN_SHARED, SHARED),
     HotelHousekeepingTask: L(ACTION.RETAIN_SHARED, SHARED),
