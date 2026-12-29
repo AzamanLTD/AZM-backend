@@ -85,9 +85,10 @@ class E2EEKeyService {
         for (let attempt = 0; ; attempt++) {
             try {
                 return await this.prisma.$transaction(async (tx) => {
-                    // 1. Retire every currently active device of this user.
+                    // 1. Retire a different device or identity. Reposting the same
+                    // active identity must not revoke a friendship approval.
                     await tx.e2eeDevice.updateMany({
-                        where: { userId, isActive: true },
+                        where: { userId, isActive: true, NOT: { deviceId, identityPublicKey, signingPublicKey } },
                         data: { isActive: false },
                     });
                     // 2. Retire the old device's pending one-time prekeys:

@@ -240,3 +240,36 @@ Wire/persistence envelope (JSON, stored verbatim in `Message.e2eeEnvelope`):
   **explicitly excluded** from the E2EE guarantee and remain plaintext/url
   references; they must be addressed by a future contract revision before
   being covered.
+
+## 11. Friendship pilot and consent
+
+The mobile friendship path is a closed text-only pilot. Installing
+`20270106113000_friend_encryption_consent` enables no conversation. The default
+for `AZM_E2EE_ENABLED` remains off. Every API instance needs the new code and
+the database guards before any pilot use.
+
+An authenticated participant reads `GET /api/e2ee/friendships/:friendshipId`.
+The response identifies the account, peer and friendship. When enabled, it
+also supplies the current public device bindings without claiming prekeys.
+The client verifies the bindings and obtains an explicit decision from the
+account holder. The same route accepts a POST containing `deviceId`,
+`identityPublicKey`, `signingPublicKey`, `peerDeviceId`, `peerIdentityPublicKey`
+and `peerSigningPublicKey`. The authenticated account determines which side
+approves. This is an account decision tied to registered signed identities.
+It is not an independent human verification of the person at the other end.
+
+One approval leaves an ordinary chat unchanged. Only two approvals for the
+same currently active pair set `required`. From then on the only user
+message accepted is a validated envelope on the dedicated delivery path.
+The history API also returns `encryptionRequired`. A client must stop sending
+when the mode is required but `ready` is false, or the current state cannot
+be established. Never retry as plaintext. Replacing or revoking either
+device invalidates the approvals. Both people must confirm the new pair.
+Disabling the relay does not undo the restriction. The status read still
+answers without disclosing bindings.
+
+Existing history is not rewritten. Receipt and transaction cards remain
+server records. The pilot does not provide private attachments, groups,
+restoration of lost keys or encrypted business chats. Legacy send, quote,
+edit, story reply and forward paths cannot add ordinary content after
+activation. An accepted friend may still read earlier shared messages.

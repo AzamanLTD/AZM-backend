@@ -189,7 +189,18 @@ function createStore(seed = {}) {
             for (const [k, v] of Object.entries(pick)) {
                 const f = m && m.fields[k];
                 if (f && f.relation) {
-                    const rel = /@relation\((?:"\w+", )?fields: \[(\w+)\], references: \[(\w+)\]/.exec(f.attrs);
+                    const join = /@relation\((?:"\w+", )?fields: \[(\w+)\], references: \[(\w+)\]/;
+                    let rel = join.exec(f.attrs);
+                    // Infer only an unambiguous inverse to-one key. Unknown
+                    // relations must still fail instead of returning no data.
+                    if (!rel && !f.list) {
+                        const target = modelOf(camel(f.type));
+                        const inverse = Object.values(target.fields)
+                            .filter((field) => field.relation && camel(field.type) === tbl)
+                            .map((field) => join.exec(field.attrs))
+                            .filter((key) => key && target.uniques.some((u) => u.length === 1 && u[0] === key[1]));
+                        if (inverse.length === 1) rel = [null, inverse[0][2], inverse[0][1]];
+                    }
                     if (!rel) throw new Error(`stub: ${tbl}.${k} relation shape is not supported`);
                     const related = tables[camel(f.type)].find((r) => r[rel[2]] === row[rel[1]]) || null;
                     const nested = v && typeof v === 'object' ? v : null;

@@ -153,7 +153,7 @@ class FriendSocketService {
                 // Verify friendship
                 const friendship = await this.prisma.friendship.findUnique({
                     where: { id: friendshipId },
-                    select: { requesterId: true, addresseeId: true, status: true, disappearAfterSeconds: true }
+                    select: { requesterId: true, addresseeId: true, status: true, disappearAfterSeconds: true, encryptionRequired: true }
                 });
 
                 if (!friendship || friendship.status !== 'ACCEPTED') {
@@ -166,6 +166,9 @@ class FriendSocketService {
                     return;
                 }
 
+                if (friendship.encryptionRequired) {
+                    return socket.emit('friend_message_error', { reason: 'E2EE_REQUIRED', tempId });
+                }
                 const receiverId = friendship.requesterId === parsedSenderId
                     ? friendship.addresseeId
                     : friendship.requesterId;
@@ -285,7 +288,7 @@ class FriendSocketService {
 
                 const friendship = await this.prisma.friendship.findUnique({
                     where: { id: friendshipId },
-                    select: { requesterId: true, addresseeId: true, status: true, disappearAfterSeconds: true }
+                    select: { requesterId: true, addresseeId: true, status: true, disappearAfterSeconds: true, encryptionRequired: true }
                 });
                 if (!friendship) return socket.emit('friend_error', { reason: 'not_found', localId });
                 if (friendship.status !== 'ACCEPTED') {
@@ -296,6 +299,9 @@ class FriendSocketService {
                     return socket.emit('friend_error', { reason: 'not_participant', localId });
                 }
 
+                if (friendship.encryptionRequired) {
+                    return socket.emit('message_error', { reason: 'E2EE_REQUIRED', localId });
+                }
                 const receiverId = friendship.requesterId === parseInt(senderId)
                     ? friendship.addresseeId : friendship.requesterId;
 

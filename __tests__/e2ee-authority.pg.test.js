@@ -803,6 +803,49 @@ run('E2EE server-blind authority (real PostgreSQL)', () => {
         expect(retired.status).toBe(403);
     });
 
+    test('device opt-in reveals only verified public bindings and rechecks both approvals after replacement', async () => {
+        const svc = new E2EEKeyService(db);
+        const a = await register(alice.id, await deviceKeys(31));
+        const b = await register(bob.id, await deviceKeys(51));
+        await svc.registerDevice({ userId: alice.id, ...a });
+        await svc.registerDevice({ userId: bob.id, ...b });
+        const { id } = await db.friendship.create({ data: {
+            requesterId: alice.id, addresseeId: bob.id, status: 'PENDING',
+        } });
+        const path = '/api/e2ee/friendships/' + id;
+        const read = () => request(app).get(path).set('x-test-user', String(alice.id));
+        const approve = (user, own, peer) => request(app).post(path).set('x-test-user', String(user.id)).send({
+            deviceId: own.deviceId, identityPublicKey: own.identityPublicKey, signingPublicKey: own.signingPublicKey,
+            peerDeviceId: peer.deviceId, peerIdentityPublicKey: peer.identityPublicKey, peerSigningPublicKey: peer.signingPublicKey,
+        });
+        await read().expect(403);
+        await approve(alice, a, b).expect(403);
+        await db.friendship.update({ where: { id }, data: { status: 'ACCEPTED' } });
+        const status = await read().expect(200);
+        expect(status.headers['cache-control']).toBe('no-store');
+        expect(status.body.data.peerDevice).toEqual({
+            deviceId: b.deviceId, identityPublicKey: b.identityPublicKey, signingPublicKey: b.signingPublicKey,
+            identityBindingSignature: b.identityBindingSignature,
+        });
+        await approve(alice, a, b).expect(200);
+        await approve(bob, b, a).expect(200);
+        expect(await db.e2eeOneTimePreKey.count({ where: { userId: bob.id, isUsed: true } })).toBe(0);
+        // Re-publishing a still active identity does not change consent.
+        await svc.registerDevice({ userId: alice.id, ...a });
+        expect((await read()).body.data.ready).toBe(true);
+        const next = await register(bob.id, await deviceKeys(81), { otpkOffset: 500 });
+        await svc.registerDevice({ userId: bob.id, ...next });
+        expect((await read()).body.data).toMatchObject({ ready: false, required: true, consented: false, peerConsented: false });
+        await approve(alice, a, b).expect(409);
+        await approve(bob, next, a).expect(200);
+        expect((await approve(alice, a, next)).body.data.ready).toBe(true);
+        try {
+            process.env.AZM_E2EE_ENABLED = 'false';
+            await approve(alice, a, next).expect(503);
+            expect((await read()).body.data).toMatchObject({ enabled: false, required: true, ready: false, peerDevice: null });
+        } finally { process.env.AZM_E2EE_ENABLED = 'true'; }
+    });
+
     test('P0-A. the E2EE surface is DISABLED (503) unless AZM_E2EE_ENABLED=true', async () => {
         const prev = process.env.AZM_E2EE_ENABLED;
         process.env.AZM_E2EE_ENABLED = '';

@@ -48,7 +48,7 @@ const SOURCES = {
     trade: (type, fields) => ({ ...EMPTY, conversationId: 'c-src', tradeId: 7, messageType: type, e2eeEnvelope: null, ...fields }),
 };
 
-async function forward({ from = 'direct', to = 'direct', type = 'TEXT', fields = {}, user = ME, memberOf = ['g-src', 'g-dst'], friendStatus = 'ACCEPTED', body = {}, handlers = {} }) {
+async function forward({ from = 'direct', to = 'direct', type = 'TEXT', fields = {}, user = ME, memberOf = ['g-src', 'g-dst'], friendStatus = 'ACCEPTED', encryptionRequired = false, body = {}, handlers = {} }) {
     const source = SOURCES[from](type, fields);
     const emitted = [];
     const channel = (rooms) => ({
@@ -67,7 +67,7 @@ async function forward({ from = 'direct', to = 'direct', type = 'TEXT', fields =
         friendship: {
             findFirst: async ({ where }) => {
                 const mine = where.OR.some((o) => [ME, FRIEND].includes(o.requesterId ?? o.addresseeId));
-                return mine && where.status === friendStatus ? { id: 'f-dst', requesterId: FRIEND, addresseeId: ME } : null;
+                return mine && where.status === friendStatus ? { id: 'f-dst', requesterId: FRIEND, addresseeId: ME, encryptionRequired } : null;
             },
         },
         groupChat: { findUnique: async () => ({ disappearAfterSeconds: null }) },
@@ -163,6 +163,8 @@ describe('access', () => {
         ['someone outside the source group', { from: 'group', memberOf: ['g-dst'] }, 404],
         ['someone outside the source trade', { from: 'trade', user: STRANGER }, 404],
         ['someone outside the target group', { to: 'group', memberOf: ['g-src'] }, 403],
+        ['a private target', { to: 'direct', encryptionRequired: true }, 409],
+        ['a private source', { from: 'direct', fields: { content: 'hidden', metadata: { e2ee: {} } } }, 400],
         ['a friendship that is not accepted', { to: 'direct', friendStatus: 'BLOCKED' }, 403],
         ['a deleted message', { fields: { content: 'x', deletedAt: new Date() } }, 400],
         ['a disappearing message past its time', { fields: { content: 'x', expiresAt: new Date(Date.now() - 1000) } }, 404],

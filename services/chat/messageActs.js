@@ -116,8 +116,11 @@ async function edit({ prisma, io }, userId, { messageId, newContent, context } =
     let rooms;
     if (context === 'friend') {
         model = prisma.directMessage;
-        msg = await model.findUnique({ where: { id: messageId } });
+        msg = await model.findUnique({
+            where: { id: messageId }, include: { friendship: { select: { encryptionRequired: true } } },
+        });
         if (isGone(msg) || msg.senderId !== userId) return no('gone');
+        if (msg.friendship?.encryptionRequired) return no('E2EE_REQUIRED', told);
         const refused = editRefusal(msg, msg.messageType, content);
         if (refused) return no(refused, told);
         if (await userBlocks.isBlockedBetween(prisma, msg.senderId, msg.receiverId)) {

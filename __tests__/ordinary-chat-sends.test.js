@@ -45,7 +45,7 @@ function fakeIo() {
     return { emitted, to: (room) => target(room), in: () => ({ allSockets: async () => new Set(['online']) }) };
 }
 
-function fakePrisma() {
+function fakePrisma(encryptionRequired = false) {
     const created = [];
     const create = jest.fn(async ({ data }) => {
         created.push(data);
@@ -56,7 +56,7 @@ function fakePrisma() {
         directMessage: { create, findFirst: async () => null },
         groupMessage: { create, findFirst: async () => null },
         friendship: {
-            findUnique: async () => ({ requesterId: ME, addresseeId: FRIEND, status: 'ACCEPTED', requester: {}, addressee: {} }),
+            findUnique: async () => ({ requesterId: ME, addresseeId: FRIEND, status: 'ACCEPTED', encryptionRequired, requester: {}, addressee: {} }),
             update: async () => ({}),
         },
         groupMember: { findUnique: async () => ({ removedAt: null }), findFirst: async () => ({ id: 'gm' }), findMany: async () => [] },
@@ -92,8 +92,8 @@ async function groupRest(body) {
     return { created: prisma.created, emitted: io.emitted, refusal: res.out.status === 400 ? res.out.body.code : null, res: res.out };
 }
 
-const socketPath = (Service, event, shape) => async (body) => {
-    const prisma = fakePrisma(); const io = fakeIo(); const handlers = {}; const sent = [];
+const socketPath = (Service, event, shape) => async (body, encrypted = false) => {
+    const prisma = fakePrisma(encrypted); const io = fakeIo(); const handlers = {}; const sent = [];
     new Service(io, prisma).registerHandlers({
         id: 's', user: { id: ME }, rooms: new Set(),
         on: (e, fn) => { handlers[e] = fn; }, emit: (e, payload) => sent.push({ event: e, payload }),
@@ -107,6 +107,15 @@ const friendV1 = socketPath(FriendSocketService, 'send_friend_message', ({ type,
 const friendV2 = socketPath(FriendSocketService, 'send_friend_message_v2', ({ type, ...b }) => ({ friendshipId: 'f1', localId: 'l1', messageType: type, ...b }));
 const friendV2Older = socketPath(FriendSocketService, 'send_friend_message_v2', (b) => ({ friendshipId: 'f1', localId: 'l1', ...b }));
 const groupSocket = socketPath(GroupChatSocketService, 'send_group_message', (b) => ({ groupId: 'g1', localId: 'l1', ...b }));
+
+test.each([['original', friendV1], ['current', friendV2], ['legacy type', friendV2Older]])(
+    '%s socket cannot send ordinary text or a quote after both friends have opted in', async (_name, send) => {
+        const result = await send({ type: 'TEXT', content: 'private', replyToId: 'before', replyToText: 'old' }, true);
+        expect(result.refusal).toBe('E2EE_REQUIRED');
+        expect(result.created).toHaveLength(0);
+        expect(result.emitted).toHaveLength(0);
+    },
+);
 
 const PATHS = [
     ['direct REST', directRest], ['group REST', groupRest],

@@ -43,7 +43,8 @@ exports.getMessages = async (req, res) => {
         // Verify the user is part of this friendship
         const friendship = await prisma.friendship.findUnique({
             where: { id: friendshipId },
-            select: { requesterId: true, addresseeId: true, status: true, disappearAfterSeconds: true }
+            select: { requesterId: true, addresseeId: true, status: true, disappearAfterSeconds: true, encryptionRequired: true,
+                encryptionConsent: { select: { requesterApproved: true, addresseeApproved: true } } }
         });
 
         if (!friendship) {
@@ -102,6 +103,12 @@ exports.getMessages = async (req, res) => {
         return res.status(200).json({
             success: true,
             messages: chronological,
+            encryptionRequired: friendship.encryptionRequired === true,
+            // The first person to approve should not resume plaintext on a
+            // cold start while the other device is still being confirmed.
+            encryptionPending: !friendship.encryptionRequired && (friendship.requesterId === userId
+                ? friendship.encryptionConsent?.requesterApproved === true
+                : friendship.encryptionConsent?.addresseeApproved === true),
             ...(records ? { view: 'transactions' } : {}),
             friend: friend || null,
             disappearAfterSeconds: friendship.disappearAfterSeconds ?? null,
@@ -195,7 +202,7 @@ exports.sendMessage = async (req, res) => {
         // Verify friendship exists and user is a participant
         const friendship = await prisma.friendship.findUnique({
             where: { id: friendshipId },
-            select: { requesterId: true, addresseeId: true, status: true, disappearAfterSeconds: true }
+            select: { requesterId: true, addresseeId: true, status: true, disappearAfterSeconds: true, encryptionRequired: true }
         });
 
         if (!friendship) {
@@ -213,6 +220,10 @@ exports.sendMessage = async (req, res) => {
         const receiverId = friendship.requesterId === userId
             ? friendship.addresseeId
             : friendship.requesterId;
+
+        if (friendship.encryptionRequired) {
+            return res.status(409).json({ success: false, code: 'E2EE_REQUIRED', message: 'Use a verified device to send private messages.' });
+        }
 
         // A repeated send gets the first message and goes no further.
         const answerRepeat = async (stored) => {
@@ -465,13 +476,18 @@ exports.editMessage = async (req, res) => {
         const { newContent } = req.body;
         const userId = req.user.id;
 
-        const msg = await prisma.directMessage.findUnique({ where: { id } });
+        const msg = await prisma.directMessage.findUnique({
+            where: { id }, include: { friendship: { select: { encryptionRequired: true } } },
+        });
         if (!msg || msg.senderId !== userId) return res.status(403).json({ error: 'Unauthorized' });
 
         if (msg.deletedAt || (msg.expiresAt && new Date(msg.expiresAt) <= new Date())) {
             return res.status(409).json({ error: 'This message is no longer available.' });
         }
         if (typeof newContent !== 'string' || !newContent.trim()) return res.status(400).json({ error: 'Enter a message.' });
+        if (msg.friendship?.encryptionRequired) {
+            return res.status(409).json({ success: false, code: 'E2EE_REQUIRED', message: 'Private conversations cannot be edited here.' });
+        }
         // 15 minute limit
         const age = Date.now() - new Date(msg.createdAt).getTime();
         if (age > 15 * 60 * 1000) return res.status(400).json({ error: 'Time limit exceeded' });

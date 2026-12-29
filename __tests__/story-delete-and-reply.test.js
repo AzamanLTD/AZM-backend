@@ -237,6 +237,15 @@ describe('who has seen a story', () => {
 });
 
 describe('replying to a person\'s story', () => {
+    test('a private chat cannot receive a cleartext story reply or reaction', async () => {
+        db.tables.friendship.find(f => f.id === 'f-kojo').encryptionRequired = true;
+        for (const body of [{ text: 'Private' }, { reaction: REACTIONS[0] }]) {
+            const res = await reply(KOJO, 10, body);
+            expect([res.status, res.body.code]).toEqual([409, 'E2EE_REQUIRED']);
+        }
+        expect([db.tables.directMessage.length, emitted.length, sendPushNotification.mock.calls.length]).toEqual([0, 0, 0]);
+    });
+
     test('a reply is a message in their chat, delivered once, with the picture', async () => {
         const res = await reply(KOJO, 10, { text: '  Beautiful  ' });
         expect(res.status).toBe(201);

@@ -39,6 +39,7 @@ function fakePrisma({ counts = {}, broken = [] } = {}) {
         $queryRaw: (strings) => () => {
             const sql = strings.join('?');
             if (broken.includes('database')) throw new Error('down');
+            if (broken.includes('size') && /pg_database_size/.test(sql)) throw new Error('statement timeout');
             return /pg_database_size/.test(sql) ? [{ size: 73400320, connections: 4, allowed: 100 }] : [{ one: 1 }];
         },
         $queryRawUnsafe: async (sql) => {
@@ -102,6 +103,19 @@ describe('GET /system-health/overview', () => {
         await get(serve(prisma), '/overview', 2);
         expect(prisma.calls.filter((call) => call.sql).every((call) => /^SET LOCAL statement_timeout = \d+$/.test(call.sql))).toBe(true);
         expect(prisma.calls.filter((call) => call.sql).length).toBeGreaterThanOrEqual(8);
+    });
+
+    test('the shared size sample has a bounded budget and can fail independently', async () => {
+        const prisma = fakePrisma({ broken: ['size'] });
+        const { body } = await get(serve(prisma), '/overview', 2);
+        expect(body.data.database).toMatchObject({
+            reachable: true, details: { value: null, reason: 'The database did not say.' },
+        });
+        expect(body.data.activity.value.items.every(item => item.reason === null)).toBe(true);
+        expect(body.data.queue.reason).toBeNull();
+        const limits = prisma.calls.filter(call => call.sql).map(call => call.sql);
+        expect(limits.filter(s => s === 'SET LOCAL statement_timeout = 3000')).toHaveLength(2);
+        expect(limits.filter(s => s === 'SET LOCAL statement_timeout = 1500')).toHaveLength(limits.length - 2);
     });
 
     test('request figures say why they are missing instead of showing zero', async () => {
