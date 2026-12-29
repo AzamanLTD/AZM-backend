@@ -57,6 +57,7 @@ const handover = operation => handle(operation, async (req, res, db) => {
         return res.status(403).json({ success: false, code: 'WORKPLACE_REQUIRED', message: 'Select your workplace.' });
     }
     const result = await require('../services/floorHandover')[operation](db, business, req.user.id, {
+        canAssign: floor.canAssign(req.resolvedPermissions || []),
         tabId: req.body?.tabId, toUserId: req.body?.toUserId, id: req.params.id, decision: req.body?.decision,
     });
     res.json({ success: true, ...result });

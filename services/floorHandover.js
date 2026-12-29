@@ -36,10 +36,35 @@ function current(h, tab, staff, now) {
         shift(staff, h.toUserId, tab.locationId, h.toShiftId);
 }
 
-async function list(db, businessProfileId, userId) {
+// The manager sees only unresolved tables, without either party's
+// explanation or contact details. The latest offer supersedes earlier ones.
+async function unresolved(tx, businessProfileId, staff, now) {
+    const tabs = await tx.dineInTab.findMany({
+        where: { businessProfileId, status: open, waiterUserId: { not: null } }, select: columns,
+    });
+    if (!tabs.length) return [];
+    const latest = await tx.floorHandover.findMany({
+        where: { businessProfileId, tabId: { in: tabs.map(t => t.id) } },
+        distinct: ['tabId'], orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    });
+    const byId = new Map(tabs.map(t => [t.id, t]));
+    const alerts = [];
+    for (const h of latest) {
+        const t = byId.get(h.tabId);
+        if (!t || t.locationId !== h.locationId || t.waiterUserId !== h.fromUserId ||
+            t.waiterAssignedAt?.getTime() !== h.assignedAt?.getTime()) continue;
+        if (h.status === 'DECLINED' || (h.status === 'PENDING' && !current(h, t, staff, now))) {
+            alerts.push({ tabId: t.id, waiterUserId: t.waiterUserId });
+        }
+    }
+    return alerts;
+}
+
+async function list(db, businessProfileId, userId, { canAssign = false } = {}) {
     return run(db, async (tx, now) => {
         const staff = await staffOnDuty(tx, businessProfileId, now);
-        if (!staff.some(s => s.userId === userId)) return { offers: [], eligible: [] };
+        const review = canAssign ? await unresolved(tx, businessProfileId, staff, now) : [];
+        if (!staff.some(s => s.userId === userId)) return { offers: [], eligible: [], review };
         const pending = await tx.floorHandover.findMany({ where: {
             businessProfileId, status: 'PENDING', expiresAt: { gt: now },
             OR: [{ fromUserId: userId }, { toUserId: userId }],
@@ -65,7 +90,7 @@ async function list(db, businessProfileId, userId) {
                 .map(s => peer(s.userId));
             if (peers.length) eligible.push({ tabId: t.id, peers });
         }
-        return { offers, eligible };
+        return { offers, eligible, review };
     });
 }
 

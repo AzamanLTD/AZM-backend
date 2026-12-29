@@ -119,3 +119,24 @@ test('a lost assignment race aborts before broadcasting', async () => {
 test('missing schema remains unavailable', async () => {
     await expect(list({}, 'eat', 1)).rejects.toMatchObject({ statusCode: 503 });
 });
+
+test.each(['expiry', 'decline', 'clock-out'])('manager sees %s only while the old assignment is current', async cause => {
+    const f = fixture();
+    await f.send();
+    if (cause === 'expiry') f.row().expiresAt = new Date(0);
+    if (cause === 'decline') await f.act('DECLINE');
+    if (cause === 'clock-out') f.shifts.splice(0, 1);
+    const manager = () => list(f.db, 'eat', 8, { canAssign: true });
+    expect((await list(f.db, 'eat', 8)).review).toEqual([]);
+    expect((await manager()).review).toEqual([{ tabId: 't', waiterUserId: 1 }]);
+    f.tab.waiterAssignedAt = new Date(3000);
+    expect((await manager()).review).toEqual([]);
+});
+test('active and cancelled offers do not need manager intervention', async () => {
+    const f = fixture();
+    await f.send();
+    const manager = () => list(f.db, 'eat', 8, { canAssign: true });
+    expect((await manager()).review).toEqual([]);
+    await f.act('CANCEL', 1);
+    expect((await manager()).review).toEqual([]);
+});
