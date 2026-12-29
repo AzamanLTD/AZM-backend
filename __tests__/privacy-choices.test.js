@@ -196,6 +196,17 @@ describe('read marks', () => {
     const chat = { params: { friendshipId: 'f-kojo' } };
     const own = async (w) => (await call(dms.getMessages, w, chat)).body.messages.find((m) => m.id === 'mine');
 
+    test('only the approving person sees a pending private chat after reopening', async () => {
+        const w = world();
+        await w.db.friendEncryptionConsent.create({ data: {
+            friendshipId: 'f-kojo', requesterEnrollment: 'dev1', addresseeEnrollment: 'dev2',
+            requesterApproved: true, addresseeApproved: false,
+        } });
+        const read = async (user) => (await call(dms.getMessages, w, { ...chat, user })).body;
+        expect(await read(KOJO)).toMatchObject({ encryptionPending: true, encryptionRequired: false });
+        expect(await read(AMA)).toMatchObject({ encryptionPending: false, encryptionRequired: false });
+    });
+
     function socketOf(Service, w) {
         const handlers = {};
         new Service(w.io, w.db).registerHandlers({
