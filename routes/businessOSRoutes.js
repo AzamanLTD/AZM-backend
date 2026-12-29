@@ -1145,10 +1145,22 @@ router.get('/hotel/housekeeping', requirePermission('hotel.housekeeping.manage')
     res.json({ success: true, board });
 }));
 
-router.post('/hotel/housekeeping/:id/assign', requirePermission('hotel.housekeeping.manage'), wrap(async (req, res) => {
+async function housekeepingTaskOutlet(req) {
+    const task = await getPrisma(req).hotelHousekeepingTask.findFirst({
+        where: { id: req.params.id, businessProfileId: req.businessProfileId },
+        select: { room: { select: { locationId: true } } },
+    });
+    return task?.room?.locationId ?? null;
+}
+
+router.post('/hotel/housekeeping/:id/assign', requirePermission('hotel.housekeeping.manage', {
+    outlet: housekeepingTaskOutlet, useAssignedRights: true,
+}), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const task = await svc.hotelOpsService.assignHousekeepingTask(req.params.id, req.body.employeeId, bpId);
+    const task = await svc.hotelOpsService.assignHousekeepingTask(req.params.id, req.body?.employeeId, bpId, {
+        actorId: req.user.id, locationId: req.access?.outletId, admin: req.businessContext?.isAdminImpersonation === true,
+    });
     res.json({ success: true, task });
 }));
 

@@ -8,7 +8,7 @@
 // housekeeping-completion-frees-room.test.js for the contract.
 // =============================================================================
 
-const { seedBusiness } = require('./helpers/factories');
+const { seedBusiness, seedUser } = require('./helpers/factories');
 
 const url = process.env.TEST_DATABASE_URL;
 const run = url ? describe : describe.skip;
@@ -45,6 +45,38 @@ run('a failed inspection and the room it cleaned (PostgreSQL)', () => {
         });
         return { ...ctx, input, staff: require('../services/hotelStaffService') };
     }
+
+    test('assignment requires active housekeeping access for the room, not inspection or a different outlet', async () => {
+        const { room, biz, svc, task } = await assignedClean();
+        const location = label => prisma.businessLocation.create({
+            data: { businessProfileId: biz.id, label, address: 'Accra', latitude: 5.56, longitude: -0.18 },
+        });
+        const local = await location('Local');
+        const other = await location('Other');
+        await prisma.hotelRoom.update({ where: { id: room.id }, data: { locationId: local.id } });
+        const user = await seedUser(prisma);
+        const worker = await prisma.businessEmployee.create({
+            data: { businessProfileId: biz.id, userId: user.id, role: 'HOUSEKEEPER', permissions: ['hotel.housekeeping.inspect'] },
+        });
+        const asOwner = { actorId: biz.userId, locationId: local.id };
+        const assign = (access = asOwner) => svc.assignHousekeepingTask(task.id, worker.id, biz.id, access);
+        await expect(assign()).rejects.toMatchObject({ code: 'HOUSEKEEPER_NOT_AT_OUTLET' });
+        const role = await prisma.businessRole.create({
+            data: { businessProfileId: biz.id, key: 'ROOM_CLEANER', label: 'Rooms', permissions: ['hotel.housekeeping.manage'] },
+        });
+        const grant = await prisma.employeeRoleAssignment.create({
+            data: { businessProfileId: biz.id, roleId: role.id, employeeId: worker.id, locationId: other.id },
+        });
+        await expect(assign()).rejects.toMatchObject({ code: 'HOUSEKEEPER_NOT_AT_OUTLET' });
+        await expect(assign({ actorId: user.id, locationId: local.id })).rejects.toMatchObject({ code: 'OUTLET_FORBIDDEN' });
+        await prisma.employeeRoleAssignment.update({ where: { id: grant.id }, data: { locationId: local.id } });
+        await expect(assign({ ...asOwner, locationId: other.id })).rejects.toMatchObject({ code: 'HOUSEKEEPING_CHANGED' });
+        await prisma.businessEmployee.update({ where: { id: worker.id }, data: { status: 'SUSPENDED' } });
+        await expect(assign()).rejects.toMatchObject({ code: 'EMPLOYEE_NOT_FOUND' });
+        expect((await prisma.hotelHousekeepingTask.findUnique({ where: { id: task.id } })).userId).toBe(biz.userId);
+        await prisma.businessEmployee.update({ where: { id: worker.id }, data: { status: 'ACTIVE' } });
+        expect(await assign()).toMatchObject({ employeeId: worker.id, userId: user.id, status: 'IN_PROGRESS' });
+    });
 
     // Look through a second connection at the precise instant after changing
     // the task and before applying availability. No sleep or scheduling race.

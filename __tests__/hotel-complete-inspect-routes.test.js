@@ -80,8 +80,35 @@ function hotel(taskOver = {}, roomOver = {}) {
         global.__HCI_USER__ = { id, username: 'worker', role: 'USER' };
         return request(app).patch('/api/business-os/hotel/housekeeping/t1/checklist').send(body);
     };
-    return { prisma, room, task, tick, complete: post('complete'), inspect: post('inspect') };
+    return { prisma, room, task, tick, complete: post('complete'), inspect: post('inspect'), assign: post('assign') };
 }
+
+test('a late assignment cannot reopen a completed or inspected clean', async () => {
+    const h = hotel();
+    const assign = () => h.assign(INSPECTOR, { employeeId: 'emp-yaw' });
+    await h.complete(EFUA, {}).expect(200);
+    expect((await assign()).body.code).toBe('HOUSEKEEPING_CHANGED');
+    await h.inspect(INSPECTOR, { passed: true }).expect(200);
+    await assign().expect(409);
+    expect(h.task).toMatchObject({ status: 'INSPECTED', userId: EFUA, employeeId: 'emp-efua', inspectionPassed: true });
+    expect(h.room.status).toBe('AVAILABLE');
+});
+
+test('a failed clean can be reassigned without losing the inspection reason or restarting it on retry', async () => {
+    const h = hotel({ status: 'COMPLETED', completedAt: DONE_AT });
+    await h.inspect(INSPECTOR, { passed: false, notes: 'Change the sheets' }).expect(200);
+    const assign = () => h.assign(INSPECTOR, { employeeId: 'emp-yaw' });
+    await assign().expect(200);
+    const startedAt = h.task.startedAt;
+    await assign().expect(200);
+    expect(h.task).toMatchObject({
+        status: 'IN_PROGRESS', userId: YAW, employeeId: 'emp-yaw', inspectionPassed: false,
+        inspectionNote: 'Change the sheets', startedAt,
+    });
+    expect(h.prisma.hotelHousekeepingTask.updateMany).toHaveBeenCalledTimes(2);
+    await h.complete(EFUA, {}).expect(409);
+    await h.complete(YAW, {}).expect(200);
+});
 
 test('only the assignee may finish by checklist, and only once', async () => {
     const { tick, task } = hotel({ checklistItems: [{ task: 'Beds', done: false }] });

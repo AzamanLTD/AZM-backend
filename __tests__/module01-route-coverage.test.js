@@ -103,6 +103,9 @@ function guardOf(method, path, segment, args) {
     if (method === 'post' && path === '/restaurant/kitchen/release') {
         return /^,\s*requirePermission\(('restaurant\.kitchen\.manage'),\s*\{\s*outlet:\s*'body:locationId',\s*useAssignedRights:\s*true,?\s*\}\),/.exec(args);
     }
+    if (method === 'post' && path === '/hotel/housekeeping/:id/assign') {
+        return /^,\s*requirePermission\(('hotel\.housekeeping\.manage'),\s*\{\s*outlet:\s*housekeepingTaskOutlet,\s*useAssignedRights:\s*true,?\s*\}\),/.exec(args);
+    }
     if (ticketWrites.has(method + ' ' + path)) {
         return /^,\s*requirePermission\(('restaurant\.kitchen\.manage'),\s*\{\s*outlet:\s*kitchenTicketOutlet,\s*useAssignedRights:\s*true,?\s*\}\),/.exec(args);
     }
@@ -231,6 +234,21 @@ describe('r26/P1 — route-coverage inventory (businessOSRoutes.js)', () => {
         ]);
         for (const changed of transfers(src.replaceAll('stockTransfers.entryOutlet', "'business'"))) {
             expect(classify(changed).valid).toBe(false);
+        }
+    });
+
+    test('an assignment requires management rights at the actual room', () => {
+        const path = '/hotel/housekeeping/:id/assign';
+        const read = source => buildInventory(source).find(r => r.path === path && r.method === 'POST');
+        expect(read(fs.readFileSync(ROUTES_FILE, 'utf8')).permission).toEqual(['hotel.housekeeping.manage']);
+        for (const guard of [
+            "requirePermission('hotel.housekeeping.manage')",
+            "requirePermission('hotel.housekeeping.manage', { outlet: 'body:locationId', useAssignedRights: true })",
+            "requirePermission('hotel.housekeeping.manage', { outlet: housekeepingTaskOutlet, useAssignedRights: false })",
+            "requirePermission('hotel.housekeeping.inspect', { outlet: housekeepingTaskOutlet, useAssignedRights: true })",
+        ]) {
+            const changed = "router.post('/hotel/housekeeping/:id/assign', " + guard + ", wrap(handler));";
+            expect(classify(read(changed)).valid).toBe(false);
         }
     });
 
