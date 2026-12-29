@@ -124,6 +124,10 @@ class FriendSocketService {
         // immediate optimistic updates.
         socket.on('send_friend_message', async (data) => {
             data = data || {};
+            // Encrypted delivery requires the dedicated acknowledgement and device checks.
+            if (Object.hasOwn(data, 'e2ee')) {
+                return socket.emit('friend_message_error', { reason: 'ENCRYPTED_RELAY_REQUIRED', tempId: data.tempId });
+            }
             try {
                 const { friendshipId, content, messageType, tempId, disappearAfterSeconds } = data;
                 const senderId = authedId;
@@ -253,6 +257,10 @@ class FriendSocketService {
         // ── 3.5 SEND FRIEND MESSAGE V2 (Premium) ───────────────────────────
         socket.on('send_friend_message_v2', async (data) => {
             data = data || {};
+            // Encrypted delivery requires the dedicated acknowledgement and device checks.
+            if (Object.hasOwn(data, 'e2ee')) {
+                return socket.emit('message_error', { reason: 'ENCRYPTED_RELAY_REQUIRED', localId: data.localId });
+            }
             try {
                 const {
                     friendshipId, content, type, messageType, localId,
