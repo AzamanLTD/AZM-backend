@@ -60,6 +60,36 @@ describe('the waiter\'s buzz', () => {
     });
     afterAll(() => live.setLiveIO(null));
 
+    test('estimate invalidation checks duty, branch and the exact committed ticket without sending a push', async () => {
+        const target = { id: 'k1', businessProfileId: 'eat', locationId: 'north', updatedAt: new Date() };
+        const findFirst = jest.fn(async () => ({ dineInTab: { waiterUserId: 42 } }));
+        const notify = (changes = {}) => buzz.estimateChanged({ ...db, kitchenOrder: { findFirst } }, { ...target, ...changes });
+        db.shift.findMany.mockResolvedValueOnce([]);
+        await notify();
+        await notify({ locationId: 'south' });
+        expect(findFirst).not.toHaveBeenCalled();
+        findFirst.mockResolvedValueOnce(null);
+        await notify();
+        expect(io.sent).toEqual([]);
+        await notify();
+        expect(findFirst).toHaveBeenLastCalledWith({
+            where: {
+                ...target, status: { in: ['NEW', 'PREPARING'] }, prepTimeMinutes: { gt: 0 },
+                dineInTab: { is: {
+                    businessProfileId: 'eat', locationId: 'north', status: 'OPEN', waiterUserId: { in: [42] },
+                } },
+            },
+            select: { dineInTab: { select: { waiterUserId: true } } },
+        });
+        expect(io.sent).toEqual([{
+            rooms: ['user_42'], event: 'waiter_estimate_changed', payload: { businessProfileId: 'eat' },
+        }]);
+        expect(sendPushNotification).not.toHaveBeenCalled();
+        findFirst.mockRejectedValueOnce(new Error('offline'));
+        await expect(notify()).resolves.toBeUndefined();
+        expect(io.sent).toHaveLength(1);
+    });
+
     test('neither socket nor push reaches a waiter off duty or on another floor', async () => {
         db.shift.findMany.mockResolvedValueOnce([]);
         await buzz.buzzWaiters(db, [ticket()]);
@@ -73,7 +103,7 @@ describe('the waiter\'s buzz', () => {
         await buzz.buzzWaiters(db, [ticket()]);
         expect(io.sent).toHaveLength(1);
         expect(io.sent[0]).toMatchObject({ rooms: ['user_42'], event: 'waiter_pass_ready' });
-        expect(io.sent[0].payload).toMatchObject({ tabId: 'tab1', tableLabel: 'T4', text: 'T4: Jollof x2 ready', lines: [{ itemId: 'i1', name: 'Jollof', quantity: 2 }] });
+        expect(io.sent[0].payload).toMatchObject({ businessProfileId: 'eat', tabId: 'tab1', tableLabel: 'T4', text: 'T4: Jollof x2 ready', lines: [{ itemId: 'i1', name: 'Jollof', quantity: 2 }] });
         expect(sendPushNotification).toHaveBeenCalledTimes(1);
         expect(sendPushNotification).toHaveBeenCalledWith('tok', 'Ready on the pass', 'T4: Jollof x2 ready', { type: 'WAITER_PASS_READY', tabId: 'tab1', orderId: 'k1' });
     });
