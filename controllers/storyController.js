@@ -296,7 +296,9 @@ const entryHandler = operation => async (req, res) => {
         return res.json({ success: true, ...result });
     } catch (error) {
         if (error instanceof StoryError) {
-            return res.status(error.status).json({ success: false, code: error.code, message: error.message });
+            const detail = error.code === 'EVENT_PERMISSION'
+                ? { requiredPermission: require('../services/access/stayEventAccess').RIGHT } : {};
+            return res.status(error.status).json({ success: false, code: error.code, message: error.message, ...detail });
         }
         logger.error({ code: error.code }, '[stories] event attendance unavailable');
         return res.status(500).json({ success: false, message: 'Could not confirm event attendance.' });

@@ -113,7 +113,7 @@ const testingOwnerId = async (prisma, req, businessProfileId = null) => {
 
 const ADMIN_LOOK_ONLY = 'An admin can view this business but not change it. Nothing was changed.';
 
-const resolveBusinessActor = async (prisma, who, { anyOf = [], includeFuelBoard = false } = {}) => {
+const resolveBusinessActor = async (prisma, who, { anyOf = [], forStaffProfile = false } = {}) => {
     const { user, scope, method, path, requestedBusinessId } = callerOf(who);
     if (!user || !user.id) return null;
     if (scope && scope.businessProfileId && String(user.role || '').toUpperCase() === 'ADMIN') {
@@ -123,16 +123,19 @@ const resolveBusinessActor = async (prisma, who, { anyOf = [], includeFuelBoard 
     if (!context || !context.businessProfileId) return null;
     const business = await prisma.businessProfile.findUnique({
         where: { id: context.businessProfileId },
-        select: { id: true, userId: true, ...(includeFuelBoard ? { category: true } : {}) },
+        select: { id: true, userId: true, ...(forStaffProfile ? { category: true } : {}) },
     });
     if (!business) return null;
     const isOwner = business.userId === user.id;
     let permissions = isOwner ? ['*'] : await resolvePermissions(prisma, user.id, business.id);
-    // Only the staff profile uses this projection. A station assignment may
-    // be the worker's only right, so resolve it before the empty-rights check.
-    if (includeFuelBoard && !isOwner && business.category === 'FUEL') {
+    // A station assignment may be the worker's only right. A door grant
+    // can be limited to one outlet. Reflect both on the staff profile.
+    if (forStaffProfile && !isOwner && business.category === 'FUEL') {
         const { withFuelBoardAccess } = require('./access/fuelBoardAccess');
         permissions = await withFuelBoardAccess(prisma, { userId: user.id, businessProfileId: business.id, permissions });
+    } else if (forStaffProfile && !isOwner && business.category === 'HOSPITALITY') {
+        const { withStayEventAccess } = require('./access/stayEventAccess');
+        permissions = await withStayEventAccess(prisma, { userId: user.id, businessProfileId: business.id, permissions });
     }
     if (!isOwner && (!permissions || permissions.length === 0)) return null;
     if (anyOf.length && !has(permissions, anyOf)) return null;

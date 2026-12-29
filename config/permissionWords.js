@@ -109,6 +109,7 @@ const RIGHTS = Object.freeze({
     'hotel.rooms.manage': right('ROOMS', 'Manage rooms', 'Add and change rooms.'),
     'hotel.rates.manage': right('ROOMS', 'Set room prices', 'Set the price of rooms for each day.'),
     'hotel.front_desk.manage': right('ROOMS', 'Work the front desk', 'Check guests in and out.'),
+    'hotel.events.admit': right('ROOMS', 'Admit event guests', 'Scan passes and see attendance counts for events at this hotel.'),
     'hotel.housekeeping.manage': right('ROOMS', 'Clean rooms', 'Take cleaning tasks and finish them.'),
     'hotel.housekeeping.inspect': right('ROOMS', 'Check cleaned rooms', 'Look over a cleaned room and pass it.'),
     'hotel.guests.view': right('ROOMS', 'See guests', 'See who is staying.'),

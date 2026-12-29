@@ -38,3 +38,26 @@ The schema change is `20270105190000_stay_event_likes`. Existing tables
 need no backfill. The user export includes the member's own liked story IDs
 and timestamps. Erasing an account removes its likes and deleting a poster
 cascades to its votes. Public read paths expose no list of voters.
+
+## Event door access
+
+Before the first shift with the updated server, the hotel owner should grant
+**Admit event guests** (`hotel.events.admit`) to each employee responsible for
+the door, including existing publishers who also check passes. No staff role
+receives this right by default. An owner or existing full-access employee can
+continue to work the door. An employee with role assignments needs this right
+in the stored staff permissions and across the whole hotel in the active
+assignments. Event posters have no outlet identifier. A grant limited to one
+outlet cannot open the hotel-wide report.
+
+Both `GET /api/stories/events/attendance` and `POST /api/stories/:id/admit`
+require the chosen hotel in `x-azaman-business` and the matching
+`businessProfileId` in the query or body. On a 403 `EVENT_PERMISSION` with
+`requiredPermission` set to `hotel.events.admit`, clear attendance information
+and refresh workplace access. The report contains counts only. A scan
+confirms entry only after a successful response. No admission code belongs in
+logs. Administrator impersonation cannot operate the door.
+
+Guest RSVPs and pass generation are unchanged. Staff still need
+`marketing.publish` to publish or reschedule an event. The door right grants
+neither operation.

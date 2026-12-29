@@ -3,7 +3,7 @@
 const { createHash, randomBytes } = require('node:crypto');
 const { storyIdOf, StoryError } = require('./storyError');
 const { utc } = require('./stayEventDates');
-const { authorised } = require('./stayEventSchedule');
+const { authoriseDoor } = require('./access/stayEventAccess');
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const venue = { category: 'HOSPITALITY', isSuspended: false };
@@ -67,8 +67,9 @@ async function admit(db, req) {
     const { pass, businessProfileId } = req.body || {};
     if (typeof pass !== 'string' || !/^AZEVENT1\.[A-Za-z0-9_-]{43}$/.test(pass)) throw expired();
     return db.$transaction(async tx => {
-        await authorised(tx, req, businessProfileId);
+        const checkAt = await authoriseDoor(tx, req, businessProfileId, { write: true });
         const { storyId, now, identity } = await current(tx, req);
+        checkAt?.(now);
         // The unique digest identifies one RSVP. No attendee ID is accepted
         // from the scanner or returned to the operator.
         const result = await tx.stayEventRsvp.updateMany({
@@ -128,10 +129,7 @@ async function expire(db, batch, over) {
 async function report(db, req) {
     const { businessProfileId } = req.query;
     return db.$transaction(async tx => {
-        await authorised(tx, req, businessProfileId);
-        if (!await tx.businessProfile.findFirst({ where: { id: businessProfileId, ...venue }, select: { id: true } })) {
-            throw new StoryError(403, 'EVENT_PERMISSION', 'Choose an active hotel.');
-        }
+        await authoriseDoor(tx, req, businessProfileId);
         const now = new Date();
         const rows = await tx.story.findMany({
             where: {
