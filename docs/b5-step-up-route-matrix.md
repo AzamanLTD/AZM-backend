@@ -10,7 +10,7 @@ every mutation route (POST/PUT/PATCH/DELETE) in `routes/*.js` whose path
 matches a money term, plus an explicit list of value-moving routes whose paths
 carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 
-**Measured population: 174 in-scope routes.**
+**Measured population: 177 in-scope routes.**
 
 | class | count | meaning |
 |---|---|---|
@@ -19,7 +19,7 @@ carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 | CUSTOMER_EXEMPT | 3 | moves value; step-up not required, economic reason recorded |
 | BUSINESS | 17 | KYB-scoped business operator on their own business |
 | OPERATOR | 21 | admin/operator action — separate operator authorisation, never customer step-up |
-| NON_VALUE | 88 | matches a money term, moves no value |
+| NON_VALUE | 91 | matches a money term, moves no value |
 | WEBHOOK | 4 | provider callback; never customer-gated |
 
 `whenStepUpEnforced(...)` is a no-op unless `STEP_UP_ENFORCEMENT=on`.
@@ -148,7 +148,7 @@ separate operator authorisation.
 | `admin POST /withdrawals/:id/reject` | operator/admin action — needs separate operator authorisation, never customer step-up |
 | `admin POST /withdrawals/:id/resolve-review` | operator/admin action — needs separate operator authorisation, never customer step-up |
 
-## 6. Non-value matches (88)
+## 6. Non-value matches (91)
 
 | route | reason |
 |---|---|
@@ -158,6 +158,7 @@ separate operator authorisation.
 | `azm POST /spend/card-skin/equip` | equips an owned cosmetic; no balance change |
 | `bills POST /saved-accounts` | saves a bill account record; no funds move |
 | `businessDirectMessage POST /send` | does not move value |
+| `businessOSFuel POST /fuel/stations/:locationId/requests/:id/acknowledge` | station staff acknowledge a message without taking payment or enabling a dispenser |
 | `businessOSPos POST /pos/orders/:orderId/undo` | records that a cash sale at the till was taken back by staff who may give refunds; the cash changes hands in the shop, no balance changes |
 | `businessOSRide POST /transit/parcel-requests/:id/decline` | cargo managers decline a pending request before intake without issuing a waybill, charging the sender or moving funds |
 | `businessOS PATCH /catalog/sections/reorder` | does not move value |
@@ -184,6 +185,8 @@ separate operator authorisation.
 | `businessOSSpending POST /finance/spending` | writes a line in the business's own books about money already spent elsewhere; nothing is paid |
 | `businessOSSpending DELETE /finance/spending/:id` | writes the opposite line for an expense written by hand; nothing is paid back |
 | `businessOSSpending POST /finance/spending/:id/photo` | keeps a private photo beside an expense |
+| `business POST /fuel-requests` | a driver sends a desired volume budget to the station without paying or placing an order |
+| `business POST /fuel-requests/:id/cancel` | the driver withdraws a message, no charge or refund |
 | `business POST /invoices/:invoiceId/mark-paid` | records a payment the shop took itself; no balance change |
 | `business POST /invoices/:invoiceId/send` | does not move value |
 | `business POST /invoices/:invoiceId/undo-paid` | takes back that record; no balance change |

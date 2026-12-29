@@ -1056,8 +1056,8 @@ model User {
   contentHidden       ContentHide[] @relation("ContentHideTargetUser")
   contentIHid         ContentHide[] @relation("ContentHideHiddenBy")
   contentIPutBack     ContentHide[] @relation("ContentHidePutBackBy")
-  readingsOpened      FuelMeterReading[] @relation("MeterOpened")
-  readingsClosed      FuelMeterReading[] @relation("MeterClosed")
+  fuelRequests        FuelRequest[] @relation("FuelDriver")
+  fuelAcknowledged    FuelRequest[] @relation("FuelAttendant")
   fuelISaid           FuelBoardEntry[] @relation("FuelBoardSaidBy")
   fuelIPriced         FuelBoardEntry[] @relation("FuelBoardPricedBy")
   azamanTeamRoles      AzamanTeamRole[]       @relation("AzamanTeamRoleHolder")
@@ -3470,8 +3470,8 @@ model BusinessLocation {
   hoursExceptions BusinessLocationHoursException[]
   presenceBeacons  PresenceBeacon[]
   presenceSessions PresenceSession[]
+  fuelRequests     FuelRequest[]
   fuelBoard        FuelBoardEntry[]
-  meterReadings    FuelMeterReading[]
 
   // Outlets and permissions (13 Dec 2026): the outlet's vertical, and the
   // role assignments that are limited to this outlet. Additive, nullable.
@@ -7989,29 +7989,28 @@ model FuelBoardEntry {
   @@unique([locationId, grade])
 }
 
-/// Staff readings only. Opening board prices never determine sale receipts.
-model FuelMeterReading {
-  id             String   @id @default(uuid())
+/// A request for a staff response only. The amount never posts to a ledger.
+model FuelRequest {
+  id             String    @id @default(uuid())
   locationId     String
-  grade          String   @db.VarChar(12)
-  meter          String   @db.VarChar(24)
-  opening        Decimal  @db.Decimal(12, 3)
-  closing        Decimal? @db.Decimal(12, 3)
-  priceGhs       Decimal? @db.Decimal(8, 2)
-  openedAt       DateTime @default(now())
-  closedAt       DateTime?
-  openedById     Int?
-  closedById     Int?
-  openRequestId  String
-  closeRequestId String?
+  userId         Int
+  requestId      String    @db.Uuid
+  reference      String    @unique @db.VarChar(6)
+  grade          String    @db.VarChar(12)
+  amountGhs      Decimal   @db.Decimal(8, 2)
+  createdAt      DateTime  @default(now())
+  expiresAt      DateTime
+  cancelledAt    DateTime?
+  acknowledgedAt DateTime?
+  acknowledgedBy Int?
 
-  location BusinessLocation @relation(fields: [locationId], references: [id], onDelete: Restrict)
-  openedBy User? @relation("MeterOpened", fields: [openedById], references: [id], onDelete: SetNull)
-  closedBy User? @relation("MeterClosed", fields: [closedById], references: [id], onDelete: SetNull)
+  location BusinessLocation @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  driver User @relation("FuelDriver", fields: [userId], references: [id], onDelete: Cascade)
+  attendant User? @relation("FuelAttendant", fields: [acknowledgedBy], references: [id], onDelete: SetNull)
 
-  @@unique([locationId, openRequestId])
-  @@unique([locationId, closeRequestId])
-  @@index([locationId, grade, closedAt])
+  @@unique([userId, requestId])
+  @@index([userId, createdAt])
+  @@index([locationId, expiresAt])
 }
 
 model BusinessLocationHoursException {

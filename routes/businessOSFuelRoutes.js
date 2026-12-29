@@ -11,7 +11,7 @@
 'use strict';
 
 const logger = require('../src/config/logger');
-const meters = require('../services/businessOS/fuelMeterService');
+const requests = require('../services/businessOS/fuelRequests');
 const board = require('../services/businessOS/fuelBoardService');
 
 const { RIGHT } = require('../services/access/fuelBoardAccess');
@@ -32,21 +32,22 @@ module.exports = function register(router, requirePermission, getBusinessProfile
         }
     };
     const here = requirePermission(RIGHT, { outlet: 'param:locationId', useAssignedRights: true });
-    router.get('/fuel/stations', requirePermission(RIGHT, {
+    const accessible = requirePermission(RIGHT, {
         useAssignedRights: true,
         outlet: (req, scope) => {
             req.fuelStations = scope.outletsFor(RIGHT);
-            return req.fuelStations ? req.fuelStations[0] : null;
+            // A worker with no Fuel rights still has an assignment. Let the
+            // permission check reject that assignment instead of asking for an outlet.
+            return req.fuelStations ? (req.fuelStations[0] || scope.outletIds?.[0]) : null;
         },
-    }), route(async (prisma, { businessProfileId }, req) => ({
+    });
+    router.get('/fuel/requests', accessible, route(requests.queue));
+    router.post('/fuel/stations/:locationId/requests/:id/acknowledge', here, route(requests.acknowledge));
+    router.get('/fuel/stations', accessible, route(async (prisma, { businessProfileId }, req) => ({
         ...await board.listStations(prisma, { businessProfileId, only: req.fuelStations || null }),
         // Whether one price for all of them is theirs to set.
         everyStation: !req.fuelStations,
     })));
-    router.get('/fuel/stations/:locationId/grades/:grade/readings', here, route(meters.history));
-    router.post('/fuel/stations/:locationId/grades/:grade/readings', here, route(meters.open));
-    router.post('/fuel/stations/:locationId/grades/:grade/readings/:readingId/close', here, route((db, input, req) =>
-        meters.close(db, { ...input, readingId: req.params.readingId })));
     router.put('/fuel/stations/:locationId/grades/:grade', here, route(board.sayGrade));
     router.delete('/fuel/stations/:locationId/grades/:grade', here, route(board.dropGrade));
     router.post('/fuel/stations/:locationId/still-right', here, route(board.stillRight));

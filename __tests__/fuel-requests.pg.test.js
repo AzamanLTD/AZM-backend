@@ -1,0 +1,249 @@
+'use strict';
+
+// Exercise the actual routes and outlet grants. Only delivery of the notices
+// is replaced, so the tests can check exactly who would receive each one.
+jest.mock('../services/fuelRequestNotices', () => ({
+    ...jest.requireActual('../services/fuelRequestNotices'),
+    notifyStaff: jest.fn(async (_app, ids) => ids.length),
+    notifyCustomer: jest.fn(async () => true),
+}));
+
+const { randomUUID } = require('node:crypto');
+const { notifyStaff, notifyCustomer } = require('../services/fuelRequestNotices');
+const { rideWorld } = require('./helpers/ride');
+
+const run = process.env.TEST_DATABASE_URL ? describe : describe.skip;
+const root = '/api/business/fuel-requests';
+const right = 'fuel.board.manage';
+
+run('station amount requests (PostgreSQL)', () => {
+    const w = rideWorld();
+    let owner; let biz; let north; let south; let driver;
+
+    const station = label => w.db.businessLocation.create({
+        data: { businessProfileId: biz.id, label, address: 'Accra', latitude: 5.6, longitude: -0.1 },
+    });
+    const mark = (location, grade, isAvailable) => w.put(owner,
+        `/fuel/stations/${location.id}/grades/${grade}`, { isAvailable });
+    const terms = (extra = {}) => ({
+        businessProfileId: biz.id, locationId: north.id, requestId: randomUUID(),
+        grade: 'PETROL', amountGhs: '125.05', ...extra,
+    });
+    const ask = (body = terms(), person = driver) => w.post(person, root, body);
+    const cancel = (request, person = driver) => w.post(person, `${root}/${request.id}/cancel`, {});
+    const acknowledge = (request, person = owner, at = north) => w.post(person,
+        `/fuel/stations/${at.id}/requests/${request.id}/acknowledge`, {});
+    const saved = result => {
+        expect(result.status).toBe(200);
+        expect(result.body.success).toBe(true);
+        return result.body.request;
+    };
+    const current = async (person = driver) => saved(await w.get(person, `${root}/current`));
+    const queue = async (person = owner) => {
+        const result = await w.get(person, '/fuel/requests');
+        expect(result.status).toBe(200);
+        expect(result.body.success).toBe(true);
+        return result.body.requests;
+    };
+    const count = () => w.db.fuelRequest.count({ where: { userId: driver.id } });
+    const record = request => w.db.fuelRequest.findUniqueOrThrow({ where: { id: request.id } });
+    const board = () => w.db.fuelBoardEntry.findMany({ where: { locationId: north.id } });
+    const attendant = async location => {
+        const person = await w.staff(biz, []);
+        const role = await w.db.businessRole.create({
+            data: { businessProfileId: biz.id, key: `station-${person.id}`, label: 'Station', permissions: [right] },
+        });
+        const assignment = await w.db.employeeRoleAssignment.create({
+            data: { employeeId: person.employee.id, businessProfileId: biz.id, roleId: role.id, locationId: location.id },
+        });
+        return { person, assignment };
+    };
+
+    beforeAll(w.start, 120000);
+    afterAll(w.stop, 120000);
+    beforeEach(async () => {
+        notifyStaff.mockClear();
+        notifyCustomer.mockClear();
+        ({ owner, biz } = await w.company('Volta Fuel'));
+        await w.db.businessProfile.update({ where: { id: biz.id }, data: { category: 'FUEL', isPubliclyDiscoverable: true } });
+        north = await station('Spintex');
+        south = await station('Tema');
+        driver = await w.person();
+        expect((await mark(north, 'PETROL', true)).status).toBe(200);
+        expect((await mark(south, 'PETROL', true)).status).toBe(200);
+    });
+
+    test('a request needs no posted price and only the right station receives and acknowledges it', async () => {
+        const here = await attendant(north);
+        const elsewhere = await attendant(south);
+        const before = await board();
+        expect(before[0].priceGhs).toBeNull();
+        expect(await current()).toBeNull();
+        const request = saved(await ask());
+        expect(request).toMatchObject({
+            id: expect.any(String), businessProfileId: biz.id, locationId: north.id, station: north.label,
+            grade: 'PETROL', amountGhs: '125.05', reference: expect.stringMatching(/^[A-Z0-9]{6}$/),
+            status: 'PENDING', acknowledgedAt: null,
+        });
+        expect(new Date(request.createdAt).toISOString()).toBe(request.createdAt);
+        expect(new Date(request.expiresAt).toISOString()).toBe(request.expiresAt);
+        expect(Date.parse(request.expiresAt) - Date.parse(request.createdAt)).toBe(600000);
+        expect(await current()).toEqual(request);
+        expect(notifyStaff).toHaveBeenCalledTimes(1);
+        expect(notifyStaff.mock.calls[0][1]).toEqual([owner.id, here.person.id]);
+        expect(notifyStaff.mock.calls[0][2]).toBe(biz.id);
+        expect(notifyCustomer).not.toHaveBeenCalled();
+        expect(await queue(elsewhere.person)).toEqual([]);
+        const pending = await queue(here.person);
+        expect(pending).toEqual([request]);
+        expect(JSON.stringify(pending)).not.toMatch(/"userId"|"requestId"|"phoneNumber"|"acknowledgedBy"/);
+        expect((await acknowledge(request, elsewhere.person)).status).toBe(403);
+        expect((await acknowledge(request, owner, south)).status).toBe(404);
+        const accepted = saved(await acknowledge(request, here.person));
+        expect(accepted).toMatchObject({ ...request, status: 'ACKNOWLEDGED', acknowledgedAt: expect.any(String) });
+        expect(new Date(accepted.acknowledgedAt).toISOString()).toBe(accepted.acknowledgedAt);
+        expect(saved(await acknowledge(request, here.person))).toEqual(accepted);
+        expect((await acknowledge(request, owner)).status).toBe(409);
+        expect((await record(request)).acknowledgedBy).toBe(here.person.id);
+        expect(notifyCustomer).toHaveBeenCalledTimes(1);
+        expect(notifyCustomer.mock.calls[0][1]).toBe(driver.id);
+        expect(await current()).toEqual(accepted);
+        expect(await queue()).toEqual([]);
+        expect((await cancel(request)).status).toBe(409);
+        expect(await board()).toEqual(before);
+        expect(await w.db.transactionHistory.count({ where: { userId: driver.id } })).toBe(0);
+        const now = Date.now();
+        await w.db.fuelRequest.update({
+            where: { id: request.id },
+            data: { createdAt: new Date(now - 601000), acknowledgedAt: new Date(now - 60000), expiresAt: new Date(now - 1000) },
+        });
+        expect(await current()).toBeNull();
+    });
+
+    test('identical simultaneous submissions and later retries reuse one reference and one notification', async () => {
+        const body = terms();
+        const [first, second] = (await Promise.all([ask(body), ask(body)])).map(saved);
+        expect(first).toEqual(second);
+        expect(saved(await ask(body))).toEqual(first);
+        expect((await ask({ ...body, amountGhs: '125.06' })).status).toBe(409);
+        expect((await ask({ ...body, locationId: south.id })).status).toBe(409);
+        expect(await count()).toBe(1);
+        expect(notifyStaff).toHaveBeenCalledTimes(1);
+        expect(await queue()).toEqual([first]);
+    });
+
+    test('different stations competing for the same customer cannot both open a request', async () => {
+        const results = await Promise.all([ask(), ask(terms({ locationId: south.id }))]);
+        expect(results.map(result => result.status).sort()).toEqual([200, 409]);
+        const winner = saved(results.find(result => result.status === 200));
+        expect(await current()).toEqual(winner);
+        expect(await count()).toBe(1);
+        expect(notifyStaff).toHaveBeenCalledTimes(1);
+    });
+
+    test('another customer cannot read or cancel the request and cancellation frees the next request', async () => {
+        const other = await w.person();
+        const request = saved(await ask());
+        expect(await current(other)).toBeNull();
+        expect((await cancel(request, other)).status).toBe(404);
+        expect(await current()).toEqual(request);
+        expect(saved(await cancel(request))).toMatchObject({ id: request.id, status: 'CANCELLED' });
+        expect(await current()).toBeNull();
+        expect(await queue()).toEqual([]);
+        expect((await acknowledge(request)).status).toBe(409);
+        expect(notifyCustomer).not.toHaveBeenCalled();
+        const next = saved(await ask(terms({ amountGhs: '0.01' })));
+        expect(next.id).not.toBe(request.id);
+        expect(next.amountGhs).toBe('0.01');
+        expect(await current()).toEqual(next);
+    });
+
+    test('cancellation and acknowledgement race to exactly one terminal outcome', async () => {
+        const request = saved(await ask());
+        const results = await Promise.all([cancel(request), acknowledge(request)]);
+        expect(results.map(result => result.status).sort()).toEqual([200, 409]);
+        const winner = saved(results.find(result => result.status === 200));
+        const row = await record(request);
+        expect([row.cancelledAt, row.acknowledgedAt].filter(Boolean)).toHaveLength(1);
+        expect(winner.status).toBe(row.cancelledAt ? 'CANCELLED' : 'ACKNOWLEDGED');
+        expect(notifyCustomer).toHaveBeenCalledTimes(row.cancelledAt ? 0 : 1);
+        expect(await queue()).toEqual([]);
+    });
+
+    test('expiry removes a request from the station and permits another request without acknowledging it', async () => {
+        const request = saved(await ask());
+        const now = Date.now();
+        await w.db.fuelRequest.update({
+            where: { id: request.id },
+            data: { createdAt: new Date(now - 601000), expiresAt: new Date(now - 1000) },
+        });
+        expect(await current()).toBeNull();
+        expect(await queue()).toEqual([]);
+        expect((await acknowledge(request)).status).toBe(409);
+        expect((await cancel(request)).status).toBe(409);
+        expect(notifyCustomer).not.toHaveBeenCalled();
+        expect(saved(await ask()).id).not.toBe(request.id);
+    });
+
+    test('a revoked station grant and an unrelated job cannot read or acknowledge the queue', async () => {
+        const { person, assignment } = await attendant(north);
+        const unrelated = await w.staff(biz, ['orders.view']);
+        const request = saved(await ask());
+        expect(await queue(person)).toEqual([request]);
+        await w.db.employeeRoleAssignment.update({ where: { id: assignment.id }, data: { revokes: [right] } });
+        for (const denied of [person, unrelated]) {
+            expect((await w.get(denied, '/fuel/requests')).status).toBe(403);
+            expect((await acknowledge(request, denied)).status).toBe(403);
+        }
+        expect(notifyCustomer).not.toHaveBeenCalled();
+        expect(await queue()).toEqual([request]);
+    });
+
+    test('the requester cannot act as their own attendant or count as a recipient', async () => {
+        const alone = await ask(terms(), owner);
+        expect([alone.status, alone.body.code]).toEqual([409, 'NO_ATTENDANT']);
+        expect(notifyStaff).not.toHaveBeenCalled();
+        const { person } = await attendant(north);
+        const request = saved(await ask(terms(), owner));
+        expect(notifyStaff.mock.calls[0][1]).toEqual([person.id]);
+        expect(await queue(owner)).toEqual([]);
+        expect((await acknowledge(request, owner)).status).toBe(404);
+        expect(await queue(person)).toEqual([request]);
+    });
+
+    test('malformed amounts, grades and retry keys create neither a request nor a notice', async () => {
+        for (const amountGhs of [null, {}, 12.5, '0.00', '-1.00', '1e2', '1', '1.2', '1.234', '1000000.00']) {
+            expect((await ask(terms({ amountGhs }))).status).toBe(400);
+        }
+        expect((await ask(terms({ grade: 'WATER' }))).status).toBe(400);
+        expect((await ask(terms({ requestId: 'invalid' }))).status).toBe(400);
+        expect(await count()).toBe(0);
+        expect(notifyStaff).not.toHaveBeenCalled();
+    });
+
+    test('a fresh sold-out grade and an inactive or mismatched station cannot accept requests', async () => {
+        expect((await mark(north, 'PETROL', false)).status).toBe(200);
+        expect((await ask()).status).toBe(409);
+        expect((await ask(terms({ businessProfileId: randomUUID(), locationId: south.id }))).status).toBe(404);
+        await w.db.businessLocation.update({ where: { id: south.id }, data: { isActive: false } });
+        expect((await ask(terms({ locationId: south.id }))).status).toBe(404);
+        expect(await count()).toBe(0);
+        expect(notifyStaff).not.toHaveBeenCalled();
+    });
+
+    test('every accepted fuel grade preserves the exact upper amount boundary', async () => {
+        for (const grade of ['PETROL', 'PREMIUM', 'DIESEL', 'LPG']) {
+            expect((await mark(north, grade, true)).status).toBe(200);
+            const request = saved(await ask(terms({ grade, amountGhs: '999999.99' })));
+            expect(request).toMatchObject({ grade, amountGhs: '999999.99' });
+            expect(saved(await cancel(request)).status).toBe('CANCELLED');
+        }
+        const fifth = terms();
+        const savedFifth = saved(await ask(fifth));
+        saved(await cancel(savedFifth));
+        expect((await ask()).status).toBe(429);
+        expect(saved(await ask(fifth))).toMatchObject({ id: savedFifth.id, status: 'CANCELLED' });
+        expect(notifyStaff).toHaveBeenCalledTimes(5);
+        expect(await count()).toBe(5);
+    });
+});

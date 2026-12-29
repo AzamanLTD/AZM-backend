@@ -112,6 +112,24 @@ router.patch('/orders/:orderId/delivered',  protectActive, orderCtrl.markDeliver
 // One day beside the same day last month (owner or an order right).
 router.get('/order-report', protect, require('../controllers/businessOrderReportController').getOrderReport);
 
+// Driver requests are private and do not authorize charges or dispensing.
+const fuelRequests = require('../services/businessOS/fuelRequests');
+const driver = action => async (req, res, next) => {
+    try {
+        const result = await action(req.app.get('prisma'), req);
+        res.set('Cache-Control', 'no-store').json({ success: true, ...result });
+    } catch (err) {
+        if (!err.statusCode) return next(err);
+        res.status(err.statusCode).json({ success: false, code: err.code, message: err.message });
+    }
+};
+router.get('/fuel-requests/current', protectActive, driver((db, req) =>
+    fuelRequests.current(db, req.user.id)));
+router.post('/fuel-requests', protectActive, driver((db, req) =>
+    fuelRequests.create(db, req.app, req.user.id, req.body)));
+router.post('/fuel-requests/:id/cancel', protectActive, driver((db, req) =>
+    fuelRequests.cancel(db, req.user.id, req.params.id)));
+
 // Customer order history (any authenticated user)
 router.get('/my-orders', protect, orderCtrl.listMyOrders);
 
