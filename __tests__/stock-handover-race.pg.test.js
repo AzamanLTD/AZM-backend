@@ -9,8 +9,8 @@ const run = process.env.TEST_DATABASE_URL ? describe : describe.skip;
 run('Stock count handovers between separate database sessions', () => {
     let first, second, scope, sender, recipient, job;
     beforeAll(() => {
-        first = new PrismaClient();
-        second = new PrismaClient();
+        first = new PrismaClient({ datasources: { db: { url: process.env.TEST_DATABASE_URL } } });
+        second = new PrismaClient({ datasources: { db: { url: process.env.TEST_DATABASE_URL } } });
     });
     afterAll(() => Promise.all([first.$disconnect(), second.$disconnect()]));
 
