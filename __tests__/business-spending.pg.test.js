@@ -168,6 +168,20 @@ run('what a business spent (real PostgreSQL)', () => {
         });
         const month = (biz, more = {}) => spending.getMonth(w.db, { businessProfileId: biz.id, joinedAt: new Date('2026-06-01'), now: NOW, ...more });
 
+        test('equal category totals keep the same order when the ledger returns reversed groups', async () => {
+            const { biz } = await w.business();
+            await row(biz, '12-05T12:00', 'EXPENSE', '-10.00', 'Transport and fuel');
+            await row(biz, '12-06T12:00', 'RENT', '-10.00', 'Rent');
+            const reversed = { businessLedgerEntry: {
+                groupBy: async args => (await w.db.businessLedgerEntry.groupBy(args)).reverse(),
+                count: args => w.db.businessLedgerEntry.count(args),
+            } };
+            const normal = await month(biz);
+            const other = await spending.getMonth(reversed, { businessProfileId: biz.id, now: NOW, month: '2026-12' });
+            expect(other.spentOn).toEqual(normal.spentOn);
+            expect(other.spentOn.map(r => r.name)).toEqual(['Rent', 'Transport and fuel']);
+        });
+
         test('in, out and left, beside last month up to the same moment', async () => {
             const { biz } = await w.business();
             const { biz: other } = await w.business();

@@ -59,6 +59,27 @@ run('Ride parcel requests through intake (PostgreSQL)', () => {
     const decline = (request, actor = owner, reason = 'SIZE') =>
         w.post(actor, desk + '/' + request.id + '/decline', { reason });
 
+    test('only the sender can open the exact request with its current decision', async () => {
+        const request = await submit();
+        const path = mine + '/' + request.id;
+        const original = await w.get(sender, path);
+        expect(original.headers['cache-control']).toBe('private, no-store');
+        expect(original.body).toEqual({ success: true, request });
+        const missing = await w.get(sender, mine + '/' + body.requestId);
+        expect(missing.status).toBe(404);
+        expect(missing.body.code).toBe('PARCEL_REQUEST_NOT_FOUND');
+        for (const other of [owner, await w.person()]) {
+            const denied = await w.get(other, path + '?userId=' + sender.id);
+            expect(denied.status).toBe(404);
+            expect(denied.headers['cache-control']).toBe('private, no-store');
+            expect(denied.body).toEqual(missing.body);
+        }
+        expect((await decline(request)).status).toBe(200);
+        const exact = await w.get(sender, path);
+        expect(exact.body.request).toEqual({ ...request, status: 'DECLINED', declineReason: 'SIZE' });
+        expect(exact.body.request).toEqual((await w.get(sender, mine)).body.requests[0]);
+    });
+
     test('only this operator can decline and only the sender hears once', async () => {
         const request = await submit();
         const viewer = await w.staff(biz, ['transit.cargo.view']);
@@ -80,6 +101,7 @@ run('Ride parcel requests through intake (PostgreSQL)', () => {
         expect(w.notices[0].userId).toBe(sender.id);
         expect(w.notices[0].actionPayload).toEqual({
             type: 'PARCEL_REQUEST_DECLINED',
+            requestId: request.id,
             action: 'OPEN_TRANSIT_TRIPS',
             route: '/marketplace/transit/my-trips',
         });
@@ -121,6 +143,7 @@ run('Ride parcel requests through intake (PostgreSQL)', () => {
         const history = (await w.get(sender, mine)).body;
         const older = '?cursor=' + encodeURIComponent(history.nextCursor);
         const last = (await w.get(sender, mine + older)).body;
+        expect((await w.get(sender, mine + '/' + last.requests[0].id)).body.request).toEqual(last.requests[0]);
         expect([...history.requests, ...last.requests].map(r => r.id)).toEqual(ids.reverse());
         expect(last.nextCursor).toBeNull();
         expect((await w.get(other.owner, mine + older)).body.requests).toEqual([]);

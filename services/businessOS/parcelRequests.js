@@ -96,6 +96,15 @@ async function page(db, where, direction, cursor) {
 async function mine(db, userId, cursor) {
     return page(db, { userId }, 'desc', cursor);
 }
+async function ownedRequest(db, userId, id) {
+    const row = userId && typeof id === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(id) &&
+        await db.parcelRequest.findFirst({ where: { id, userId }, include });
+    if (!row) fail(404, 'PARCEL_REQUEST_NOT_FOUND', 'Request not found.');
+    return row;
+}
+async function myRequest(db, userId, id) {
+    return view(await ownedRequest(db, userId, id));
+}
 async function waiting(db, businessProfileId, tripId, cursor) {
     if (!businessProfileId) fail(403, 'BUSINESS_REQUIRED', 'Select a business.');
     return page(db, {
@@ -132,9 +141,10 @@ async function decline(db, { businessProfileId, actorId, id, reason, app }) {
     if (changed && app) await tellPerson(app, {
         userId: row.userId, title: 'Parcel request declined',
         body: 'Open your parcel requests to see why and choose another departure.',
-        // New clients open parcel history. Older versions still understand Trips.
+        // Link to the saved request, never the sender's submission retry key.
         payload: {
             type: 'PARCEL_REQUEST_DECLINED',
+            requestId: row.id,
             action: 'OPEN_TRANSIT_TRIPS',
             route: '/marketplace/transit/my-trips',
         },
@@ -144,8 +154,7 @@ async function decline(db, { businessProfileId, actorId, id, reason, app }) {
 
 async function cancel(db, userId, id, app) {
     const result = await db.$transaction(async tx => {
-        const row = await tx.parcelRequest.findFirst({ where: { id, userId }, include });
-        if (!row) fail(404, 'PARCEL_REQUEST_NOT_FOUND', 'Request not found.');
+        const row = await ownedRequest(tx, userId, id);
         if (row.cancelledAt) return { row, changed: false };
         if (row.declinedAt || row.acceptedAt || !open(row.transitTrip)) closed();
         const cancelledAt = new Date();
@@ -171,4 +180,4 @@ async function claim(tx, businessProfileId, requestId, data) {
     if (!changed.count) closed();
     return id;
 }
-module.exports = { create, mine, waiting, cancel, decline, claim };
+module.exports = { create, mine, myRequest, waiting, cancel, decline, claim };

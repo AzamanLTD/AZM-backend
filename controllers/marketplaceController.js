@@ -528,6 +528,7 @@ const parcelAnswer = (read) => async (req, res) => {
 const parcelRequests = require('../services/businessOS/parcelRequests');
 exports.requestParcel = parcelAnswer(async (db, req) => ({ request: await parcelRequests.create(db, req.user.id, req.body || {}, req.app) }));
 exports.parcelRequests = parcelAnswer((db, req) => parcelRequests.mine(db, req.user.id, req.query.cursor));
+exports.parcelRequest = parcelAnswer(async (db, req) => ({ request: await parcelRequests.myRequest(db, req.user.id, req.params.id) }));
 exports.cancelParcelRequest = parcelAnswer(async (db, req) => ({ request: await parcelRequests.cancel(db, req.user.id, req.params.id, req.app) }));
 exports.myParcels = parcelAnswer((db, req) => require('../services/businessOS/cargoService').myParcels(db, {
     userId: req.user.id, cursor: req.query.cursor,
