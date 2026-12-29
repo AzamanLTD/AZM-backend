@@ -437,6 +437,8 @@ async function moveCourse(tx, businessProfileId, ticket, { from, status, courseH
         where: { id: ticket.id, businessProfileId, status: { in: from } },
         data: {
             status, courseHeldAt,
+            // A later course starts a new prep clock. Its old estimate expires.
+            prepTimeMinutes: null,
             // Fired by a waiter is confirmed by a waiter.
             ...(courseHeldAt ? {} : { confirmedAt: new Date(), confirmedById: actorId ?? null, sentAt: new Date() }),
         },

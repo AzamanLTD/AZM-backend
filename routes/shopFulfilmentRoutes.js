@@ -144,6 +144,18 @@ staff.post('/shop/orders/:orderId/stage/back', requirePermission(['orders.manage
     res.json({ success: true, order });
 }));
 
+const feeAction = deciding => handle(async (req, res) => {
+    if (req.adminBusinessScope) return res.status(403).json({ success: false, message: 'Use a member account.' });
+    const { fee, repeated, order } = await service.deliveryFee(prismaOf(req), {
+        orderId: req.params.orderId, businessProfileId: req.businessProfileId,
+        userId: req.user.id, input: req.body, deciding,
+    });
+    if (!repeated) setImmediate(() => notices.deliveryFee(req.app, order, fee.status));
+    res.json({ success: true, orderId: order.id, fee });
+});
+
+staff.post('/shop/orders/:orderId/delivery-fee', requirePermission(['orders.manage']), feeAction(false));
+
 staff.post('/shop/orders/:orderId/courier', requirePermission(['orders.manage']), handle(async (req, res) => {
     const order = await service.chooseCourier(prismaOf(req), {
         businessProfileId: req.businessProfileId, orderId: req.params.orderId,
@@ -204,6 +216,7 @@ customer.patch('/addresses/:id', handle(async (req, res) => {
 customer.delete('/addresses/:id', handle(async (req, res) => {
     res.json({ success: true, ...(await service.deleteAddress(prismaOf(req), req.user.id, req.params.id)) });
 }));
+customer.post('/shop-orders/:orderId/delivery-fee', feeAction(true));
 customer.get('/shop-orders', handle(async (req, res) => {
     res.json({ success: true, orders: await service.customerOrders(prismaOf(req), { userId: req.user.id, limit: req.query.limit }) });
 }));

@@ -171,6 +171,14 @@ const heard = async (w) => { await settle(); return { emitted: w.emitted.length,
 
 beforeEach(() => sendPushNotification.mockClear());
 
+test('an online recipient alone does not confirm delivery of a direct message', async () => {
+    const w = world();
+    w.io.in = () => ({ allSockets: async () => new Set(['online']) });
+    const result = await PATHS.send_friend_message_v2[1](w, LOCAL);
+    expect(result.ok).toBe(true);
+    expect(w.emitted.map((e) => e.event)).not.toContain('message_delivered');
+});
+
 describe.each(SENDS)('%s', (_name, tableName, send) => {
     test('a repeat gets the first message back, in the same shape, and tells nobody else', async () => {
         const w = world();

@@ -641,6 +641,7 @@ enum AzmBidStatus {
 // =============================================================================
 
 model User {
+  deliveries DirectDeviceDelivery[]
   rideSearchHistory RideSearchHistory?
   externalReceivingMethod ExternalReceivingMethod?
   teamMessagesSent     BusinessTeamMessage[] @relation("TeamMessageSender")
@@ -1087,6 +1088,7 @@ model User {
 // to keep the table compact.
 // =============================================================================
 model RefreshToken {
+  chatDeviceId String?
   id        String    @id // UUID — also the on-wire token value
   userId    Int
   user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -2439,7 +2441,20 @@ model Friendship {
   @@index([addresseeId, status, updatedAt(sort: Desc)])
 }
 
+model DirectDeviceDelivery {
+  messageId  String
+  deviceId   String
+  receivedAt DateTime      @default(now())
+  message    DirectMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  userId     Int
+  user       User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([messageId, deviceId])
+  @@index([userId])
+}
+
 model DirectMessage {
+  deliveries DirectDeviceDelivery[]
   id           String            @id @default(uuid())
   friendshipId String
   senderId     Int
@@ -4195,7 +4210,24 @@ model ConversationMoneyTicket {
   @@index([counterpartyId])
 }
 
+// A separately disclosed fee for the rider, never part of the goods receipt.
+model DeliveryFeeOffer {
+  orderId      String
+  version      Int
+  courier      Json
+  amountGhs    Decimal       @db.Decimal(8, 2)
+  createdAt    DateTime      @default(now())
+  expiresAt    DateTime
+  decision     String?       @db.VarChar(8)
+  decidedAt    DateTime?
+  replacedAt   DateTime?
+  order        BusinessOrder @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@id([orderId, version])
+}
+
 model BusinessOrder {
+  deliveryFees DeliveryFeeOffer[]
   shopQuotes ShopOrderQuote[]
   shopReceipt ShopReceipt?
   id                String              @id @default(uuid())

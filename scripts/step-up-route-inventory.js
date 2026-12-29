@@ -189,6 +189,7 @@ const REGISTRY = {
     'businessOSRoutes.js|POST|/messages/:conversationId/send': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSPosRoutes.js|POST|/pos/orders/:orderId/undo': R(CLASS.NON_VALUE, 'records that a cash sale at the till was taken back by staff who may give refunds; the cash changes hands in the shop, no balance changes'),
     'businessOSRoutes.js|POST|/retail/suppliers': R(CLASS.NON_VALUE, NON_VALUE_REASON),
+    'businessOSRoutes.js|POST|/retail/suppliers/:id/statement': R(CLASS.NON_VALUE, 'staff record supplier invoices and payments made outside the app. No customer balance changes and no funds are transferred'),
     'businessOSRoutes.js|PATCH|/retail/suppliers/:id': R(CLASS.NON_VALUE, NON_VALUE_REASON),
     'businessOSSpendingRoutes.js|POST|/finance/spending': R(CLASS.NON_VALUE, "writes a line in the business's own books about money already spent elsewhere; nothing is paid"),
     'businessOSSpendingRoutes.js|DELETE|/finance/spending/:id': R(CLASS.NON_VALUE, "writes the opposite line for an expense written by hand; nothing is paid back"),

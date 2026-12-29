@@ -63,9 +63,16 @@ function distribute(staff, tabs, bills, userId, now) {
             next.load++;
             if (next.userId !== userId) continue;
         }
-        alerts.push({ tabId: t.id, tableName: t.table?.label || null, kind, mine: t.waiterUserId === userId });
+        alerts.push({ tabId: t.id, tableName: t.table?.label || null, kind, mine: t.waiterUserId === userId,
+            ...(kind === 'READY' && ready.id ? { ticketId: ready.id } : {}) });
     }
     return alerts;
+}
+
+function estimateFor(tab, ticket) {
+    if (tab.status !== 'OPEN' || ticket.locationId !== tab.locationId ||
+        !['NEW', 'PREPARING'].includes(ticket.status) || !(ticket.prepTimeMinutes > 0) || !ticket.sentAt) return null;
+    return new Date(+ticket.sentAt + ticket.prepTimeMinutes * 60000);
 }
 
 async function attention(db, businessProfileId, userId, now = new Date()) {
@@ -75,15 +82,35 @@ async function attention(db, businessProfileId, userId, now = new Date()) {
         where: { businessProfileId, status: 'OPEN' },
         orderBy: [{ openedAt: 'asc' }, { id: 'asc' }],
         select: {
-            id: true, businessProfileId: true, openedAt: true, openedVia: true, locationId: true,
+            id: true, status: true, businessProfileId: true, openedAt: true, openedVia: true, locationId: true,
             waiterUserId: true, table: { select: { label: true } },
-            kitchenOrders: { where: { status: { in: ['PENDING', 'READY'] } },
+            kitchenOrders: { where: { businessProfileId, OR: [
+                { status: { in: ['PENDING', 'READY'] } },
+                { status: { in: ['NEW', 'PREPARING'] }, prepTimeMinutes: { gt: 0 } },
+            ] },
                 orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-                select: { status: true, readyAt: true, createdAt: true } },
+                select: { id: true, locationId: true, ticketNumber: true, sentAt: true, prepTimeMinutes: true,
+                    status: true, readyAt: true, createdAt: true } },
         },
     });
     const bills = await billRequestedAt(db, tabs);
-    return { onDuty: true, alerts: distribute(staff, tabs, bills, userId, now) };
+    const alerts = distribute(staff, tabs, bills, userId, now);
+    // Keep estimates separate. Existing portal clients reject unfamiliar alert
+    // kinds, and a new estimate should never replace a bill or a ready dish.
+    const estimates = [];
+    const waiter = staff.find(s => s.userId === userId);
+    for (const tab of tabs) {
+        if (tab.waiterUserId !== userId || !waiter.can.some(allows => allows(tab.locationId))) continue;
+        for (const ticket of tab.kitchenOrders) {
+            const readyBy = estimateFor(tab, ticket);
+            if (!readyBy) continue;
+            estimates.push({
+                tabId: tab.id, tableName: tab.table?.label || null, ticketId: ticket.id,
+                ticketNumber: ticket.ticketNumber, readyBy,
+            });
+        }
+    }
+    return { onDuty: true, alerts, ...(estimates.length ? { estimates } : {}) };
 }
 
-module.exports = { attention, staffOnDuty, distribute };
+module.exports = { attention, staffOnDuty, distribute, estimateFor };

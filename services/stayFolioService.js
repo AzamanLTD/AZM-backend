@@ -248,6 +248,17 @@ async function assertNightsNotBeingChecked(client, reservationId) {
 
 /** Subtotal, tax (the business's default presets, as at the till) and total. */
 async function totalsOf(client, tab, items) {
+    // Once cash has been recorded the figures belong to that sale. Changing
+    // the hotel's default tax later must never change a guest's old bill.
+    if (tab.status === 'PAID' && tab.paymentMethod === 'CASH') {
+        if (tab.currency !== 'GHS' || tab.subtotalGhs == null || tab.taxTotalGhs == null || tab.grandTotalGhs == null) return null;
+        return {
+            subtotalGhs: money(tab.subtotalGhs),
+            taxTotalGhs: money(tab.taxTotalGhs),
+            tipGhs: tab.tipGhs == null ? null : money(tab.tipGhs),
+            totalGhs: money(tab.grandTotalGhs),
+        };
+    }
     const unpriced = items.filter((i) => i.lineTotalGhs == null);
     if (unpriced.length) return null;
     const subtotal = items.reduce((sum, i) => sum.plus(D(i.lineTotalGhs)), new Prisma.Decimal(0));
@@ -404,11 +415,65 @@ async function staffStay(client, { reservationId, businessProfileId }) {
     return stay;
 }
 
+// The tab records what happened at the desk. Independently match the income
+// entry, without returning ledger metadata, keys or other hotel transactions.
+async function cashRecord(client, tab) {
+    if (tab?.status !== 'PAID' || tab.paymentMethod !== 'CASH' || tab.currency !== 'GHS') return null;
+    const { businessProfileId } = tab;
+    const entries = await client.businessLedgerEntry.findMany({
+        where: { businessProfileId, sourceType: 'DINE_IN_CASH', sourceId: tab.id, type: 'INCOME', reversalOfId: null },
+        select: { id: true, currency: true, amountGhs: true },
+        take: 2,
+    });
+    const total = tab.grandTotalGhs == null ? null : D(tab.grandTotalGhs);
+    const cash = tab.cashReceived == null ? null : D(tab.cashReceived);
+    const exactCash = cash && cash.dp() <= 2 && total && cash.gte(total);
+    let match;
+    if (!entries.length) match = 'MISSING';
+    else if (entries.length > 1) match = 'DUPLICATE';
+    else if (await client.businessLedgerEntry.findFirst({
+        where: { businessProfileId, reversalOfId: entries[0].id }, select: { id: true },
+    })) match = 'REVERSED';
+    else if (entries[0].currency !== 'GHS' || entries[0].amountGhs == null || !total?.eq(entries[0].amountGhs)) match = 'MISMATCH';
+    else match = 'MATCHED';
+    return {
+        match, currency: 'GHS', paidAt: tab.closedAt,
+        receiptId: entries.length === 1 ? entries[0].id : null,
+        amountGhs: total ? money(total) : null,
+        receivedGhs: exactCash ? money(cash) : null,
+        changeGhs: exactCash ? money(cash.minus(total)) : null,
+    };
+}
+
 /** GET /api/business-os/hotel/stays/:reservationId/bill (hotel.folio.view). */
-async function getStaffBill(prisma, { reservationId, businessProfileId }) {
+async function getStaffBill(prisma, { reservationId, businessProfileId, includeCashRecord = false }) {
     const stay = await staffStay(prisma, { reservationId, businessProfileId });
     const tab = await prisma.dineInTab.findUnique({ where: { reservationId: stay.reservation.id } });
-    return { ...(await billView(prisma, { ...stay, tab })), enabled: await isEnabled(prisma, businessProfileId) };
+    if (tab && tab.businessProfileId !== businessProfileId) throw fail(404, 'ROOM_BILL_NOT_FOUND', 'Room bill not found.');
+    return {
+        ...(await billView(prisma, { ...stay, tab })),
+        enabled: await isEnabled(prisma, businessProfileId),
+        canOpenBill: !tab && stay.reservation.status === 'CHECKED_IN' && !!stay.room,
+        ...(includeCashRecord ? { businessProfileId, reviewedCash: true, cashRecord: await cashRecord(prisma, tab) } : {}),
+    };
+}
+
+// A traveller without an account cannot open a bill from the guest app.
+// Opening at the desk uses the same nightly rates and deposit deductions.
+async function openStaffBill(prisma, { reservationId, businessProfileId, actorId, roomId }) {
+    return prisma.$transaction(async (tx) => {
+        await assertEnabled(tx, businessProfileId);
+        await tx.$queryRaw`SELECT id FROM "Reservation"
+            WHERE id = ${reservationId} AND "businessProfileId" = ${businessProfileId} FOR UPDATE`;
+        const stay = await staffStay(tx, { reservationId, businessProfileId });
+        if (stay.reservation.status !== 'CHECKED_IN' || !roomId || stay.room?.id !== roomId) {
+            throw fail(409, 'STAY_CHANGED', 'The stay changed. Check the front desk again.');
+        }
+        const existing = await tx.dineInTab.findUnique({ where: { reservationId } });
+        if (existing) return { tabId: existing.id, opened: false };
+        const tab = await ensureRoomBill(tx, { ...stay, actorId });
+        return { tabId: tab.id, opened: true };
+    });
 }
 
 /**
@@ -539,7 +604,7 @@ async function finalizeRoomBill(prisma, { reservationId, businessProfileId, acto
  * (DineInCashCloseService) does it, in cedis: the bill must not have been
  * brought for payment in the app (OPEN), and it ends PAID.
  */
-async function settleRoomBillCash(prisma, { reservationId, businessProfileId, actorId, cashReceived, tipAmount, idempotencyKey }) {
+async function settleRoomBillCash(prisma, { reservationId, businessProfileId, actorId, cashReceived, tipAmount, idempotencyKey, expectedTotalGhs }) {
     await assertEnabled(prisma, businessProfileId);
     const { tab } = await staffRoomBill(prisma, { reservationId, businessProfileId });
     if (tab.status === 'OPEN') await assertNightsNotBeingChecked(prisma, reservationId);
@@ -550,6 +615,7 @@ async function settleRoomBillCash(prisma, { reservationId, businessProfileId, ac
         tabId: tab.id,
         cashReceived,
         tipAmount,
+        expectedTotalGhs,
         idempotencyKey,
         currency: 'GHS',
     });
@@ -610,6 +676,7 @@ module.exports = {
     getGuestBill,
     addCompanion,
     getStaffBill,
+    openStaffBill,
     postCharge,
     chargeTableToRoom,
     finalizeRoomBill,

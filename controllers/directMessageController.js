@@ -21,6 +21,7 @@ const { withStoryPictures } = require('../services/chat/storyReplies');
 const { previewFor } = require('../services/messagePreview');
 const messageActs = require('../services/chat/messageActs');
 const { expiryOf } = require('../services/chat/disappearing');
+const { withDirectDelivery } = require('../services/chat/directDelivery');
 const { personName } = require('../services/names/personName');
 
 // =============================================================================
@@ -84,8 +85,9 @@ exports.getMessages = async (req, res) => {
 
         // Reverse so messages are in chronological order for the client
         await addTeamBadges(prisma, [friend, ...messages.map((m) => m.sender)]);
+        const marked = await withDirectDelivery(prisma, userId, friendId, messages.reverse());
         const own = await privacy.withReadMarks(
-            prisma, userId, friendId, await withOwnStars(prisma, 'direct', userId, messages.reverse())
+            prisma, userId, friendId, await withOwnStars(prisma, 'direct', userId, marked)
         );
         const quoted = await withCurrentQuotes(
             prisma.directMessage, { friendshipId }, own.map(visibleMessage)

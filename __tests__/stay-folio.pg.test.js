@@ -344,6 +344,73 @@ run('the room bill (real PostgreSQL)', () => {
         expect(refused.body.code).toBe('TAB_ALREADY_CLOSED');
     });
 
+    test('staff open a bill once for an accountless walk-in without posting an extra charge', async () => {
+        const h = await seedHotel();
+        const stay = await new HotelOpsService(db).createWalkIn(h.profile.id, {
+            guestName: 'Yaa Asante', roomId: h.room.id, nights: 2, depositGhs: '200.03',
+        });
+        const open = (roomId) => staff(h, 'post', `${stay.id}/open`, { roomId });
+        expect((await staff(h, 'get', `${stay.id}/bill`)).body.data.status).toBe('NONE');
+        expect((await open(h.spare.id)).status).toBe(409);
+        await setSwitches(false);
+        expect((await open(h.room.id)).status).toBe(403);
+        await setSwitches(true);
+        const [a, b] = await Promise.all([open(h.room.id), open(h.room.id)]);
+        expect([a.status, b.status]).toEqual([200, 200]);
+        expect(a.body.data.tabId).toBe(b.body.data.tabId);
+        expect(a.body.data.items).toHaveLength(1);
+        expect(a.body.data.totals.totalGhs).toBe('699.97');
+    });
+
+    test('cash is reviewed against the current bill and reconciled independently after reopening', async () => {
+        const h = await seedHotel();
+        const guest = await seedUser('cash');
+        const stay = await walkIn(h, guest);
+        const read = async () => (await staff(h, 'get', `${stay.id}/bill`)).body.data;
+        const opened = await bill(guest, stay.id);
+        const tabId = opened.body.data.tabId;
+        expect(await read()).toMatchObject({ reviewedCash: true, cashRecord: null, totals: { totalGhs: '900.00' } });
+        const cash = { idempotencyKey: newKey(), cashReceived: '1000.00', expectedTotalGhs: '900.00' };
+        const settle = (data) => staff(h, 'post', `${stay.id}/settle-cash`, data);
+        await staff(h, 'post', `${stay.id}/charges`, { name: 'Laundry', priceGhs: '9.07' });
+        expect((await settle(cash)).body.code).toBe('BILL_TOTAL_CHANGED');
+        expect((await read()).status).toBe('OPEN');
+        const reviewed = { ...cash, expectedTotalGhs: '909.07' };
+        const paid = await settle(reviewed);
+        expect(paid.status).toBe(200);
+        const receipt = paid.body.data.cashRecord;
+        expect(receipt).toEqual({
+            match: 'MATCHED', receiptId: expect.any(String), paidAt: expect.any(String),
+            currency: 'GHS', amountGhs: '909.07', receivedGhs: '1000.00', changeGhs: '90.93',
+        });
+        expect((await settle(reviewed)).body.data.cashRecord).toEqual(receipt);
+        expect((await settle(cash)).body.code).toBe('IDEMPOTENCY_KEY_CONFLICT');
+        expect((await bill(guest, stay.id)).body.data).not.toHaveProperty('cashRecord');
+        const businessProfileId = h.profile.id;
+        await db.businessTaxPreset.create({
+            data: { businessProfileId, name: 'New VAT', type: 'PERCENTAGE', value: '10', isDefault: true },
+        });
+        expect(await read()).toMatchObject({ totals: { totalGhs: '909.07' }, cashRecord: receipt });
+
+        const where = { id: receipt.receiptId };
+        const row = await db.businessLedgerEntry.findUniqueOrThrow({ where });
+        expect(row.sourceId).toBe(tabId);
+        const copy = { businessProfileId, currency: 'GHS', type: 'INCOME', category: row.category,
+            description: row.description, sourceId: tabId, sourceType: 'DINE_IN_CASH', amountGhs: '909.07' };
+        const second = await db.businessLedgerEntry.create({ data: copy });
+        expect((await read()).cashRecord.match).toBe('DUPLICATE');
+        await db.businessLedgerEntry.delete({ where: { id: second.id } });
+        const reversal = await db.businessLedgerEntry.create({
+            data: { ...copy, amountGhs: '-909.07', reversalOfId: row.id },
+        });
+        expect((await read()).cashRecord.match).toBe('REVERSED');
+        await db.businessLedgerEntry.delete({ where: { id: reversal.id } });
+        await db.businessLedgerEntry.update({ where, data: { amountGhs: '909.08' } });
+        expect((await read()).cashRecord.match).toBe('MISMATCH');
+        await db.businessLedgerEntry.delete({ where });
+        expect((await read()).cashRecord.match).toBe('MISSING');
+    });
+
     test('R4: room move, empty bill, before check-in, another hotel', async () => {
         const h = await seedHotel();
         const guest = await seedUser('g');

@@ -190,6 +190,60 @@ run('shop fulfilment (PostgreSQL)', () => {
         await prisma.businessProfile.update({ where: { id: biz.id }, data: { businessMeta: {} } });
     });
 
+    it('requires the buyer to approve a separate rider fee again after a courier switch', async () => {
+        const order = await rawOrder({ currency: 'GHS', amountGhs: '80', amountUsdc: null,
+            fulfilment: 'DELIVERY', paymentMode: 'DIRECT', awaitingShop: false });
+        const args = { businessProfileId: biz.id, orderId: order.id };
+        const courier = { kind: 'IN_HOUSE' };
+        const backup = { kind: 'COURIER', name: 'Parcel Desk' };
+        const charge = { courier, amountGhs: '6.50', version: 0 };
+        const send = (input, extra = {}) => service.deliveryFee(prisma, { ...args, userId: owner.id, input, ...extra });
+        const answer = (input, userId = kofi.id) => service.deliveryFee(prisma, {
+            orderId: order.id, userId, deciding: true, input: { ...input, decision: input.decision ?? 'ACCEPTED' },
+        });
+        const dispatch = expectedCourier => service.moveStage(prisma, { ...args, stage: 'OUT_FOR_DELIVERY', expectedCourier, actorId: owner.id });
+        await service.writeStoreOptions(prisma, biz.id, { delivery: true, deliveryPlan: { inHouse: true, couriers: [backup.name] } });
+        try {
+            await service.chooseCourier(prisma, { ...args, courier, previous: null });
+            expect((await service.staffOrder(prisma, args)).canOfferDeliveryFee).toBe(true);
+            await expectRefusal(send(charge, { businessProfileId: other.id }), 404, 'ORDER_NOT_FOUND');
+            await expectRefusal(send({ ...charge, amountGhs: '6.501' }), 400, 'INVALID_DELIVERY_FEE');
+            const first = await send(charge);
+            expect(first.fee).toMatchObject({ version: 1, amountGhs: '6.50', status: 'PENDING' });
+            expect((await send(charge)).repeated).toBe(true);
+            const review = { ...charge, version: 1 };
+            await expectRefusal(answer(review, ama.id), 404, 'ORDER_NOT_FOUND');
+            await expectRefusal(answer({ ...review, amountGhs: '0.00' }), 409, 'FEE_CHANGED');
+            await expectRefusal(service.handOver(prisma, {
+                ...args, code: service.pickupCodeFor(order.id), collected: true, actorId: owner.id,
+            }), 409, 'DELIVERY_REVIEW');
+            await expectRefusal(dispatch(courier), 409, 'DELIVERY_REVIEW');
+            expect((await answer({ ...review, decision: 'DECLINED' })).fee.status).toBe('DECLINED');
+            await expectRefusal(dispatch(courier), 409, 'DELIVERY_REVIEW');
+            await send(review);
+            await expectRefusal(answer(review), 409, 'FEE_CHANGED');
+            const second = { ...charge, version: 2 };
+            const pair = await Promise.all([answer(second), answer(second)]);
+            expect(pair.filter(r => r.repeated)).toHaveLength(1);
+            await service.chooseCourier(prisma, { ...args, courier: backup, previous: courier });
+            await expectRefusal(dispatch(backup), 409, 'DELIVERY_REVIEW');
+            const next = { courier: backup, version: 2, amountGhs: '0.00' };
+            await send(next);
+            await prisma.deliveryFeeOffer.updateMany({ where: { orderId: order.id, version: 3 },
+                data: { createdAt: new Date(Date.now() - 60000), expiresAt: new Date(Date.now() - 1000) } });
+            await expectRefusal(answer({ ...next, version: 3 }), 409, 'FEE_CHANGED');
+            await send({ ...next, version: 3 });
+            await answer({ ...next, version: 4 });
+            await dispatch(backup);
+            const mine = await service.customerOrder(prisma, { orderId: order.id, userId: kofi.id });
+            expect(mine.deliveryFee).toMatchObject({ status: 'ACCEPTED', courier: backup, version: 4, amountGhs: '0.00' });
+            expect(String((await prisma.businessOrder.findUnique({ where: { id: order.id } })).amountGhs)).toBe('80');
+        } finally {
+            await prisma.businessProfile.update({ where: { id: biz.id }, data: { businessMeta: {} } });
+            await prisma.businessOrder.delete({ where: { id: order.id } });
+        }
+    });
+
     it('chooses only configured services and prevents competing assignments and customer leaks', async () => {
         const home = await service.createAddress(prisma, ama.id, { line1: '13 West Rd' });
         const res = await checkout(ama.id, cart({ fulfilment: 'DELIVERY', addressId: home.id }));

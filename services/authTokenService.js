@@ -116,9 +116,10 @@ function signAccessToken(user, { refreshTokenId, scope, door } = {}) {
  * @param {object} prisma Prisma client (req.app.get('prisma'))
  * @param {number} userId
  * @param {{userAgent?:string, ipAddress?:string, tokenId?:string, door?:string}} [meta]
+ * @param {string} [chatDeviceId] original session handle during a token rotation
  * @returns {Promise<{token:string, expiresAt:Date}>}
  */
-async function issueRefreshToken(prisma, userId, meta = {}) {
+async function issueRefreshToken(prisma, userId, meta = {}, chatDeviceId) {
     const id = meta.tokenId || crypto.randomUUID();
     const expiresAt = new Date(Date.now() + REFRESH_EXPIRY_DAYS * 24 * 60 * 60 * 1000);
     await prisma.refreshToken.create({
@@ -128,6 +129,7 @@ async function issueRefreshToken(prisma, userId, meta = {}) {
             expiresAt,
             userAgent: meta.userAgent ?? null,
             ipAddress: meta.ipAddress ?? null,
+            ...(chatDeviceId ? { chatDeviceId } : {}),
             ...(doorToKeep(meta.door) ? { door: meta.door } : {}),
         },
     });
@@ -139,14 +141,15 @@ async function issueRefreshToken(prisma, userId, meta = {}) {
  *
  * @returns {Promise<{accessToken:string, refreshToken:string, refreshExpiresAt:Date}>}
  */
-async function issueTokenPair(prisma, user, meta = {}) {
+async function issueTokenPair(prisma, user, meta = {}, chatDeviceId) {
     const tokenId = crypto.randomUUID();
     meta = { ...meta, tokenId };
     const accessToken = signAccessToken(user, { refreshTokenId: tokenId, door: meta.door });
     const { token: refreshToken, expiresAt: refreshExpiresAt } = await issueRefreshToken(
         prisma,
         user.id,
-        meta
+        meta,
+        chatDeviceId
     );
     if (await endedMeanwhile(prisma, user)) {
         await revokeRefreshToken(prisma, refreshToken);
@@ -242,7 +245,10 @@ async function rotateRefreshToken(prisma, inboundRefreshToken, meta = {}) {
 
     try {
         // A renewed sign-in is still the one made at that door.
-        const pair = await issueTokenPair(prisma, row.user, { ...meta, door: row.door });
+        // A refresh continues the same signed-in session for delivery
+        // deduplication. Never accept this handle from request metadata.
+        const device = row.door ? undefined : row.chatDeviceId || sessionHandle(row.id);
+        const pair = await issueTokenPair(prisma, row.user, { ...meta, door: row.door }, device);
         // The refresh token is what a session is named by, so a known phone
         // follows its session to the new name.
         await require('./signIn/trustedDevices').followSession(prisma, row.user.id, row.id, pair.refreshToken);

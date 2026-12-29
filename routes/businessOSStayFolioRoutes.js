@@ -4,6 +4,7 @@
 // (src/routes/index.js). services/stayFolioService.
 //
 //   GET  /hotel/stays/:reservationId/bill          hotel.folio.view
+//   POST /hotel/stays/:reservationId/open          hotel.folio.view and hotel.folio.post
 //   POST /hotel/stays/:reservationId/charges       hotel.folio.post
 //        { productId } or { name, priceGhs }, quantity
 //   POST /hotel/stays/:reservationId/charge-table  hotel.folio.post
@@ -11,7 +12,7 @@
 //   POST /hotel/stays/:reservationId/finalize      hotel.folio.settle
 //        bring the bill: the guests pay it in the app (split or not)
 //   POST /hotel/stays/:reservationId/settle-cash   hotel.folio.settle
-//        { cashReceived, tipAmount, idempotencyKey } paid in cash at the desk
+//        { cashReceived, tipAmount, idempotencyKey, expectedTotalGhs? } paid in cash at the desk
 //
 //   GET  /hotel/stay-extras    hotel.rates.manage or hotel.front_desk.manage
 //   PUT  /hotel/stay-extras    hotel.rates.manage
@@ -51,6 +52,7 @@ const CASH_CLOSE_STATUS = Object.freeze({
     INSUFFICIENT_CASH: 400,
     TAB_NOT_FOUND: 404,
     TAB_ALREADY_CLOSED: 409,
+    BILL_TOTAL_CHANGED: 409,
     IDEMPOTENCY_KEY_FOREIGN: 409,
     IDEMPOTENCY_KEY_CONFLICT: 409,
     CURRENCY_MISMATCH: 409,
@@ -91,8 +93,18 @@ const record = (prisma, req, action, bpId, details) => audit(prisma, {
 }).catch(() => null);
 
 router.get('/hotel/stays/:reservationId/bill', requirePermission('hotel.folio.view'), handle(async (req, res, prisma, bpId) => {
-    const bill = await folio.getStaffBill(prisma, { reservationId: req.params.reservationId, businessProfileId: bpId });
+    const bill = await folio.getStaffBill(prisma, { reservationId: req.params.reservationId, businessProfileId: bpId, includeCashRecord: true });
     return res.json({ success: true, data: bill });
+}));
+
+router.post('/hotel/stays/:reservationId/open', requirePermission('hotel.folio.view'), requirePermission('hotel.folio.post'), handle(async (req, res, prisma, bpId) => {
+    const stay = { reservationId: req.params.reservationId, businessProfileId: bpId };
+    const { opened, tabId } = await folio.openStaffBill(prisma, { ...stay, actorId: req.user.id, roomId: req.body?.roomId });
+    if (opened) {
+        await record(prisma, req, 'ROOM_BILL_OPENED', bpId, { tabId });
+        await folio.announceBillChange(prisma, getIo(req), { tabId });
+    }
+    return res.json({ success: true, data: await folio.getStaffBill(prisma, { ...stay, includeCashRecord: true }) });
 }));
 
 router.post('/hotel/stays/:reservationId/charges', requirePermission('hotel.folio.post'), handle(async (req, res, prisma, bpId) => {
@@ -135,13 +147,14 @@ router.post('/hotel/stays/:reservationId/finalize', requirePermission('hotel.fol
 }));
 
 router.post('/hotel/stays/:reservationId/settle-cash', requirePermission('hotel.folio.settle'), handle(async (req, res, prisma, bpId) => {
-    const { cashReceived, tipAmount, idempotencyKey } = req.body || {};
+    const { cashReceived, tipAmount, idempotencyKey, expectedTotalGhs } = req.body || {};
     const { tabId, result } = await folio.settleRoomBillCash(prisma, {
         reservationId: req.params.reservationId,
         businessProfileId: bpId,
         actorId: req.user.id,
         cashReceived,
         tipAmount,
+        expectedTotalGhs,
         idempotencyKey: idempotencyKey || req.get('Idempotency-Key') || null,
     });
     if (!result.duplicate) await record(prisma, req, 'ROOM_BILL_SETTLED_CASH', bpId, { tabId, grandTotal: String(result.grandTotal) });
@@ -154,7 +167,7 @@ router.post('/hotel/stays/:reservationId/settle-cash', requirePermission('hotel.
         grandTotal: result.grandTotal,
         change: result.change,
         ...(result.duplicate ? { message: 'Duplicate (idempotent)' } : {}),
-        data: await folio.getStaffBill(prisma, { reservationId: req.params.reservationId, businessProfileId: bpId }),
+        data: await folio.getStaffBill(prisma, { reservationId: req.params.reservationId, businessProfileId: bpId, includeCashRecord: true }),
     });
 }));
 

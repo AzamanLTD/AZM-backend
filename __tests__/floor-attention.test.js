@@ -49,3 +49,20 @@ test('no invented arrivals for another branch or a tab entered by staff', async 
     const db = fixture([{ ...tab('a'), locationId: 'south' }, { ...tab('b'), openedVia: 'STAFF' }]);
     expect((await read(db, 1)).alerts).toEqual([]);
 });
+test('only the assigned waiter on this shift sees kitchen estimates alongside urgent alerts', async () => {
+    const ticket = { id: 'k', ticketNumber: 4, status: 'NEW', locationId: 'north', sentAt: start, prepTimeMinutes: 14 };
+    const kitchenOrders = [
+        ticket, { ...ticket, id: 'unknown', prepTimeMinutes: null }, { ...ticket, id: 'held', status: 'HELD' },
+        { ...ticket, id: 'other', locationId: 'south' }, { ...ticket, id: 'pass', status: 'READY' },
+    ];
+    const db = fixture([{ ...tab('a'), kitchenOrders, waiterUserId: 1 }]);
+    expect(await read(db, 1)).toEqual({
+        onDuty: true, alerts: [{ tabId: 'a', tableName: 'Table a', mine: true, kind: 'READY', ticketId: 'pass' }],
+        estimates: [{ tabId: 'a', tableName: 'Table a', ticketId: 'k', ticketNumber: 4, readyBy: new Date(+start + 840000) }],
+    });
+    expect((await read(db, 2)).estimates).toBeUndefined();
+    for (const change of [{ waiterUserId: null }, { waiterUserId: 1, locationId: 'south' }]) {
+        const other = fixture([{ ...tab('b'), kitchenOrders: [{ ...ticket, locationId: change.locationId || 'north' }], ...change }]);
+        expect((await read(other, 1)).estimates).toBeUndefined();
+    }
+});

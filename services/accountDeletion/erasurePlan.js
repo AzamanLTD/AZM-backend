@@ -66,6 +66,7 @@ const CLASSIFICATION = Object.freeze({
     TotpStepClaim: L(ACTION.ERASE, 'spent authenticator codes of this person'),
     AuthenticatorBackupCodes: L(ACTION.ERASE, 'digests of this person\'s backup codes'),
     TrustedDevice: L(ACTION.ERASE, 'phones that may sign in with the PIN'),
+    DirectDeviceDelivery: L(ACTION.ERASE, 'receipts for texts saved on this person’s devices'),
     PasswordReset: L(ACTION.ERASE, 'digests of this person\'s password and PIN resets'),
     Contact: L(ACTION.ERASE, 'the person\'s address book, and entries other people saved of them'),
     ShopReceivingAccount: L(ACTION.ERASE, 'owner receiving instructions'),
@@ -317,6 +318,7 @@ const STATEMENTS = Object.freeze([
     // ── deleted ──
     del('parcelRequest', 'parcelRequest', byUser('userId')),
     del('refreshToken', 'refreshToken', byUser('userId')),
+    del('directDeviceDelivery', 'directDeviceDelivery', byUser('userId')),
     del('accountEvent', 'accountEvent', byUser('userId')),
     del('pastUsername', 'pastUsername', byUser('userId')),
     del('webAuthnCredential', 'webAuthnCredential', byUser('userId')),

@@ -343,6 +343,7 @@ const TECHNICAL = 'a technical marker that says nothing about the person';
 const LEFT_OUT = Object.freeze({
     AuthenticatorBackupCodes: SECRET, PasswordReset: SECRET, TotpStepClaim: SECRET, ActionStepUpGrant: SECRET,
     PresenceChallenge: SECRET, E2eeOneTimePreKey: SECRET,
+    DirectDeviceDelivery: 'private device identifiers and receipt times used to deduplicate delivery of the listed messages',
 
     FinancialOperation: LEDGER, CustodyAccount: LEDGER, CustodyExecution: LEDGER, OnchainSweep: LEDGER, ModelBSettlement: LEDGER,
     JournalEntry: LEDGER, LedgerAccount: LEDGER, LedgerTransaction: LEDGER, RestrictedObligation: LEDGER, OrderBookTrade: LEDGER,

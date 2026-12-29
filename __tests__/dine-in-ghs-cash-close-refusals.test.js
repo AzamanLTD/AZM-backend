@@ -59,7 +59,7 @@ test('a requested currency that contradicts the tab is refused', async () => {
 
 test('the requested currency changes the replay fingerprint', () => {
     const src = require('fs').readFileSync(require('path').join(__dirname, '../services/businessOS/dineInCashCloseService.js'), 'utf8');
-    expect(src).toMatch(/fingerprintOf\(\{ businessProfileId, actorId, tabId, tip, cash, currency: requestedCurrency \}\)/);
+    expect(src).toMatch(/fingerprintOf\(\{ businessProfileId, actorId, tabId, tip, cash, currency: requestedCurrency, expected \}\)/);
 });
 
 // =============================================================================
@@ -105,6 +105,23 @@ describe('the tax on a cash close', () => {
     const cediTab = () => openTab({
         currency: 'GHS',
         items: [{ id: 'i1', quantity: 2, unitPriceUsdc: null, lineTotalUsdc: null, unitPriceGhs: new Prisma.Decimal('10.00'), lineTotalGhs: new Prisma.Decimal('20.00') }],
+    });
+
+    test.each([
+        ['25.99', '30.00', 'BILL_TOTAL_CHANGED'],
+        ['26.01', '30.00', 'BILL_TOTAL_CHANGED'],
+        ['26.001', '30.00', 'INVALID_INPUT'],
+        ['26.00', '30.001', 'INVALID_INPUT'],
+        ['26.00', null, 'INVALID_INPUT'],
+        [null, '30.00', 'INVALID_INPUT'],
+    ])('a reviewed total of %s with cash %s cannot silently settle a changed bill', async (expectedTotalGhs, cashReceived, code) => {
+        const { prisma, tx, ledgerRows } = closing(cediTab(), PRESETS);
+        await expect(new DineInCashCloseService(prisma).closeTab({
+            businessProfileId: 'biz-1', actorId: 9, tabId: 'tab-1', currency: 'GHS',
+            idempotencyKey: 'reviewed-cash', expectedTotalGhs, cashReceived,
+        })).rejects.toMatchObject({ code });
+        expect(tx.dineInTab.updateMany).not.toHaveBeenCalled();
+        expect(ledgerRows).toHaveLength(0);
     });
 
     test('a legacy flat preset (no currency) still charges its 5.00 on a cedi tab, marked as assumed', async () => {

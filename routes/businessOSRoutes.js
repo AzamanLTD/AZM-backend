@@ -1370,6 +1370,15 @@ router.post('/restaurant/kds', requirePermission('restaurant.kitchen.manage'), w
     res.status(201).json({ success: true, order });
 }));
 
+router.patch('/restaurant/kds/:id/estimate', requirePermission('restaurant.kitchen.manage', {
+    outlet: 'body:locationId', useAssignedRights: true,
+}), wrap(async (req, res) => {
+    const order = await getServices(req).restaurantOpsService.reviseEstimate(
+        req.params.id, await getBusinessProfileId(req), req.body,
+    );
+    res.json({ success: true, order });
+}));
+
 router.patch('/restaurant/kds/:id/status', requirePermission('restaurant.kitchen.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
