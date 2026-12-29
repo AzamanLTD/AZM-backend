@@ -67,7 +67,7 @@ exports.createStory = async (req, res) => {
         // Public-product validation lives in the service; a bad/private
         // product is a 400, never a server error.
         if (!req.file && req.body && req.body.productId && !req.body.offers) {
-            if (req.body.eventStartsAt !== undefined || req.body.eventEndsAt !== undefined || req.body.eventLocation !== undefined) {
+            if (req.body.eventStartsAt !== undefined || req.body.eventEndsAt !== undefined || req.body.eventLocation !== undefined || req.body.eventCapacity !== undefined) {
                 throw new StoryError(400, 'EVENT_FORMAT', 'A personal product share cannot schedule a hotel event.');
             }
             try {
@@ -245,4 +245,20 @@ exports.getViewers = async (req, res) => {
     try {
         res.json({ success: true, ...await storyService.viewers(req.params.id, req.user.id) });
     } catch (err) { answerError(res, err, 'getViewers', 'We could not load who has seen this. Try again.'); }
+};
+
+exports.eventResponse = async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    try {
+        const response = await require('../services/stayEventRsvp').respond(
+            prismaOf(req), req.params.id, req.user.id, req.method === 'PUT' ? req.body ?? null : undefined,
+        );
+        return res.json({ success: true, ...response });
+    } catch (error) {
+        if (error instanceof StoryError) {
+            return res.status(error.status).json({ success: false, code: error.code, message: error.message });
+        }
+        logger.error({ code: error.code }, '[stories] event response unavailable');
+        return res.status(500).json({ success: false, message: 'Check your event response again.' });
+    }
 };

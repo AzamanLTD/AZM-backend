@@ -98,7 +98,7 @@ async function receivePurchaseOrder(tx, { businessProfileId, id, data, sizes = {
  */
 async function listPurchaseOrders(prisma, businessProfileId) {
     const orders = await prisma.purchaseOrder.findMany({
-        where: { businessProfileId }, include: { supplier: true, items: true }, orderBy: { createdAt: 'desc' }, take: 100,
+        where: { businessProfileId }, include: { supplier: true, items: true }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 100,
     });
     const open = (order) => order.status === 'DRAFT' || order.status === 'SUBMITTED';
     const ids = [...new Set(orders.filter(open).flatMap((o) => o.items.map((i) => i.productId)).filter(Boolean))];
@@ -115,4 +115,20 @@ async function listPurchaseOrders(prisma, businessProfileId) {
     }));
 }
 
-module.exports = { receivePurchaseOrder, listPurchaseOrders };
+// The 100 most recent orders are a display limit. Older open deliveries
+// still contribute to replenishment, including partially received packs.
+async function purchaseLedger(prisma, businessProfileId) {
+    const purchaseOrders = await listPurchaseOrders(prisma, businessProfileId);
+    if (purchaseOrders.length < 100) return { purchaseOrders };
+    const totals = await prisma.$queryRaw`
+        SELECT i."productId", SUM((i.quantity::numeric - i."receivedQty") * COALESCE(i."unitsPerPack", 1)) AS units,
+            BOOL_AND(i."receivedQty" BETWEEN 0 AND i.quantity AND COALESCE(i."unitsPerPack", 1) > 0) AS valid
+        FROM "PurchaseOrderItem" i JOIN "PurchaseOrder" o ON o.id = i."purchaseOrderId"
+        WHERE o."businessProfileId" = ${businessProfileId} AND o.status IN ('DRAFT', 'SUBMITTED')
+            AND i."productId" IS NOT NULL
+        GROUP BY i."productId"`;
+    if (totals.some(t => !t.valid || !Number.isSafeInteger(Number(t.units)))) return { purchaseOrders };
+    return { purchaseOrders, incomingUnits: Object.fromEntries(totals.map(t => [t.productId, Number(t.units)])) };
+}
+
+module.exports = { receivePurchaseOrder, listPurchaseOrders, purchaseLedger };

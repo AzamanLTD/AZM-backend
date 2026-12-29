@@ -100,6 +100,7 @@ const APP_MIGRATIONS = Object.freeze([
     { name: '20270103133000_floor_handovers', created: ['FloorHandover'] },
     { name: '20270103143000_duty_handovers', created: ['DutyHandover'] },
     { name: '20270103153000_stay_event_location', created: ['Story', 'eventLocation'] },
+    { name: '20270103160000_stay_event_rsvp', created: ['StayEventRsvp'] },
 ]);
 
 // The transaction and the lock limit are this installer's job.
