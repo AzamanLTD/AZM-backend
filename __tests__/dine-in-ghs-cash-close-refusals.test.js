@@ -59,7 +59,7 @@ test('a requested currency that contradicts the tab is refused', async () => {
 
 test('the requested currency changes the replay fingerprint', () => {
     const src = require('fs').readFileSync(require('path').join(__dirname, '../services/businessOS/dineInCashCloseService.js'), 'utf8');
-    expect(src).toMatch(/fingerprintOf\(\{ businessProfileId, actorId, tabId, tip, cash, currency: requestedCurrency, expected \}\)/);
+    expect(src).toMatch(/fingerprintOf\(\{ businessProfileId, actorId, tabId, tip, cash, currency: requestedCurrency, expected, roomReview \}\)/);
 });
 
 // =============================================================================

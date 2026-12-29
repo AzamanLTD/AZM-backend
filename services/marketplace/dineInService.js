@@ -290,6 +290,11 @@ class DineInService {
                         throw new Error('Tab not found.');
                     }
                     if (tab.status !== 'OPEN') throw new Error('Tab is not OPEN.');
+                    // A direct receipt can arrive after the desk preflight. Read it
+                    // again in the transaction that would collect the same nights.
+                    if (tab.reservationId && tab.status === 'OPEN') {
+                        await require('../stayFolioService').assertNightsNotBeingChecked(tx, tab.reservationId);
+                    }
                     // Finalizing hands the bill to the customer to pay from
                     // their wallet. A walk-in has no wallet here: their tab
                     // stays OPEN and is closed in cash at the till.

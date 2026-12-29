@@ -135,37 +135,37 @@ run('r33 W1.2 — hotel room-move concurrency authority (real PostgreSQL)', () =
         const svc1 = new HotelOpsService(db);
         const svc2 = new HotelOpsService(db2);
 
-        // Deterministic overlap: the r31 capacity trigger serializes every
-        // reservation write behind a transaction-scoped business advisory
-        // lock. Hold that lock from a third connection so BOTH movers run to
-        // their CAS statement and block inside the trigger — guaranteeing
-        // both captured the same origin room (A) before either can move.
-        const bizLock = `SELECT pg_advisory_xact_lock(hashtextextended('${ctx.biz.id}', 91731))`;
-        let releaseBarrier;
-        const barrier = db3.$transaction(async (tx) => {
-            await tx.$executeRawUnsafe(bizLock);
-            await new Promise((resolve) => { releaseBarrier = resolve; });
+        // Lock the actual source row. Both readers can see A, but neither
+        // move can commit until both writers queue. A fixed sleep behind an
+        // optional capacity trigger did not establish that precondition.
+        let racing;
+        const writers = await db3.$transaction(async (tx) => {
+            await tx.$queryRaw`SELECT id FROM "Reservation" WHERE id = ${res.id} FOR UPDATE`;
+            racing = race(
+                () => svc1.moveRoom(res.id, { newRoomId: roomB.id, reason: 'move-1' }, ctx.biz.id),
+                () => svc2.moveRoom(res.id, { newRoomId: roomC.id, reason: 'move-2' }, ctx.biz.id),
+            );
+            // The second writer can wait on the first writer's tuple lock.
+            // Count only sessions behind this transaction, including that chain.
+            const until = Date.now() + 4000;
+            let waiting;
+            do {
+                const [row] = await tx.$queryRaw`
+                    WITH RECURSIVE blocked(pid) AS (
+                        SELECT pg_backend_pid()
+                        UNION
+                        SELECT l.pid FROM pg_locks l JOIN blocked b ON b.pid = ANY(pg_blocking_pids(l.pid))
+                        WHERE NOT l.granted
+                    )
+                    SELECT count(*)::int AS waiting FROM blocked WHERE pid <> pg_backend_pid()`;
+                waiting = row.waiting;
+                if (waiting >= 2) break;
+                await new Promise((resolve) => setTimeout(resolve, 20));
+            } while (Date.now() < until);
+            return waiting;
         }, { timeout: 30000 });
-        // Wait until the barrier actually holds the business lock.
-        for (let i = 0; i < 250; i += 1) {
-            const probe = await db.$queryRawUnsafe(
-                `SELECT pg_try_advisory_lock(hashtextextended('${ctx.biz.id}', 91731)) AS ok`
-            );
-            if (!probe[0].ok) break; // barrier holds it
-            await db.$executeRawUnsafe(
-                `SELECT pg_advisory_unlock(hashtextextended('${ctx.biz.id}', 91731))`
-            );
-            await new Promise(r => setTimeout(r, 20));
-        }
-
-        const racing = race(
-            () => svc1.moveRoom(res.id, { newRoomId: roomB.id, reason: 'move-1' }, ctx.biz.id),
-            () => svc2.moveRoom(res.id, { newRoomId: roomC.id, reason: 'move-2' }, ctx.biz.id),
-        );
-        // Let both movers reach their CAS inside the trigger, then release.
-        await new Promise(r => setTimeout(r, 400));
-        releaseBarrier();
         const results = await racing;
+        expect(writers).toBe(2);
 
         // Exactly one logical move survives; the loser rolls back completely.
         expect(winners(results)).toBe(1);

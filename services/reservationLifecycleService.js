@@ -443,6 +443,13 @@ const markNoShowReservation = async (prisma, { reservationId, businessProfileId 
 
 const checkOutReservation = async (prisma, { reservationId, businessProfileId }) =>
     runConvergent(prisma, reservationId, 'CHECKED_OUT', async (tx) => {
+        // A room move can change the room we must release. The first folio
+        // writer can also create a tab where there was no row to lock. Take
+        // the same stay lock first, then read both the room and the bill.
+        if (businessProfileId && typeof tx.$queryRaw === 'function') {
+            await tx.$queryRaw`SELECT id FROM "Reservation"
+                WHERE id = ${reservationId} AND "businessProfileId" = ${businessProfileId} FOR UPDATE`;
+        }
         const reservation = await loadAggregate(tx, reservationId);
         if (!reservation || !businessProfileId || reservation.businessProfileId !== businessProfileId) {
             throw fail('RESERVATION_NOT_FOUND', 'Reservation not found.');

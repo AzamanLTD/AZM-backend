@@ -714,7 +714,7 @@ async function changeBookedRoom(tx, { reservation, targetRoom, businessProfileId
     });
     if (why) throw refusal(409, why, roomAvailability.reasonText(why, reservation));
     const moved = await tx.reservation.updateMany({
-        where: { id: reservation.id, businessProfileId, serviceItemId: reservation.serviceItemId, status: reservation.status },
+        where: { id: reservation.id, businessProfileId, serviceItemId: reservation.serviceItemId, status: reservation.status, updatedAt: reservation.updatedAt },
         data: {
             serviceItemId: targetRoom.id,
             // A booking tied to a branch follows its room there.
@@ -739,11 +739,12 @@ async function moveFigures(prisma, reservation) {
 
 /**
  * POST /hotel/front-desk/:reservationId/move-room { newRoomId, reason }.
+ * Newer clients also send expectedRoomId and expectedStatus from the desk.
  * A guest in the hotel moves now: the new room must be ready, and the old one
  * goes to its clean in the same step. A guest who has not arrived gets another
  * room for their dates (changeBookedRoom). { ok, reservation, price }.
  */
-HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, reason }, businessProfileId) {
+HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, reason, expectedRoomId, expectedStatus } = {}, businessProfileId) {
     // r33/Wave1.2 — room-move concurrency authority.
     //
     // The previous implementation read the reservation, its current room, and
@@ -763,8 +764,8 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
     //   1. The reservation is read inside the transaction (authoritative
     //      current room + business scope).
     //   2. The reservation move is a CAS FIRST: updateMany on
-    //      { id, businessProfileId, serviceItemId: oldRoomId } — if a
-    //      concurrent mover already changed the room, this returns 0 and the
+    //      the same room, status and revision. If another worker already
+    //      changed or checked out the stay, this returns 0 and the
     //      whole move rolls back. The r31 capacity trigger evaluates the move
     //      at this instant: the target room must still be AVAILABLE and the
     //      interval unclaimed, or the trigger refuses the move itself.
@@ -777,6 +778,11 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
     //      so it can never release a room some other reservation has claimed.
     // Every losing or failing path rolls back to the exact prior state.
     if (!businessProfileId) throw new Error('Business profile context is required.');
+    if ((expectedRoomId !== undefined && (typeof expectedRoomId !== 'string' || !expectedRoomId ||
+        expectedRoomId.length > 128 || /[\s\x00-\x1f]/.test(expectedRoomId))) ||
+        (expectedStatus !== undefined && !['PENDING', 'CONFIRMED', 'CHECKED_IN'].includes(expectedStatus))) {
+        throw refusal(400, 'INVALID_INPUT', 'Check the original room and booking status.');
+    }
     if (!newRoomId || typeof newRoomId !== 'string') throw new Error('A target room id is required.');
 
     // Fail-fast scope guard before opening the transaction: a reservation in
@@ -806,6 +812,10 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
                     where: { id: reservationId, businessProfileId },
                 });
                 if (!reservation) throw new Error('Reservation not found');
+                if ((expectedRoomId !== undefined && expectedRoomId !== reservation.serviceItemId) ||
+                    (expectedStatus !== undefined && expectedStatus !== reservation.status)) {
+                    throw refusal(409, 'BOOKING_CHANGED', 'The stay changed. Review its room and status before moving it.');
+                }
                 const originRoomId = pinnedOriginRoomId ?? reservation.serviceItemId;
                 if (originRoomId === newRoomId) {
                     throw refusal(409, 'SAME_ROOM', 'Reservation is already assigned to this room.');
@@ -843,14 +853,17 @@ HotelOpsService.prototype.moveRoom = async function(reservationId, { newRoomId, 
                 //    AVAILABLE and interval-unclaimed at this instant, which
                 //    is exactly the availability contract the trigger owns.
                 const moved = await tx.reservation.updateMany({
-                    where: { id: reservationId, businessProfileId, serviceItemId: originRoomId },
+                    where: {
+                        id: reservationId, businessProfileId, serviceItemId: originRoomId,
+                        status: 'CHECKED_IN', updatedAt: reservation.updatedAt,
+                    },
                     data: {
                         serviceItemId: newRoomId,
                         metadata: { ...(reservation.metadata || {}), movedFrom: originRoomId, moveReason: reason },
                     },
                 });
                 if (moved.count === 0) {
-                    throw refusal(409, 'BOOKING_CHANGED', 'Reservation was moved concurrently; retry the move.');
+                    throw refusal(409, 'BOOKING_CHANGED', 'The stay changed. Check the front desk again.');
                 }
 
                 // 3. Race-safe target-room claim: this business's room, and

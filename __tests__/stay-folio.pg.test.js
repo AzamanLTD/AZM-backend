@@ -366,6 +366,35 @@ run('the room bill (real PostgreSQL)', () => {
         expect(late.status).toBe(409);
     });
 
+    test('a desk cash review binds room, tab and exact lines even at the same total', async () => {
+        const h = await seedHotel();
+        const stay = await walkIn(h, await seedUser('g'));
+        const added = await staff(h, 'post', `${stay.id}/charges`, { productId: h.jollof.id, quantity: 2 });
+        const bill = added.body.data;
+        const initialIds = bill.items.map((line) => line.id);
+        expect(initialIds.length).toBeGreaterThan(1);
+        const body = {
+            cashReceived: '1000.00', idempotencyKey: newKey(), expectedTotalGhs: bill.totals.totalGhs,
+            expectedRoomId: h.room.id, expectedTabId: bill.tabId, expectedItemIds: initialIds,
+        };
+        const pay = (patch = {}) => staff(h, 'post', `${stay.id}/settle-cash`, { ...body, ...patch });
+        expect((await pay({ expectedRoomId: null })).status).toBe(400);
+        expect((await pay({ expectedItemIds: initialIds.concat(initialIds[0]) })).status).toBe(400);
+        expect((await pay({ expectedTabId: 'other' })).body.code).toBe('BILL_CHANGED');
+        expect((await pay({ expectedRoomId: 'other' })).body.code).toBe('STAY_CHANGED');
+        // Simulate another desk replacing a line with an equal-price item.
+        const replacement = newKey();
+        await db.dineInTabItem.update({ where: { id: initialIds[1] }, data: { id: replacement } });
+        expect((await pay()).body.code).toBe('BILL_CHANGED');
+        expect(await db.dineInTab.findUnique({ where: { id: bill.tabId } })).toMatchObject({
+            status: 'OPEN', idempotencyKey: null,
+        });
+        const latest = initialIds.map((id) => id === initialIds[1] ? replacement : id);
+        expect((await pay({ expectedItemIds: latest })).body.data).toMatchObject({ settled: true });
+        expect((await pay({ expectedItemIds: [...latest].reverse() })).body.message).toMatch(/Duplicate/);
+        expect((await pay()).body.code).toBe('IDEMPOTENCY_KEY_CONFLICT');
+    });
+
     test('R3: paid in cash at the desk', async () => {
         const h = await seedHotel();
         const guest = await seedUser('g');
