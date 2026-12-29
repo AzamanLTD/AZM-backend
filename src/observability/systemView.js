@@ -106,10 +106,12 @@ async function activity(prisma) {
 }
 
 async function databaseSize(prisma) {
+    // Unlike an indexed count, sizing walks the database files. Give only
+    // this shared ten-minute sample the same bound as the reachability probe.
     const [[row]] = await limited(prisma, [prisma.$queryRaw`
         SELECT pg_database_size(current_database())::float8 AS size,
                (SELECT count(*) FROM pg_stat_activity WHERE datname = current_database())::int AS connections,
-               current_setting('max_connections')::int AS allowed`]);
+               current_setting('max_connections')::int AS allowed`], 3000);
     return { sizeBytes: Number(row.size), connections: Number(row.connections), maxConnections: Number(row.allowed) };
 }
 
