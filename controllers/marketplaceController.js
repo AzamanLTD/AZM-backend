@@ -529,7 +529,9 @@ const parcelRequests = require('../services/businessOS/parcelRequests');
 exports.requestParcel = parcelAnswer(async (db, req) => ({ request: await parcelRequests.create(db, req.user.id, req.body || {}, req.app) }));
 exports.parcelRequests = parcelAnswer((db, req) => parcelRequests.mine(db, req.user.id, req.query.cursor));
 exports.cancelParcelRequest = parcelAnswer(async (db, req) => ({ request: await parcelRequests.cancel(db, req.user.id, req.params.id, req.app) }));
-exports.myParcels = parcelAnswer(async (db, req) => ({ parcels: await require('../services/businessOS/cargoService').myParcels(db, { userId: req.user.id }) }));
+exports.myParcels = parcelAnswer((db, req) => require('../services/businessOS/cargoService').myParcels(db, {
+    userId: req.user.id, cursor: req.query.cursor,
+}));
 exports.myParcel = parcelAnswer(async (db, req) => ({ parcel: await require('../services/businessOS/cargoService').myParcel(db, { userId: req.user.id, parcelId: req.params.id }) }));
 
 // ── TRANSIT TRIP MANAGEMENT (business portal) ────────────────────────────────
