@@ -81,6 +81,7 @@ const DENY_ROUTES = Object.freeze([
     // staff and payroll money that creates a new obligation
     'POST /api/business-os/payroll/process', 'POST /api/business-os/ewa/withdraw', 'POST /api/business-os/employees/my-ewa-request',
     'POST /api/business-os/pos/order', 'POST /api/business-os/pos/cash-sale', 'POST /api/business-os/transit/counter/sales',
+    'POST /api/business-os/hotel/stays/:reservationId/charges/reviewed',
     'POST /api/business-os/hotel/stays/:reservationId/charges', 'POST /api/business-os/hotel/stays/:reservationId/charge-table',
     'POST /api/business-os/invoices/process-recurring', 'POST /api/business-os/invoices/:id/enable-recurring', 'POST /api/business-os/retail/purchase-orders',
 ]);
