@@ -147,3 +147,64 @@ describe('the switch off', () => {
         expect(await folio.isEnabled({})).toBe(false);
     });
 });
+
+describe('reviewed desk charges', () => {
+    const charge = {
+        reservationId: 'r1', businessProfileId: 'b1', actorId: 7, name: 'Laundry', priceGhs: '7.10', quantity: 3,
+        review: { expectedRoomId: 'room1', expectedTabId: 'tab1', expectedItemIds: [], expectedTotalGhs: null },
+        financialOperation: { id: 'op1' },
+    };
+
+    function desk() {
+        const tx = {
+            $queryRaw: jest.fn(),
+            $queryRawUnsafe: jest.fn(),
+            reservation: { findUnique: async () => ({ id: 'r1', businessProfileId: 'b1', status: 'CHECKED_IN', serviceItemId: 'room1' }) },
+            hotelRoom: { findFirst: async () => ({ id: 'room1' }) },
+            dineInTab: { findUnique: async () => ({ id: 'tab1', reservationId: 'r1', businessProfileId: 'b1', currency: 'GHS', status: 'OPEN' }) },
+            dineInTabItem: {
+                findMany: async () => [],
+                create: jest.fn(async ({ data }) => ({ ...data, id: 'line1' })),
+            },
+            financialOperation: { updateMany: jest.fn(async () => ({ count: 1 })) },
+        };
+        const prisma = {
+            globalSettings: { findUnique: async () => ({ stayFolioEnabled: true }) },
+            $transaction: (run) => run(tx),
+        };
+        return { prisma, tx };
+    }
+
+    test('an empty, open bill commits one exact line with its non-private receipt', async () => {
+        const { prisma, tx } = desk();
+        const result = await folio.postCharge(prisma, charge);
+        expect(result.item).toMatchObject({ name: 'Laundry', quantity: 3, unitPriceGhs: '7.10', lineTotalGhs: '21.30' });
+        expect(result.receipt).toEqual({
+            success: true, charge: { reservationId: 'r1', roomId: 'room1', tabId: 'tab1', itemId: 'line1' },
+        });
+        expect(tx.financialOperation.updateMany).toHaveBeenCalledWith({
+            where: { id: 'op1', status: 'IN_PROGRESS' },
+            data: { status: 'COMMITTED', statusCode: 201, responseBody: JSON.stringify(result.receipt) },
+        });
+    });
+
+    test('a missing claim, stale bill or invalid amount never posts', async () => {
+        const { prisma, tx } = desk();
+        for (const [patch, code] of [
+            [{ financialOperation: null }, 'IDEMPOTENCY_UNAVAILABLE'],
+            [{ priceGhs: '7.101' }, 'INVALID_INPUT'],
+            [{ quantity: 100 }, 'INVALID_INPUT'],
+            [{ review: { ...charge.review, expectedItemIds: ['removed'] } }, 'BILL_TOTAL_CHANGED'],
+            [{ review: { ...charge.review, expectedRoomId: 'room2' } }, 'STAY_CHANGED'],
+        ]) {
+            await expect(folio.postCharge(prisma, { ...charge, ...patch })).rejects.toMatchObject({ code });
+        }
+        expect(tx.dineInTabItem.create).not.toHaveBeenCalled();
+    });
+
+    test('losing the claim aborts the item transaction', async () => {
+        const { prisma, tx } = desk();
+        tx.financialOperation.updateMany.mockResolvedValue({ count: 0 });
+        await expect(folio.postCharge(prisma, charge)).rejects.toMatchObject({ code: 'IDEMPOTENCY_STATE_CONFLICT' });
+    });
+});

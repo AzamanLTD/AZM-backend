@@ -10,6 +10,7 @@
 const { EMPLOYEE_PEER_SELECT, OWN_EMPLOYEE_OMIT } = require('./employeeFields');
 const { attentionOf, repairView, picturesOf } = require('./vehicleService');
 const { paperView, PAPER_SELECT } = require('./vehiclePapers');
+const { advanceDuty } = require('./crewService');
 
 const _status = (err, statusCode, code) => Object.assign(err, { statusCode, ...(code ? { code } : {}) });
 const _withStatus = async (fn) => {
@@ -28,7 +29,6 @@ const _cedi = (fn) => {
 };
 
 const CREW_ROLES = ['DRIVER', 'CONDUCTOR', 'ASSISTANT'];
-const ASSIGNMENT_STATUSES = ['ASSIGNED', 'CHECKED_IN', 'ON_DUTY', 'COMPLETED', 'CANCELLED'];
 const ASSIGNMENT_INCLUDE = {
     employee: { select: EMPLOYEE_PEER_SELECT },
     user: { select: { id: true, username: true } },
@@ -190,24 +190,16 @@ class TransitOpsService {
         })).map(_shownAssignment);
     }
 
-    async updateAssignmentStatus(assignmentId, status, businessProfileId) {
+    async updateAssignmentStatus(assignmentId, status, businessProfileId, expectedTripId) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
         const assignment = await this.prisma.driverAssignment.findFirst({
             where: { id: assignmentId, businessProfileId },
         });
-        if (!assignment) throw new Error('Assignment not found.');
-
-        if (!ASSIGNMENT_STATUSES.includes(status)) throw _status(new Error('Choose a valid step.'), 400, 'STATUS_INVALID');
-
-        const updates = { status };
-        if (status === 'CHECKED_IN') updates.checkedInAt = new Date();
-        if (status === 'ON_DUTY') updates.startedAt = new Date();
-        if (status === 'COMPLETED') updates.completedAt = new Date();
-
-        return this.prisma.driverAssignment.update({
-            where: { id: assignmentId },
-            data: updates,
-        });
+        if (!assignment) throw _status(new Error('Assignment not found.'), 404, 'ASSIGNMENT_NOT_FOUND');
+        if (expectedTripId !== undefined && (typeof expectedTripId !== 'string' || !expectedTripId || assignment.tripId !== expectedTripId)) {
+            throw _status(new Error('This person’s trip changed. Review the roster again.'), 409, 'ASSIGNMENT_MOVED');
+        }
+        return advanceDuty(this.prisma, assignment, status);
     }
 
     // The caller's assignments at the workplaces where they are ACTIVE now:

@@ -95,8 +95,14 @@ function buildInventory(src = fs.readFileSync(ROUTES_FILE, 'utf8')) {
         // A guard must appear within the route definition (same statement).
         const segment = lines.slice(i, i + 4).join('\n');
         // requirePermission('key') or requirePermission(['key', 'other']).
-        // Only accept the precise station-scoped form used by the kitchen.
-        const guardMatch = /requirePermission\((\[[^\]]*\]|'[^']+')\)/.exec(segment)
+        // Store-wide stock must use the assigned business grant. Neither
+        // a generic permission nor a neighboring guard proves its scope.
+        const stockRead = m[1] === 'get' && m[2] === '/retail/stock-overview';
+        const guardMatch = stockRead
+            ? /^,\s*requirePermission\(('retail\.view'),\s*\{\s*outlet:\s*'business',\s*useAssignedRights:\s*true,?\s*\}\),/.exec(
+                segment.slice(m.index + m[0].length),
+            )
+            : /requirePermission\((\[[^\]]*\]|'[^']+')\)/.exec(segment)
             || /^,\s*requirePermission\(('[^']+'),\s*\{\s*outlet:\s*'body:locationId',\s*useAssignedRights:\s*true,?\s*\}\),/.exec(
                 segment.slice(m.index + m[0].length),
             );
@@ -172,6 +178,22 @@ describe('r26/P1 — route-coverage inventory (businessOSRoutes.js)', () => {
         const read = src => buildInventory(src).find(r => r.method === 'GET' && r.path === '/duty-handovers');
         expect(classify(read(source.replace("dutyAccess, dutyHandler('list')", "dutyHandler('list')"))).valid).toBe(false);
         expect(classify(read(source.replace("kind !== 'ROOM' && kind !== 'STOCK'", "kind !== 'ROOM'"))).valid).toBe(false);
+    });
+
+    test('the stock overview needs the assigned business-wide stock right', () => {
+        const path = '/retail/stock-overview';
+        const read = source => buildInventory(source).find(r => r.path === path && r.method === 'GET');
+        const src = fs.readFileSync(ROUTES_FILE, 'utf8');
+        expect(read(src).permission).toEqual(['retail.view']);
+        for (const guard of [
+            "requirePermission('retail.view')",
+            "requirePermission('retail.view', { outlet: 'body:locationId', useAssignedRights: true })",
+            "requirePermission('retail.view', { outlet: 'business', useAssignedRights: false })",
+            "requirePermission('retail.manage', { outlet: 'business', useAssignedRights: true })",
+        ]) {
+            const changed = "router.get('/retail/stock-overview', " + guard + ", wrap(handler));";
+            expect(classify(read(changed)).valid).toBe(false);
+        }
     });
 
     test('a kitchen estimate must require the kitchen right and the assigned outlet', () => {

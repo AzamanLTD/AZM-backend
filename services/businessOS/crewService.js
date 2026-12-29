@@ -88,31 +88,79 @@ async function takeOff(db, { businessProfileId, assignmentId }) {
     return { row, removed: true };
 }
 
-/** "I am here", for one's own journey only. A repeat changes nothing. */
-async function checkIn(db, { userId, assignmentId, now = new Date() }) {
-    const missing = () => refusal(404, 'ASSIGNMENT_NOT_FOUND', 'This journey is not on your list any more.');
-    const row = await db.driverAssignment.findFirst({
-        where: { id: String(assignmentId), userId },
-        select: { ...NOTICE_SELECT, employee: { select: { status: true } }, businessProfile: { select: { userId: true } } },
-    });
-    if (!row || (row.employeeId ? row.employee.status !== 'ACTIVE' : row.businessProfile.userId !== userId)) throw missing();
-    const answer = (status, checkedInAt) => ({ id: row.id, status, checkedInAt, tripId: row.tripId });
-    if (['CHECKED_IN', 'ON_DUTY'].includes(row.status)) return answer(row.status, row.checkedInAt);
-    if (row.status !== 'ASSIGNED' || (row.trip && ['CANCELLED', 'ARRIVED', 'COMPLETED'].includes(row.trip.status))) {
-        throw refusal(409, 'JOURNEY_CLOSED', 'This journey is over or was cancelled.');
+const DUTY = new Map([
+    ['CHECKED_IN', { from: 'ASSIGNED', stamp: 'checkedInAt' }],
+    ['ON_DUTY', { from: 'CHECKED_IN', stamp: 'startedAt' }],
+    ['COMPLETED', { from: 'ON_DUTY', stamp: 'completedAt' }],
+]);
+const missing = () => refusal(404, 'ASSIGNMENT_NOT_FOUND', 'This journey is not on your list any more.');
+const closed = () => refusal(409, 'JOURNEY_CLOSED', 'This journey is over or was cancelled.');
+
+function checkTime(row, trip, status, now) {
+    if (status === 'COMPLETED') {
+        // Dated shifts without a trip have no arrival. Trip crew stay on the live roster until arrival.
+        if (trip && !['ARRIVED', 'COMPLETED'].includes(trip.status)) {
+            throw refusal(409, 'TRIP_NOT_ARRIVED', 'Finish this duty after the trip arrives.');
+        }
+        return;
     }
-    const start = new Date(row.trip ? row.trip.departureAt : row.assignmentDate).getTime();
+    if (trip && !['SCHEDULED', 'BOARDING', 'DELAYED', 'ACTIVE', 'DEPARTED'].includes(trip.status)) throw closed();
+    const start = new Date(trip ? trip.departureAt : row.assignmentDate).getTime();
     if (now.getTime() < start - CHECK_IN_EARLY_MS) throw refusal(409, 'TOO_EARLY', `You can check in from ${saidTime(start - CHECK_IN_EARLY_MS)}.`);
-    if (row.trip && now.getTime() > start + CHECK_IN_LATE_MS && row.trip.status !== 'DEPARTED') {
+    if (trip && now.getTime() > start + CHECK_IN_LATE_MS && trip.status !== 'DEPARTED') {
         throw refusal(409, 'JOURNEY_CLOSED', 'The time of this journey has passed.');
     }
-    const { count } = await db.driverAssignment.updateMany({
-        where: { id: row.id, userId, status: 'ASSIGNED' }, data: { status: 'CHECKED_IN', checkedInAt: now },
-    });
-    if (count) return answer('CHECKED_IN', now);
-    const after = await db.driverAssignment.findUnique({ where: { id: row.id }, select: { status: true, checkedInAt: true } });
-    if (!after || !['CHECKED_IN', 'ON_DUTY'].includes(after.status)) throw refusal(409, 'JOURNEY_CLOSED', 'This journey just changed. Look again.');
-    return answer(after.status, after.checkedInAt);
 }
 
-module.exports = { crewOf, tellCrew, tellCrewOf, takeOff, checkIn, NOTICE_SELECT };
+/** The dispatcher and the crew member use the same clock and the same lock order as assignDriver.
+ * The initial read identifies the locks. Check the assignment again once those rows are held, as
+ * a vehicle swap can move it to a new trip and a dismissal can remove the worker's access. */
+async function advanceDuty(db, initial, status, { self = false, now } = {}) {
+    const step = DUTY.get(status);
+    if (!step || (self && status !== 'CHECKED_IN')) throw refusal(400, 'STATUS_INVALID', 'Choose a valid step.');
+    const { id, businessProfileId, employeeId, userId, tripId } = initial;
+    return db.$transaction(async (tx) => {
+        let trip;
+        if (tripId !== null) {
+            [trip] = await tx.$queryRaw`
+                SELECT "status", "departureAt" FROM "TransitTrip"
+                WHERE "id" = ${tripId} AND "businessProfileId" = ${businessProfileId} FOR SHARE`;
+            if (!trip || trip.status === 'CANCELLED') throw closed();
+        }
+        const people = employeeId !== null
+            ? await tx.$queryRaw`
+                SELECT "id" FROM "BusinessEmployee" WHERE "id" = ${employeeId}
+                AND "businessProfileId" = ${businessProfileId} AND "userId" = ${userId} AND "status" = 'ACTIVE' FOR SHARE`
+            : await tx.$queryRaw`
+                SELECT "id" FROM "BusinessProfile" WHERE "id" = ${businessProfileId} AND "userId" = ${userId} FOR SHARE`;
+        if (!people.length) throw missing();
+        await tx.$queryRaw`SELECT "id" FROM "DriverAssignment" WHERE "id" = ${id}
+            AND "businessProfileId" = ${businessProfileId} FOR UPDATE`;
+        const row = await tx.driverAssignment.findFirst({
+            where: { id, businessProfileId, employeeId, userId, tripId },
+        });
+        if (!row) throw missing();
+        if (row.status === 'CANCELLED') throw closed();
+        if (row.status === status || (self && row.status === 'ON_DUTY')) return row;
+        if (row.status === 'COMPLETED') throw closed();
+        if (row.status !== step.from || initial.status !== step.from) {
+            throw refusal(409, 'DUTY_CHANGED', 'Check the current duty before choosing the next step.');
+        }
+        const at = now ?? new Date();
+        checkTime(row, trip, status, at);
+        return tx.driverAssignment.update({
+            where: { id }, data: { status, [step.stamp]: at },
+        });
+    });
+}
+
+/** "I am here", for one's own journey only. A repeat changes nothing. */
+async function checkIn(db, { userId, assignmentId, now }) {
+    if (userId == null) throw missing();
+    const row = await db.driverAssignment.findFirst({ where: { id: String(assignmentId), userId } });
+    if (!row) throw missing();
+    const { id, status, checkedInAt, tripId } = await advanceDuty(db, row, 'CHECKED_IN', { self: true, now });
+    return { id, status, checkedInAt, tripId };
+}
+
+module.exports = { crewOf, tellCrew, tellCrewOf, takeOff, advanceDuty, checkIn, NOTICE_SELECT };

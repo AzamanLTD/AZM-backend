@@ -7,6 +7,8 @@
 //   POST /hotel/stays/:reservationId/open          hotel.folio.view and hotel.folio.post
 //   POST /hotel/stays/:reservationId/charges       hotel.folio.post
 //        { productId } or { name, priceGhs }, quantity
+//   POST /hotel/stays/:reservationId/charges/reviewed   hotel.folio.view and hotel.folio.post
+//        Idempotency-Key, manual charge and the room, tab, item ids and total shown to the desk
 //   POST /hotel/stays/:reservationId/charge-table  hotel.folio.post
 //        { tabId } a restaurant table's open cedi tab, moved onto the room
 //   POST /hotel/stays/:reservationId/finalize      hotel.folio.settle
@@ -32,6 +34,7 @@ const express = require('express');
 const { protect } = require('../middleware/authMiddleware');
 const { protectActive } = require('../middleware/banGuardMiddleware');
 const { requirePermission } = require('../middleware/requirePermission');
+const { idempotency, IDEMPOTENCY_FAILURE_POLICY } = require('../middleware/idempotency');
 const { audit } = require('../utils/audit');
 const logger = require('../src/config/logger');
 const folio = require('../services/stayFolioService');
@@ -106,6 +109,35 @@ router.post('/hotel/stays/:reservationId/open', requirePermission('hotel.folio.v
     }
     return res.json({ success: true, data: await folio.getStaffBill(prisma, { ...stay, includeCashRecord: true }) });
 }));
+
+// The old portal posts directly to /charges. A desk that reviewed the bill
+// uses a distinct route so a missing key can never select the legacy write.
+router.post('/hotel/stays/:reservationId/charges/reviewed',
+    requirePermission('hotel.folio.view'),
+    requirePermission('hotel.folio.post'),
+    (req, res, next) => {
+        const key = req.get('Idempotency-Key');
+        if (key && !/^[A-Za-z0-9_-]{1,128}$/.test(key)) {
+            return res.status(400).json({ success: false, code: 'INVALID_INPUT', message: 'Check the request key.' });
+        }
+        // The authority fingerprints params and body. Bind it to the actual
+        // workplace too, so switching hotels cannot replay a former receipt.
+        req.body = { ...req.body, businessProfileId: req.businessProfileId };
+        next();
+    },
+    idempotency({ failurePolicy: IDEMPOTENCY_FAILURE_POLICY.RELEASE, releaseOn4xx: true }),
+    handle(async (req, res, prisma, bpId) => {
+        const { productId, name, priceGhs, quantity } = req.body;
+        const result = await folio.postCharge(prisma, {
+            reservationId: req.params.reservationId, businessProfileId: bpId, actorId: req.user.id,
+            productId, name, priceGhs, quantity, review: req.body, financialOperation: res.locals.financialOperation,
+        });
+        await record(prisma, req, 'ROOM_BILL_CHARGE', bpId, {
+            tabId: result.tabId, itemId: result.item.id, lineTotalGhs: String(result.item.lineTotalGhs),
+        });
+        await folio.announceBillChange(prisma, getIo(req), { tabId: result.tabId, item: result.item });
+        return res.status(201).json(result.receipt);
+    }));
 
 router.post('/hotel/stays/:reservationId/charges', requirePermission('hotel.folio.post'), handle(async (req, res, prisma, bpId) => {
     const { productId, name, priceGhs, quantity } = req.body || {};

@@ -37,6 +37,7 @@
 'use strict';
 
 const { Prisma } = require('@prisma/client');
+const { commitOperation } = require('../middleware/idempotency');
 const sharedBills = require('./sharedBillService');
 const { isTestingBusiness } = require('./testingBusiness');
 const saleTax = require('./businessOS/saleTax');
@@ -454,7 +455,7 @@ async function getStaffBill(prisma, { reservationId, businessProfileId, includeC
         ...(await billView(prisma, { ...stay, tab })),
         enabled: await isEnabled(prisma, businessProfileId),
         canOpenBill: !tab && stay.reservation.status === 'CHECKED_IN' && !!stay.room,
-        ...(includeCashRecord ? { businessProfileId, reviewedCash: true, cashRecord: await cashRecord(prisma, tab) } : {}),
+        ...(includeCashRecord ? { businessProfileId, reviewedCash: true, reviewedCharges: true, cashRecord: await cashRecord(prisma, tab) } : {}),
     };
 }
 
@@ -483,16 +484,50 @@ async function openStaffBill(prisma, { reservationId, businessProfileId, actorId
  * stay). A posting is not a kitchen order: room service the guest orders
  * from the menu goes to the kitchen; what the hotel posts does not.
  */
-async function postCharge(prisma, { reservationId, businessProfileId, actorId, productId = null, name = null, priceGhs = null, quantity = 1 }) {
+async function postCharge(prisma, {
+    reservationId, businessProfileId, actorId, productId = null, name = null, priceGhs = null, quantity = 1,
+    review = null, financialOperation = null,
+}) {
     await assertEnabled(prisma, businessProfileId);
+    if (review && !financialOperation?.id) throw fail(503, 'IDEMPOTENCY_UNAVAILABLE', 'Unable to reserve this charge.');
+    if (review && (productId || typeof name !== 'string' || !name.trim() || name.trim().length > 200
+        || /[\x00-\x1f]/.test(name.trim()) || typeof priceGhs !== 'string' || !/^\d{1,9}\.\d{2}$/.test(priceGhs)
+        || !Number.isInteger(quantity) || !Array.isArray(review.expectedItemIds)
+        || !review.expectedItemIds.every((id) => typeof id === 'string' && id.length > 0)
+        || typeof review.expectedRoomId !== 'string' || typeof review.expectedTabId !== 'string')) {
+        throw fail(400, 'INVALID_INPUT', 'Check the charge and the room bill.');
+    }
     const qty = Number(quantity);
     if (!Number.isInteger(qty) || qty < 1 || qty > 99) throw fail(400, 'INVALID_INPUT', 'Quantity must be a whole number from 1 to 99.');
     return prisma.$transaction(async (tx) => {
+        if (review) {
+            await tx.$queryRaw`SELECT id FROM "Reservation"
+                WHERE id = ${reservationId} AND "businessProfileId" = ${businessProfileId} FOR UPDATE`;
+        }
         const stay = await staffStay(tx, { reservationId, businessProfileId });
-        const tab = await ensureRoomBill(tx, { ...stay, actorId });
+        const tab = review
+            ? await tx.dineInTab.findUnique({ where: { reservationId } })
+            : await ensureRoomBill(tx, { ...stay, actorId });
+        if (review && (stay.reservation.status !== 'CHECKED_IN' || stay.room?.id !== review.expectedRoomId
+            || !tab || tab.id !== review.expectedTabId || tab.businessProfileId !== businessProfileId)) {
+            throw fail(409, 'STAY_CHANGED', 'The stay changed. Check the front desk again.');
+        }
         await sharedBills.lockTabRow(tx, tab.id);
         const locked = await tx.dineInTab.findUnique({ where: { id: tab.id } });
         if (locked.status !== 'OPEN') throw fail(409, 'BILL_CLOSED', 'This room bill has been brought or settled.');
+        if (review) {
+            // A second operator may be looking at the same original bill. Even
+            // with a different key they must review the changed lines first.
+            const items = await tx.dineInTabItem.findMany({ where: { dineInTabId: locked.id } });
+            const expected = new Set(review.expectedItemIds);
+            const totals = await totalsOf(tx, locked, items);
+            if (locked.reservationId !== reservationId || locked.businessProfileId !== businessProfileId
+                || locked.currency !== 'GHS' || items.length !== review.expectedItemIds.length
+                || items.some((item) => !expected.has(item.id)) || !totals
+                || review.expectedTotalGhs !== (items.length ? totals.totalGhs : null)) {
+                throw fail(409, 'BILL_TOTAL_CHANGED', 'The bill changed. Review it again before adding charges.');
+            }
+        }
         let lineName = name == null ? '' : String(name).trim();
         let unit;
         if (productId) {
@@ -525,7 +560,14 @@ async function postCharge(prisma, { reservationId, businessProfileId, actorId, p
                 addedBy: actorId,
             },
         });
-        return { item, tabId: tab.id, customerId: locked.customerId };
+        const result = { item, tabId: tab.id, customerId: locked.customerId };
+        if (review) {
+            // The committed receipt contains only the line identity. The desk
+            // reads the latest bill separately, even after a replay.
+            result.receipt = { success: true, charge: { reservationId, roomId: stay.room.id, tabId: tab.id, itemId: item.id } };
+            await commitOperation(tx, financialOperation, 201, result.receipt);
+        }
+        return result;
     });
 }
 

@@ -74,6 +74,7 @@ const { receivePurchaseOrder, purchaseLedger } = require('../services/businessOS
 const suppliers = require('../services/businessOS/supplierService');
 const { withPapers } = require('../services/businessOS/spendingService');
 const sizeStock = require('../services/sizeStock');
+const { stockOverview } = require('../services/businessOS/stockOverview');
 const stockReservations = require('../services/businessOS/stockReservationService');
 const { lowStockAtOf } = require('../services/productStockDisplay');
 const { refuseSkuTaken } = require('../services/businessProductService');
@@ -1347,7 +1348,7 @@ router.get('/restaurant/kds', requirePermission(['restaurant.kitchen.view', 'res
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const board = await svc.restaurantOpsService.getKDSBoard(bpId, req.query);
-    res.json({ success: true, board });
+    res.json({ success: true, board: { ...board, reviewedRelease: true } });
 }));
 
 // A ticket from a dine-in tab sends { dineInTabId, items?: [{ tabItemId,
@@ -1456,11 +1457,14 @@ router.post('/restaurant/kitchen/hold', requirePermission('restaurant.kitchen.ma
     res.json({ success: true, ...result });
 }));
 
-router.post('/restaurant/kitchen/release', requirePermission('restaurant.kitchen.manage'), wrap(async (req, res) => {
+router.post('/restaurant/kitchen/release', requirePermission('restaurant.kitchen.manage', {
+    outlet: 'body:locationId', useAssignedRights: true,
+}), wrap(async (req, res) => {
     const bpId = await getBusinessProfileId(req);
     const result = await kitchenRouting.release(getPrisma(req), bpId, {
         orderIds: req.body?.orderIds,
         locationId: req.body?.locationId,
+        expectedUpdatedAt: req.body?.expectedUpdatedAt,
         actorId: req.user.id,
     });
     res.json({ success: true, ...result });
@@ -1776,7 +1780,7 @@ router.get('/transit/drivers', requirePermission('transit.drivers.manage'), wrap
 router.patch('/transit/drivers/:id/status', requirePermission('transit.drivers.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const assignment = await svc.transitOpsService.updateAssignmentStatus(req.params.id, req.body.status, bpId);
+    const assignment = await svc.transitOpsService.updateAssignmentStatus(req.params.id, req.body?.status, bpId, req.body?.expectedTripId);
     res.json({ success: true, assignment });
 }));
 
@@ -5756,6 +5760,18 @@ router.get('/retail/stock-movements', requirePermission('retail.view'), wrap(asy
 }));
 
 // ── Reserved Stock ───────────────────────────────────────────────────────────
+
+// This is a whole-store inventory. Outlet-only grants do not confer access.
+router.get('/retail/stock-overview', requirePermission('retail.view', {
+    outlet: 'business', useAssignedRights: true,
+}), wrap(async (req, res) => {
+    const bpId = await getBusinessProfileId(req);
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
+    if (req.access && !req.access.can('retail.view', null)) {
+        return res.status(403).json({ success: false, code: 'OUTLET_FORBIDDEN', message: 'Store-wide stock access is required.' });
+    }
+    res.json({ success: true, ...await stockOverview(getPrisma(req), bpId, req.query) });
+}));
 
 // GET /api/business-os/retail/reserved-stock
 // { items: [{ id, stockQty, reservedQty }] }, every tracked product, both
