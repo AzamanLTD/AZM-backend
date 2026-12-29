@@ -40,6 +40,18 @@ const IN_TX = (file, anchor, pattern, test, note) => ({
 });
 
 const RELEASE_EVIDENCE = [
+    {
+        file: 'routes/businessOSStayFolioRoutes.js',
+        key: 'POST /hotel/stays/:reservationId/charges/reviewed',
+        policy: 'RELEASE_5XX',
+        ...IN_TX(
+            'services/stayFolioService.js',
+            'async function postCharge(prisma, {',
+            'await commitOperation(tx, financialOperation, 201, result.receipt);',
+            { file: '__tests__/stay-folio.pg.test.js', name: 'a reviewed desk charge is committed with its receipt and concurrent submissions add only one line' },
+        ),
+    },
+
     // ── admin ───────────────────────────────────────────────────────────────
     {
         file: 'routes/adminRoutes.js',

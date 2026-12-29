@@ -34,7 +34,7 @@ const express = require('express');
 const { protect } = require('../middleware/authMiddleware');
 const { protectActive } = require('../middleware/banGuardMiddleware');
 const { requirePermission } = require('../middleware/requirePermission');
-const { idempotency, IDEMPOTENCY_FAILURE_POLICY } = require('../middleware/idempotency');
+const { idempotency } = require('../middleware/idempotency');
 const { audit } = require('../utils/audit');
 const logger = require('../src/config/logger');
 const folio = require('../services/stayFolioService');
@@ -125,7 +125,7 @@ router.post('/hotel/stays/:reservationId/charges/reviewed',
         req.body = { ...req.body, businessProfileId: req.businessProfileId };
         next();
     },
-    idempotency({ failurePolicy: IDEMPOTENCY_FAILURE_POLICY.RELEASE, releaseOn4xx: true }),
+    idempotency({ failurePolicy: 'RELEASE', releaseOn4xx: true }),
     handle(async (req, res, prisma, bpId) => {
         const { productId, name, priceGhs, quantity } = req.body;
         const result = await folio.postCharge(prisma, {

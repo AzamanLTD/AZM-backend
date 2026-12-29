@@ -57,7 +57,8 @@ describe('release-declaration recovery evidence', () => {
         // 23: the three shared-bill pay routes (my part of a table's bill,
         // the rest of it, and a part a friend sent in chat) commit their
         // claim in the payment.
-        expect(releasing.length).toBe(23);
+        // 24: reviewed room extras write the bill line and replay receipt together.
+        expect(releasing.length).toBe(24);
         expect(on4xxOnly.length).toBe(7); // AZM conversion retired (was the 8th)
     });
 
