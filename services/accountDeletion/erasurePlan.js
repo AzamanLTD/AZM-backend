@@ -262,6 +262,8 @@ const CLASSIFICATION = Object.freeze({
     HotelHousekeepingTask: L(ACTION.RETAIN_SHARED, SHARED),
     DriverAssignment: L(ACTION.RETAIN_SHARED, SHARED),
     BusinessCollaborator: L(ACTION.RETAIN_SHARED, SHARED),
+    StockTransfer: L(ACTION.RETAIN_SHARED, SHARED),
+    StockTransferAction: L(ACTION.RETAIN_SHARED, SHARED),
     SupplierStatementEntry: L(ACTION.RETAIN_SHARED, SHARED),
     PurchaseOrder: L(ACTION.RETAIN_SHARED, SHARED),
     StockCount: L(ACTION.RETAIN_SHARED, SHARED),

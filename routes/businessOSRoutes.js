@@ -75,6 +75,7 @@ const suppliers = require('../services/businessOS/supplierService');
 const { withPapers } = require('../services/businessOS/spendingService');
 const sizeStock = require('../services/sizeStock');
 const { stockOverview } = require('../services/businessOS/stockOverview');
+const stockTransfers = require('../services/businessOS/stockTransferService');
 const stockReservations = require('../services/businessOS/stockReservationService');
 const { lowStockAtOf } = require('../services/productStockDisplay');
 const { refuseSkuTaken } = require('../services/businessProductService');
@@ -5773,6 +5774,26 @@ router.get('/retail/stock-overview', requirePermission('retail.view', {
     res.json({ success: true, ...await stockOverview(getPrisma(req), bpId, req.query) });
 }));
 
+const transferContext = req => ({ businessProfileId: req.businessProfileId, actor: req.user, ipAddress: req.ip });
+
+router.get('/retail/stock-transfers', requirePermission('retail.manage', {
+    outlet: stockTransfers.entryOutlet, useAssignedRights: true,
+}), wrap(async (req, res) => {
+    res.json({ success: true, ...await stockTransfers.list(getPrisma(req), transferContext(req)) });
+}));
+
+router.post('/retail/stock-transfers', requirePermission('retail.manage', {
+    outlet: stockTransfers.entryOutlet, useAssignedRights: true,
+}), wrap(async (req, res) => {
+    res.json({ success: true, ...await stockTransfers.write(getPrisma(req), transferContext(req), req.body) });
+}));
+
+router.post('/retail/stock-transfers/:id/actions', requirePermission('retail.manage', {
+    outlet: stockTransfers.entryOutlet, useAssignedRights: true,
+}), wrap(async (req, res) => {
+    res.json({ success: true, ...await stockTransfers.write(getPrisma(req), transferContext(req), req.body, req.params.id) });
+}));
+
 // GET /api/business-os/retail/reserved-stock
 // { items: [{ id, stockQty, reservedQty }] }, every tracked product, both
 // figures from one read. reservedQty is the units set aside for app orders
@@ -5879,18 +5900,32 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
 // reservedQty: units set aside for orders awaiting handover, already off
 // stockQty; null when the product is not tracked or the figure is unknown.
 // A stock keeper needs it as much as the till does.
-router.get('/retail/products/lookup', requirePermission(['orders.view', 'retail.view', 'retail.manage']), wrap(async (req, res) => {
+router.get('/retail/products/lookup', requirePermission(['orders.view', 'retail.view', 'retail.manage'], {
+    outlet: 'query:locationId', useAssignedRights: true,
+}), wrap(async (req, res) => {
     const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const { barcode, sku } = req.query;
-
-    if (!barcode && !sku) return res.status(400).json({ error: 'Provide barcode or sku query param' });
-
+    const bpId = req.businessProfileId || await getBusinessProfileId(req);
+    if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
+    const { barcode, sku, locationId } = req.query;
+    const invalid = (value, limit) => value !== undefined &&
+        (typeof value !== 'string' || !value.trim() || value.length > limit || value.includes('\0'));
+    if ((!barcode && !sku) || invalid(barcode, 100) || invalid(sku, 50) || invalid(locationId, 64)) {
+        return res.status(400).json({ success: false, code: 'INVALID_LOOKUP', message: 'Provide one barcode or SKU.' });
+    }
     const where = { businessProfileId: bpId, isActive: true };
     if (barcode) where.barcode = barcode;
-    else if (sku) where.sku = sku;
+    if (sku) where.sku = sku;
+    if (locationId) {
+        const branch = await prisma.businessLocation.findFirst({
+            where: { id: locationId, businessProfileId: bpId, isActive: true }, select: { id: true },
+        });
+        if (!branch) return res.status(403).json({ success: false, code: 'OUTLET_FORBIDDEN', message: 'Choose an active branch.' });
+    }
+    where.OR = [{ locationId: null }, locationId ? { locationId } : { location: { businessProfileId: bpId, isActive: true } }];
 
-    const product = await prisma.businessProduct.findFirst({
+    // The SKU is unique within the shop. A barcode can identify the same
+    // item on two shelves, or both a shared item and a branch item.
+    const selection = {
         where,
         select: {
             id: true, name: true, priceUsdc: true, sku: true, barcode: true,
@@ -5898,8 +5933,17 @@ router.get('/retail/products/lookup', requirePermission(['orders.view', 'retail.
             supplierId: true, isActive: true, isAvailable: true,
             imageUrls: true, category: true, locationId: true, variants: true, modifierGroups: true, sizeStock: true,
         },
-    });
-
+    };
+    const matches = sku
+        ? [await prisma.businessProduct.findFirst(selection)]
+        : await prisma.businessProduct.findMany({ ...selection, take: 2 });
+    if (matches.length > 1) {
+        return res.status(409).json({
+            success: false, code: 'AMBIGUOUS_BARCODE',
+            message: 'This barcode matches several items. Enter the exact SKU.',
+        });
+    }
+    const [product] = matches;
     if (!product) return res.status(404).json({ error: 'No product matches that barcode/SKU' });
 
     // The price the till will charge: the merchant's confirmed cedi price, as

@@ -3169,6 +3169,7 @@ model BusinessSubcategory {
 }
 
 model BusinessProfile {
+  stockTransfers StockTransfer[]
   shopReceivingAccount ShopReceivingAccount?
   shopReceivingAccountVersions ShopReceivingAccountVersion[]
   outsidePayments      OutsidePayment[]
@@ -4106,6 +4107,56 @@ model PurchaseOrderItem {
   createdAt       DateTime      @default(now())
 
   @@index([purchaseOrderId])
+}
+
+// Distinct branch stock is transferred under one stable dispatch record.
+// Product identities are snapshots. Closing a listing cannot erase its ledger.
+model StockTransfer {
+  id                String   @id @default(uuid())
+  businessProfileId String
+  fromLocationId    String
+  toLocationId      String
+  fromProductId     String
+  toProductId       String
+  fromSku           String   @db.VarChar(50)
+  toSku             String   @db.VarChar(50)
+  barcode           String   @db.VarChar(100)
+  productName       String   @db.VarChar(200)
+  sizeGroup         String?
+  size              String?
+  quantity          Int
+  receivedQty       Int      @default(0)
+  returnedQty       Int      @default(0)
+  createdById       Int
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  businessProfile BusinessProfile       @relation(fields: [businessProfileId], references: [id], onDelete: Restrict)
+  actions         StockTransferAction[]
+
+  @@unique([businessProfileId, id])
+  @@index([businessProfileId, updatedAt, id])
+  @@index([fromProductId])
+  @@index([toProductId])
+}
+
+model StockTransferAction {
+  id                String   @id @default(uuid())
+  transferId        String
+  businessProfileId String
+  requestId         String   @db.VarChar(100)
+  kind              String   @db.VarChar(8)
+  quantity          Int
+  expectedRemaining Int?
+  beforeQty         Int
+  afterQty          Int
+  actorId           Int
+  createdAt         DateTime @default(now())
+
+  transfer StockTransfer @relation(fields: [businessProfileId, transferId], references: [businessProfileId, id], onDelete: Restrict)
+
+  @@unique([businessProfileId, requestId])
+  @@index([businessProfileId, transferId, createdAt])
 }
 
 model StockCount {

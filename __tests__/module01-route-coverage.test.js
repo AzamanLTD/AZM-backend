@@ -98,7 +98,17 @@ function buildInventory(src = fs.readFileSync(ROUTES_FILE, 'utf8')) {
         // Store-wide stock must use the assigned business grant. Neither
         // a generic permission nor a neighboring guard proves its scope.
         const stockRead = m[1] === 'get' && m[2] === '/retail/stock-overview';
-        const guardMatch = stockRead
+        const transfer = m[2] === '/retail/stock-transfers' || m[2] === '/retail/stock-transfers/:id/actions';
+        const lookup = m[1] === 'get' && m[2] === '/retail/products/lookup';
+        const guardMatch = lookup
+            ? /^,\s*requirePermission\((\['orders\.view', 'retail\.view', 'retail\.manage'\]),\s*\{\s*outlet:\s*'query:locationId',\s*useAssignedRights:\s*true,?\s*\}\),/.exec(
+                segment.slice(m.index + m[0].length),
+            )
+            : transfer
+            ? /^,\s*requirePermission\(('retail\.manage'),\s*\{\s*outlet:\s*stockTransfers\.entryOutlet,\s*useAssignedRights:\s*true,?\s*\}\),/.exec(
+                segment.slice(m.index + m[0].length),
+            )
+            : stockRead
             ? /^,\s*requirePermission\(('retail\.view'),\s*\{\s*outlet:\s*'business',\s*useAssignedRights:\s*true,?\s*\}\),/.exec(
                 segment.slice(m.index + m[0].length),
             )
@@ -178,6 +188,26 @@ describe('r26/P1 — route-coverage inventory (businessOSRoutes.js)', () => {
         const read = src => buildInventory(src).find(r => r.method === 'GET' && r.path === '/duty-handovers');
         expect(classify(read(source.replace("dutyAccess, dutyHandler('list')", "dutyHandler('list')"))).valid).toBe(false);
         expect(classify(read(source.replace("kind !== 'ROOM' && kind !== 'STOCK'", "kind !== 'ROOM'"))).valid).toBe(false);
+    });
+
+    test('barcode reads are gated by the requested outlet and its assigned rights', () => {
+        const src = fs.readFileSync(ROUTES_FILE, 'utf8');
+        const lookup = text => buildInventory(text).find(r => r.method === 'GET' && r.path === '/retail/products/lookup');
+        expect(lookup(src).permission).toEqual(['orders.view', 'retail.view', 'retail.manage']);
+        expect(classify(lookup(src.replaceAll("'query:locationId'", "'business'"))).valid).toBe(false);
+    });
+
+    test('each transfer operation starts with the assigned retail management grant', () => {
+        const src = fs.readFileSync(ROUTES_FILE, 'utf8');
+        const transfers = text => buildInventory(text).filter(r => r.path.startsWith('/retail/stock-transfers'));
+        expect(transfers(src).map(r => [r.method, r.path, r.permission])).toEqual([
+            ['GET', '/retail/stock-transfers', ['retail.manage']],
+            ['POST', '/retail/stock-transfers', ['retail.manage']],
+            ['POST', '/retail/stock-transfers/:id/actions', ['retail.manage']],
+        ]);
+        for (const changed of transfers(src.replaceAll('stockTransfers.entryOutlet', "'business'"))) {
+            expect(classify(changed).valid).toBe(false);
+        }
     });
 
     test('the stock overview needs the assigned business-wide stock right', () => {

@@ -374,6 +374,7 @@ const LEFT_OUT = Object.freeze({
     ShopReceivingAccountVersion: 'earlier details of ShopReceivingAccount, kept encrypted with the payments made to them',
 
     DevicePairing: BUSINESS_RECORD, ShopReceiptGrant: BUSINESS_RECORD, ShopPaymentActivity: BUSINESS_RECORD, BusinessPayoutRequest: BUSINESS_RECORD,
+    StockTransfer: BUSINESS_RECORD, StockTransferAction: BUSINESS_RECORD,
     SupplierStatementEntry: BUSINESS_RECORD, PurchaseOrder: BUSINESS_RECORD, BusinessExpenseNote: BUSINESS_RECORD, StockCount: BUSINESS_RECORD, DineInTabLineSplit: BUSINESS_RECORD, KitchenOrder: BUSINESS_RECORD,
     FloorHandover: 'shared workplace record linking a table and both workers’ shifts; personal shifts are exported separately',
     DutyHandover: 'shared workplace record linking room or stock duties and both workers’ shifts; personal shifts and room tasks are exported separately',
