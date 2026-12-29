@@ -143,7 +143,12 @@ async function decline(db, { businessProfileId, actorId, id, reason, app }) {
     if (changed && app) await tellPerson(app, {
         userId: row.userId, title: 'Parcel request declined',
         body: 'Open your parcel requests to see why and choose another departure.',
-        payload: { action: 'OPEN_TRANSIT_TRIPS', route: '/marketplace/transit/my-trips' },
+        // New clients open parcel history. Older versions still understand Trips.
+        payload: {
+            type: 'PARCEL_REQUEST_DECLINED',
+            action: 'OPEN_TRANSIT_TRIPS',
+            route: '/marketplace/transit/my-trips',
+        },
     });
     return view(row);
 }

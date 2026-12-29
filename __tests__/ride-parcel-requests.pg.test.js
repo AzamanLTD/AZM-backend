@@ -77,7 +77,12 @@ run('Ride parcel requests through intake (PostgreSQL)', () => {
         expect((await w.delete(sender, mine + '/' + request.id)).status).toBe(409);
         expect((await intake(request)).status).toBe(409);
         expect(w.notices).toHaveLength(1);
-        expect(w.notices[0]).toMatchObject({ userId: sender.id, actionPayload: { action: 'OPEN_TRANSIT_TRIPS' } });
+        expect(w.notices[0].userId).toBe(sender.id);
+        expect(w.notices[0].actionPayload).toEqual({
+            type: 'PARCEL_REQUEST_DECLINED',
+            action: 'OPEN_TRANSIT_TRIPS',
+            route: '/marketplace/transit/my-trips',
+        });
         for (const value of [request.receiverPhone, request.senderPhone, request.description, 'SIZE']) {
             expect(JSON.stringify(w.notices)).not.toContain(value);
         }
