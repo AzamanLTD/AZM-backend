@@ -414,14 +414,23 @@ class StoryService {
         let count = 0;
         for (;;) {
             const batch = await this.prisma.story.findMany({
-                where: over, select: { id: true, mediaUrl: true }, orderBy: { id: 'asc' }, take: EXPIRE_BATCH,
+                where: over, select: { id: true, mediaUrl: true, eventEndsAt: true }, orderBy: { id: 'asc' }, take: EXPIRE_BATCH,
             });
             if (batch.length === 0) return { count };
-            const removed = await this.prisma.story.deleteMany({ where: { ...over, id: { in: batch.map((s) => s.id) } } });
-            count += removed.count;
-            for (const story of batch) await this._deleteStoryFile(story);
+            const ordinary = batch.filter(s => !s.eventEndsAt);
+            const events = batch.filter(s => s.eventEndsAt);
+            let removed = 0;
+            if (ordinary.length) {
+                removed += (await this.prisma.story.deleteMany({ where: { ...over, id: { in: ordinary.map(s => s.id) } } })).count;
+                for (const story of ordinary) await this._deleteStoryFile(story);
+            }
+            if (events.length) {
+                removed += (await require('./stayEventEntry').expire(this.prisma, events, over)).count;
+                for (const story of events) await this._deleteStoryFile(story);
+            }
+            count += removed;
             // Nothing went although some were found: leave them to the next run.
-            if (removed.count === 0) return { count };
+            if (removed === 0) return { count };
         }
     }
 }

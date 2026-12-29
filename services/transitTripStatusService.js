@@ -277,6 +277,8 @@ const journeyOf = (trip) => {
     return {
         tripId: trip.id,
         status: trip.status,
+        origin: trip.origin?.trim() || null,
+        destination: trip.destination?.trim() || null,
         departureAt: trip.departureAt ? new Date(trip.departureAt).toISOString() : null,
         arrivalAt: trip.arrivalAt ? new Date(trip.arrivalAt).toISOString() : null,
         boardingAt: meta.boardingAt || null,

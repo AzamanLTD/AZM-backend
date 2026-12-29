@@ -90,7 +90,7 @@ const parseMoney = (value, field, { required = false } = {}) => {
 // than a lossy float rounding.
 // The requested currency is material: a same-key retry that switches the
 // till's currency is a different request, not a replay.
-const fingerprintOf = ({ businessProfileId, actorId, tabId, tip, cash, currency = null }) =>
+const fingerprintOf = ({ businessProfileId, actorId, tabId, tip, cash, currency = null, expected }) =>
     crypto.createHash('sha256').update(JSON.stringify({
         businessProfileId: String(businessProfileId),
         actorId: Number(actorId),
@@ -98,6 +98,7 @@ const fingerprintOf = ({ businessProfileId, actorId, tabId, tip, cash, currency 
         tip: tip.toFixed(8),
         cash: cash == null ? null : cash.toFixed(8),
         ...(currency ? { currency } : {}),
+        ...(expected ? { expectedTotalGhs: expected.toFixed(2) } : {}),
     })).digest('hex');
 
 // Being served, or already brought to the guest.
@@ -173,7 +174,7 @@ class DineInCashCloseService {
     // `currency` makes the money's currency explicit at the boundary. 'GHS' takes
     // the native cedi path (exact 2dp carriers, no USDC amount anywhere); omitted
     // keeps the legacy untagged-USDC behaviour for callers that have not opted in.
-    async closeTab({ businessProfileId, actorId, tabId, cashReceived, tipAmount, idempotencyKey, currency = null, io = null }) {
+    async closeTab({ businessProfileId, actorId, tabId, cashReceived, tipAmount, idempotencyKey, currency = null, io = null, expectedTotalGhs }) {
         if (!businessProfileId) throw fail('INVALID_INPUT', 'Business context required.');
         if (!actorId) throw fail('INVALID_INPUT', 'Authentication required.');
         if (!tabId || typeof tabId !== 'string') throw fail('INVALID_INPUT', 'Tab ID required.');
@@ -188,7 +189,12 @@ class DineInCashCloseService {
         const tip = parseMoney(tipAmount, 'tipAmount');
         const cash = cashReceived == null || cashReceived === '' ? null : parseMoney(cashReceived, 'cashReceived');
 
-        const fingerprint = key ? fingerprintOf({ businessProfileId, actorId, tabId, tip, cash, currency: requestedCurrency }) : null;
+        const expected = expectedTotalGhs === undefined ? null : parseMoney(expectedTotalGhs, 'expectedTotalGhs', { required: true });
+        if (expected && (requestedCurrency !== 'GHS' || !expected.gt(0) || expected.dp() > 2 ||
+            !cash || cash.dp() > 2 || !key)) {
+            throw fail('INVALID_INPUT', 'Review the cedi total and cash received, then try again.');
+        }
+        const fingerprint = key ? fingerprintOf({ businessProfileId, actorId, tabId, tip, cash, currency: requestedCurrency, expected }) : null;
 
         // Fast-path replay of a committed close (exact durable result).
         const committed = await this._findIdempotentClose(businessProfileId, key, fingerprint);
@@ -286,6 +292,9 @@ class DineInCashCloseService {
                     const tipQ = q(tip);
                     const grandTotalDec = q(subtotalQ.plus(taxTotalDec).plus(tipQ));
 
+                    if (expected && !grandTotalDec.eq(expected)) {
+                        throw fail('BILL_TOTAL_CHANGED', 'The total changed. Refresh the bill and review the cash again.');
+                    }
                     if (cash != null && cash.lt(grandTotalDec)) {
                         throw fail('INSUFFICIENT_CASH', 'Insufficient cash received.');
                     }

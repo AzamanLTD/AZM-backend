@@ -308,7 +308,7 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
   res.json({
     success: true,
     data: {
-      business: { id: business.id, name: business.businessName, category: business.category, ...testingTag(business) },
+      business: { id: business.id, name: business.businessName, category: business.category, isPausedByOwner: business.isPausedByOwner, ...testingTag(business) },
       hasStorefront: !!hasStorefront,
       products: rows.slice(0, pageSize),
       ...(rows.length > pageSize ? { collectionProducts: rows.slice(pageSize) } : {}),
@@ -1312,6 +1312,24 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
   res.status(201).json({ success: true, data: { order } });
 }));
 
+// A buyer can review their purchase without staff-only fulfilment metadata.
+const customerHistoryFields = {
+  id: true, businessProfileId: true, productId: true, orderRef: true, status: true,
+  title: true, description: true, amountGhs: true, amountUsdc: true, currency: true,
+  createdAt: true, updatedAt: true, deliveredAt: true, completedAt: true, cancelledAt: true,
+  fulfilment: true, shopStage: true, shopStageAt: true, paymentMode: true, escrowId: true,
+  customerNotes: true, locationId: true, expiresAt: true,
+  escrow: { select: { id: true, status: true, currency: true, amountGhs: true, amountUsdc: true, payerSatisfied: true } },
+};
+
+// Keep the earlier wire aliases while reading the current Prisma columns.
+const historyRow = row => ({
+  ...row,
+  businessProfile: { ...row.businessProfile, businessType: row.businessProfile.category,
+    ...(Object.hasOwn(row.businessProfile, 'phoneNumber') ? { contactPhone: row.businessProfile.phoneNumber } : {}) },
+  product: row.product && { ...row.product, imageUrl: Array.isArray(row.product.imageUrls) ? row.product.imageUrls[0] ?? null : null },
+});
+
 // GET /api/storefront/me/orders — customer's storefront order history
 router.get('/me/orders', protect, protectActive, wrap(async (req, res) => {
   const prisma = req.app.get('prisma');
@@ -1325,15 +1343,16 @@ router.get('/me/orders', protect, protectActive, wrap(async (req, res) => {
 
   const orders = await prisma.businessOrder.findMany({
     where,
-    orderBy: { createdAt: 'desc' },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     take: limit + 1,
     ...(cursor ? { skip: 1, cursor: { id: cursor } } : {}),
-    include: {
+    select: {
+      ...customerHistoryFields,
       businessProfile: {
-        select: { id: true, businessName: true, businessType: true, logoUrl: true },
+        select: { id: true, businessName: true, category: true, logoUrl: true },
       },
       product: {
-        select: { id: true, name: true, imageUrl: true, priceUsdc: true },
+        select: { id: true, name: true, imageUrls: true, priceUsdc: true },
       },
     },
   });
@@ -1343,7 +1362,7 @@ router.get('/me/orders', protect, protectActive, wrap(async (req, res) => {
 
   res.json({
     success: true,
-    data: { orders: items, hasMore, nextCursor: hasMore ? items[items.length - 1].id : null },
+    data: { orders: items.map(historyRow), hasMore, nextCursor: hasMore ? items[items.length - 1].id : null },
   });
 }));
 
@@ -1355,19 +1374,20 @@ router.get('/me/orders/:orderId', protect, protectActive, wrap(async (req, res) 
 
   const order = await prisma.businessOrder.findFirst({
     where: { id: orderId, customerId: userId, ...excludingTillOrders() },
-    include: {
+    select: {
+      ...customerHistoryFields,
       businessProfile: {
-        select: { id: true, businessName: true, businessType: true, logoUrl: true, contactPhone: true },
+        select: { id: true, businessName: true, category: true, logoUrl: true, phoneNumber: true },
       },
       product: {
-        select: { id: true, name: true, imageUrl: true, priceUsdc: true, description: true },
+        select: { id: true, name: true, imageUrls: true, priceUsdc: true, description: true },
       },
     },
   });
 
   if (!order) return res.status(404).json({ success: false, message: 'Order not found.' });
 
-  res.json({ success: true, data: { order } });
+  res.json({ success: true, data: { order: historyRow(order) } });
 }));
 
 module.exports = router;

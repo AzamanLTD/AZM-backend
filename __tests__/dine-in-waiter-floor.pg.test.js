@@ -197,6 +197,68 @@ run('the waiter\'s floor (real PostgreSQL)', () => {
 
     const ticketsOf = (tabId) => db.kitchenOrder.findMany({ where: { dineInTabId: tabId }, include: { items: true }, orderBy: { createdAt: 'asc' } });
 
+    test('only one chef estimate wins and the assigned waiter sees it until the dish is ready', async () => {
+        const r = await seedRestaurant();
+        asUser(r.waiter);
+        const opened = await api.open({ tableId: r.t4.id, customerAzamanId: r.customer.azamanId });
+        const { tabId } = opened.body.table;
+        expect((await api.add(tabId, { productId: r.jollof.id, quantity: 1 })).status).toBe(201);
+        expect((await api.confirm(tabId)).status).toBe(200);
+        const [ticket] = await ticketsOf(tabId);
+        const revise = (minutesFromNow, extra = {}) => request(app)
+            .patch(`/api/business-os/restaurant/kds/${ticket.id}/estimate`)
+            .send({ locationId: r.location.id, minutesFromNow, expectedUpdatedAt: ticket.updatedAt.toISOString(), ...extra });
+        const attention = () => request(app).get('/api/dine-in/floor/attention').set('x-azaman-business', r.profile.id);
+        expect((await revise(5)).status).toBe(403);
+        asUser(r.chef);
+        expect((await revise(5, { locationId: null })).status).toBe(409);
+        expect((await revise(0)).status).toBe(400);
+        const edits = await Promise.all([revise(10), revise(25)]);
+        expect(edits.map(e => e.status).sort()).toEqual([200, 409]);
+        const { order } = edits.find(e => e.status === 200).body;
+        const [updated] = await ticketsOf(tabId);
+        expect(updated).toMatchObject({ status: 'NEW', sentAt: ticket.sentAt, prepTimeMinutes: order.prepTimeMinutes });
+        asUser(r.waiter);
+        expect((await attention()).body.estimates).toEqual([{
+            tabId, tableName: 'T4', ticketId: ticket.id, ticketNumber: ticket.ticketNumber,
+            readyBy: new Date(+ticket.sentAt + order.prepTimeMinutes * 60000).toISOString(),
+        }]);
+        expect((await api.table(tabId)).body.table.lines[0].estimatedReadyAt)
+            .toBe(new Date(+ticket.sentAt + order.prepTimeMinutes * 60000).toISOString());
+        asUser(r.chef);
+        expect((await api.bump(ticket.id)).status).toBe(200);
+        const ready = await api.bump(ticket.id);
+        expect(ready.status).toBe(200);
+        expect((await revise(5, { expectedUpdatedAt: ready.body.order.updatedAt })).status).toBe(409);
+        asUser(r.waiter);
+        const floor = await attention();
+        expect(floor.body.estimates).toBeUndefined();
+        expect(floor.body.alerts).toMatchObject([{ tabId, kind: 'READY', ticketId: ticket.id }]);
+        expect((await api.table(tabId)).body.table.lines[0].estimatedReadyAt).toBeNull();
+    });
+
+    test('a held course loses its previous kitchen estimate when sent again', async () => {
+        const r = await seedRestaurant();
+        asUser(r.waiter);
+        const opened = await api.open({ tableId: r.t4.id, customerAzamanId: r.customer.azamanId });
+        const { tabId } = opened.body.table;
+        const added = await api.add(tabId, { productId: r.jollof.id, quantity: 1 });
+        const line = added.body.table.lines[0].tabItemId;
+        expect((await api.confirm(tabId)).status).toBe(200);
+        const [ticket] = await ticketsOf(tabId);
+        asUser(r.chef);
+        const edit = await request(app).patch(`/api/business-os/restaurant/kds/${ticket.id}/estimate`)
+            .send({ locationId: r.location.id, minutesFromNow: 10, expectedUpdatedAt: ticket.updatedAt.toISOString() });
+        expect(edit.status).toBe(200);
+        asUser(r.waiter);
+        for (const action of ['hold', 'fire']) {
+            const result = await request(app).post(`/api/dine-in/floor/tabs/${tabId}/lines/${line}/${action}`).send({});
+            expect(result.status).toBe(200);
+            expect(result.body.table.lines[0].estimatedReadyAt).toBeNull();
+        }
+        expect((await ticketsOf(tabId))[0]).toMatchObject({ status: 'NEW', prepTimeMinutes: null });
+    });
+
     test('a waiter seats a table from the phone, takes the order, confirms it, and serves what is ready', async () => {
         const r = await seedRestaurant();
         asUser(r.waiter);

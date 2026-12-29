@@ -1370,6 +1370,15 @@ router.post('/restaurant/kds', requirePermission('restaurant.kitchen.manage'), w
     res.status(201).json({ success: true, order });
 }));
 
+router.patch('/restaurant/kds/:id/estimate', requirePermission('restaurant.kitchen.manage', {
+    outlet: 'body:locationId', useAssignedRights: true,
+}), wrap(async (req, res) => {
+    const order = await getServices(req).restaurantOpsService.reviseEstimate(
+        req.params.id, await getBusinessProfileId(req), req.body,
+    );
+    res.json({ success: true, order });
+}));
+
 router.patch('/restaurant/kds/:id/status', requirePermission('restaurant.kitchen.manage'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
@@ -5422,6 +5431,18 @@ router.post('/finance/payout', requirePermission(['settings.manage', 'finance.pa
 // =============================================================================
 
 // ── Suppliers ─────────────────────────────────────────────────────────────────
+
+const supplierStatement = require('../services/businessOS/supplierStatement');
+
+router.get('/retail/suppliers/:id/statement', requirePermission('retail.manage'), wrap(async (req, res) => {
+    const statement = await supplierStatement.read(getPrisma(req), req);
+    res.set('Cache-Control', 'no-store').json({ success: true, statement });
+}));
+
+router.post('/retail/suppliers/:id/statement', requirePermission('retail.manage'), wrap(async (req, res) => {
+    const entry = await supplierStatement.record(getPrisma(req), req);
+    res.json({ success: true, entry });
+}));
 
 // GET /api/business-os/retail/suppliers
 router.get('/retail/suppliers', requirePermission('retail.view'), wrap(async (req, res) => {

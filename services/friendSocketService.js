@@ -24,6 +24,7 @@ const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/
 const { previewFor } = require('./messagePreview');
 const crypto = require('crypto');
 const { expiryOf } = require('./chat/disappearing');
+const { recordDirectDelivery } = require('./chat/directDelivery');
 
 const WITH_SENDER = { sender: { select: { id: true, username: true, displayName: true, profilePictureUrl: true } } };
 
@@ -376,16 +377,19 @@ class FriendSocketService {
                     where: { id: friendshipId }, data: { updatedAt: new Date() }
                 });
 
-                const recipientSockets = await this.io.in(`user_${receiverId}`).allSockets();
-                if (recipientSockets.size > 0) {
-                    this.io.to(`user_${senderId}`).emit('message_delivered', {
-                        id: message.id, context: 'friend', status: 'delivered',
-                    });
-                }
                 // Its own check decides whether the phone rings.
                 await pushDirectMessage({ prisma: this.prisma, io: this.io, message });
             } catch (e) {
                 logger.error("SOCKET ERROR:", e); socket.emit('message_error', { reason: 'server_error', localId: data.localId });
+            }
+        });
+
+        socket.on('friend_messages_stored', async (data) => {
+            try {
+                await recordDirectDelivery(this.prisma, this.io, socket, data);
+            } catch (err) {
+                // A phone resubmits its saved page when it reconnects.
+                logger.warn({ code: err.code || err.name }, '[chat] delivery could not be confirmed');
             }
         });
 

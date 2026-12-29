@@ -95,7 +95,11 @@ function buildInventory(src = fs.readFileSync(ROUTES_FILE, 'utf8')) {
         // A guard must appear within the route definition (same statement).
         const segment = lines.slice(i, i + 4).join('\n');
         // requirePermission('key') or requirePermission(['key', 'other']).
-        const guardMatch = /requirePermission\((\[[^\]]*\]|'[^']+')\)/.exec(segment);
+        // Only accept the precise station-scoped form used by the kitchen.
+        const guardMatch = /requirePermission\((\[[^\]]*\]|'[^']+')\)/.exec(segment)
+            || /^,\s*requirePermission\(('[^']+'),\s*\{\s*outlet:\s*'body:locationId',\s*useAssignedRights:\s*true,?\s*\}\),/.exec(
+                segment.slice(m.index + m[0].length),
+            );
         const keys = guardMatch ? [...guardMatch[1].matchAll(/'([^']+)'/g)].map((k) => k[1]) : [];
         const duty = /^,\s*dutyAccess,\s*dutyHandler\('(list|offer|decide)'\)\);/.exec(
             lines[i].slice(m.index + m[0].length),
@@ -168,6 +172,20 @@ describe('r26/P1 — route-coverage inventory (businessOSRoutes.js)', () => {
         const read = src => buildInventory(src).find(r => r.method === 'GET' && r.path === '/duty-handovers');
         expect(classify(read(source.replace("dutyAccess, dutyHandler('list')", "dutyHandler('list')"))).valid).toBe(false);
         expect(classify(read(source.replace("kind !== 'ROOM' && kind !== 'STOCK'", "kind !== 'ROOM'"))).valid).toBe(false);
+    });
+
+    test('a kitchen estimate must require the kitchen right and the assigned outlet', () => {
+        const src = fs.readFileSync(ROUTES_FILE, 'utf8');
+        const path = '/restaurant/kds/:id/estimate';
+        const estimate = source => buildInventory(source).find(r => r.path === path && r.method === 'PATCH');
+        expect(estimate(src).permission).toEqual(['restaurant.kitchen.manage']);
+        const snippet = src.slice(src.indexOf(`router.patch('${path}'`)).split('wrap(async')[0];
+        expect(snippet).toContain("outlet: 'body:locationId'");
+        expect(snippet).toContain('useAssignedRights: true');
+        for (const changed of [snippet.replace('body:locationId', 'business'),
+            snippet.replace('useAssignedRights: true', 'useAssignedRights: false')]) {
+            expect(classify(estimate(changed)).valid).toBe(false);
+        }
     });
 
     test('every guarded route uses a known catalog key', () => {

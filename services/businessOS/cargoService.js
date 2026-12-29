@@ -36,6 +36,13 @@ const NEXT = Object.freeze({
     RETURNED: [],
 });
 const CLOSED = ['DELIVERED', 'RETURNED'];
+// The service writes these exact notes on delivery. Customer history can
+// describe the method without publishing an operator note or the proof URL.
+const HANDOVER_NOTES = Object.freeze({
+    CODE: 'The receiver gave the code',
+    WITHOUT_CODE: 'Handed over without the code',
+    PROOF_LINK: 'Handed over with a photo',
+});
 const hasLeft = (trip) => trip.status === 'DEPARTED' || TRIP_OVER.includes(trip.status);
 const SAID = { PENDING: 'at the station', LOADED: 'on the coach', IN_TRANSIT: 'on the way', DELIVERED: 'handed over', RETURNED: 'returned', LOST: 'marked as lost' };
 const MAX_TRIES = 5;
@@ -182,7 +189,7 @@ async function setStatus(prisma, { businessProfileId, parcelId, status, reason, 
         if (parcel.status === status) return { parcel, changed: false };
         if (!NEXT[parcel.status].includes(status)) throw outOfOrder(parcel);
         const said = ['RETURNED', 'LOST'].includes(status) ? reasonOf(reason)
-            : status === 'DELIVERED' ? 'Handed over without the code' : null;
+            : status === 'DELIVERED' ? HANDOVER_NOTES.WITHOUT_CODE : null;
         const row = await step(tx, parcel, { status, actor, name: status === 'PENDING' ? 'UNLOADED' : status, text: said });
         return { parcel: row, changed: true };
     });
@@ -203,7 +210,7 @@ async function handOver(prisma, { businessProfileId, parcelId, code, actor }) {
             await tx.cargoParcel.update({ where: { id: parcel.id }, data: { handoverTries: { increment: 1 } } });
             return { wrong: true, triesLeft: MAX_TRIES - parcel.handoverTries - 1 };
         }
-        return { parcel: await step(tx, parcel, { status: 'DELIVERED', actor, text: 'The receiver gave the code' }), changed: true };
+        return { parcel: await step(tx, parcel, { status: 'DELIVERED', actor, text: HANDOVER_NOTES.CODE }), changed: true };
     });
     if (out.wrong) throw refusal(409, 'CODE_WRONG', 'That code is not right.', { triesLeft: out.triesLeft });
     return out;
@@ -231,7 +238,7 @@ async function attachProof(prisma, { businessProfileId, parcelId, url, actor }) 
     return prisma.$transaction(async (tx) => {
         const parcel = await held(tx, { businessProfileId, parcelId });
         if (parcel.status === 'IN_TRANSIT') {
-            return { parcel: await step(tx, parcel, { status: 'DELIVERED', actor, text: 'Handed over with a photo', extra: { proofOfDeliveryUrl: url } }), changed: true };
+            return { parcel: await step(tx, parcel, { status: 'DELIVERED', actor, text: HANDOVER_NOTES.PROOF_LINK, extra: { proofOfDeliveryUrl: url } }), changed: true };
         }
         return { parcel: await tx.cargoParcel.update({ where: { id: parcel.id }, data: { proofOfDeliveryUrl: url }, include: { transitTrip: TRIP } }), changed: false };
     });
@@ -344,8 +351,20 @@ const SHOWN = {
 };
 
 /** A parcel as its sender or receiver sees it: no phone number, no price, no staff names or notes. */
-const ownView = (row, userId, includeCode = false) => {
+const ownView = (row, userId, detail = false) => {
     const receiver = row.receiverUserId === userId;
+    const open = detail && !CLOSED.includes(row.status);
+    const blocked = open && Boolean(row.handoverSealed) && row.handoverTries >= MAX_TRIES;
+    const steps = row.events.filter(e => Object.hasOwn(SHOWN, e.step)).map(e => {
+        const entry = { step: e.step, text: SHOWN[e.step](), at: e.at };
+        // A later attachment is not evidence of how the handover happened.
+        if (detail && row.status === 'DELIVERED' && e.step === 'DELIVERED' && e.status === row.status
+            && row.deliveredAt && +e.at === +row.deliveredAt) {
+            const method = Object.keys(HANDOVER_NOTES).find(key => HANDOVER_NOTES[key] === e.note);
+            if (method) entry.handoverMethod = method;
+        }
+        return entry;
+    });
     return {
         id: row.id,
         waybillNumber: row.waybillNumber,
@@ -357,8 +376,9 @@ const ownView = (row, userId, includeCode = false) => {
         operator: { id: row.businessProfile.id, name: row.businessProfile.businessName, logoUrl: row.businessProfile.logoUrl || null },
         trip: row.transitTrip,
         // To say at handover; the sender may pass it on.
-        handoverCode: includeCode && !CLOSED.includes(row.status) ? reads(row) : null,
-        steps: row.events.filter((e) => SHOWN[e.step]).map((e) => ({ step: e.step, text: SHOWN[e.step](), at: e.at })),
+        handoverCode: open && !blocked ? reads(row) : null,
+        ...(blocked ? { codeBlocked: true } : {}),
+        steps,
         createdAt: row.createdAt,
     };
 };

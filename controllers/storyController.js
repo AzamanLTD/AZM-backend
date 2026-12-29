@@ -262,3 +262,42 @@ exports.eventResponse = async (req, res) => {
         return res.status(500).json({ success: false, message: 'Check your event response again.' });
     }
 };
+
+// A QR can be used once. Never log the request body or database parameters.
+const entryHandler = operation => async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    try {
+        const result = await operation(prismaOf(req), req);
+        return res.json({ success: true, ...result });
+    } catch (error) {
+        if (error instanceof StoryError) {
+            return res.status(error.status).json({ success: false, code: error.code, message: error.message });
+        }
+        logger.error({ code: error.code }, '[stories] event attendance unavailable');
+        return res.status(500).json({ success: false, message: 'Could not confirm event attendance.' });
+    }
+};
+
+const entry = require('../services/stayEventEntry');
+exports.eventPass = entryHandler(entry.issue);
+exports.admitGuest = entryHandler(entry.admit);
+exports.eventAttendance = entryHandler(entry.report);
+
+exports.manageEvents = async (req, res) => {
+    const schedule = require('../services/stayEventSchedule');
+    res.set('Cache-Control', 'private, no-store');
+    try {
+        if (req.method === 'GET') {
+            return res.json({ success: true, events: await schedule.list(prismaOf(req), req) });
+        }
+        const { result, removed } = await schedule.change(prismaOf(req), req);
+        if (removed) {
+            const service = req.app.get('storyService');
+            await service.announceRemoval(removed);
+            void service.discardUpload(removed.mediaUrl);
+        }
+        return res.json({ success: true, ...result });
+    } catch (err) {
+        return answerError(res, err, 'manageEvents', 'Refresh the event list to check the current schedule.');
+    }
+};

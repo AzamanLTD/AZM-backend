@@ -34,6 +34,22 @@ const duty = { userId: 42, locationId: 'north', employee: { userId: 42, business
 const db = { user: { findUnique: jest.fn(async () => ({ fcmToken: 'tok' })) },
     shift: { findMany: jest.fn(async () => [duty]) } };
 
+test('only the assigned waiter sees a split dish estimate, once all outstanding portions have times', () => {
+    const sentAt = new Date('2026-12-22T12:00:00Z');
+    const part = prepTimeMinutes => ticket({
+        status: 'PREPARING', sentAt, prepTimeMinutes,
+        items: [{ id: 'i', status: 'PREPARING', quantity: 1, dineInTabItemId: 'l1' }],
+    });
+    const line = (pieces, userId = 42) => floor._internal.tableView({
+        id: 'tab1', waiterUserId: 42, status: 'OPEN', locationId: 'north',
+        items: [{ id: 'l1', name: 'Jollof', quantity: 2 }], kitchenOrders: pieces.map(part),
+    }, { userId, names: new Map() }).lines[0];
+    expect(line([22, 9]).estimatedReadyAt).toEqual(new Date(+sentAt + 22 * 60000));
+    expect(line([null, 9]).estimatedReadyAt).toBeNull();
+    expect(line([9, null]).estimatedReadyAt).toBeNull();
+    expect(line([9, 22], 7).estimatedReadyAt).toBeNull();
+});
+
 describe('the waiter\'s buzz', () => {
     let io;
     beforeEach(() => {

@@ -238,4 +238,4 @@ async function priceEverywhere(prisma, { businessProfileId, grade, body, actor, 
     return { changed: count, ...(await listStations(prisma, { businessProfileId, now })) };
 }
 
-module.exports = { GRADES, FRESH_HOURS, MAX_PRICE_GHS, publicBoards, listStations, sayGrade, dropGrade, stillRight, priceEverywhere };
+module.exports = { gradeOf, GRADES, FRESH_HOURS, MAX_PRICE_GHS, publicBoards, listStations, sayGrade, dropGrade, stillRight, priceEverywhere };

@@ -1,7 +1,7 @@
 'use strict';
 
 jest.mock('../src/config/logger', () => ({ warn: jest.fn(), error: jest.fn() }));
-const { myParcels } = require('../services/businessOS/cargoService');
+const { myParcel, myParcels } = require('../services/businessOS/cargoService');
 
 const createdAt = new Date('2026-01-01T10:00:00.000Z');
 const rows = Array.from({ length: 51 }, (_, i) => ({
@@ -10,6 +10,43 @@ const rows = Array.from({ length: 51 }, (_, i) => ({
     businessProfile: { id: 'store', businessName: 'Transit' },
 }));
 const member = { OR: [{ receiverUserId: 'me' }, { senderUserId: 'me' }] };
+
+test.each([
+    ['The receiver gave the code', 'CODE'],
+    ['Handed over with a photo', 'PROOF_LINK'],
+    ['Handed over without the code', 'WITHOUT_CODE'],
+    ['Other staff details', null],
+])('customer detail discloses just the handover method for %s', async (note, method) => {
+    const event = { step: 'DELIVERED', status: 'DELIVERED', note, at: createdAt, actor: 'Staff' };
+    const row = {
+        ...rows[0], status: 'DELIVERED', deliveredAt: createdAt, events: [event],
+        proofOfDeliveryUrl: 'https://files.example/private.jpg', handoverSealed: 'private',
+    };
+    const findFirst = jest.fn(async () => row);
+    const db = { cargoParcel: { findFirst, findMany: async () => [row] } };
+    const parcel = await myParcel(db, { userId: 'me', parcelId: row.id });
+    expect(findFirst.mock.calls[0][0].where).toEqual({ id: row.id, ...member });
+    expect(parcel.steps).toEqual([{
+        step: 'DELIVERED', text: 'Handed over', at: createdAt,
+        ...(method ? { handoverMethod: method } : {}),
+    }]);
+    expect(parcel.handoverCode).toBeNull();
+    expect(JSON.stringify(parcel)).not.toMatch(/private|Staff|proofOfDeliveryUrl|handoverSealed/);
+    const page = await myParcels(db, { userId: 'me' });
+    expect(page.parcels[0].steps[0].handoverMethod).toBeUndefined();
+    row.deliveredAt = new Date(+createdAt + 1000);
+    expect((await myParcel(db, { userId: 'me', parcelId: row.id })).steps[0].handoverMethod).toBeUndefined();
+});
+
+test('a blocked waybill never exposes the collection code, attempt count or renewal events', async () => {
+    const row = { ...rows[0], handoverSealed: 'private', handoverTries: 5, events: [{ step: 'NEW_CODE' }] };
+    const db = { cargoParcel: { findFirst: async () => row } };
+    const result = await myParcel(db, { userId: 'me', parcelId: row.id });
+    expect(result).toMatchObject({ codeBlocked: true, handoverCode: null, steps: [] });
+    expect(result.handoverTries).toBeUndefined();
+    row.status = 'RETURNED';
+    expect((await myParcel(db, { userId: 'me', parcelId: row.id })).codeBlocked).toBeUndefined();
+});
 
 test('older waybills keep the participant scope even at the same timestamp', async () => {
     const findMany = jest.fn().mockResolvedValueOnce(rows).mockResolvedValueOnce(rows.slice(50));

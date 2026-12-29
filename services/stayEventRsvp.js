@@ -30,6 +30,10 @@ async function respond(db, rawId, userId, body) {
             },
         });
         if (!event) throw new StoryError(404, 'EVENT_UNAVAILABLE', 'This event is no longer available.');
+        if (writing && body.expectedStartsAt !== undefined &&
+            require('./stayEventDates').utc(body.expectedStartsAt)?.getTime() !== event.eventStartsAt.getTime()) {
+            throw new StoryError(409, 'EVENT_CHANGED', 'Check the new event time before responding.');
+        }
         const capacity = event.eventCapacity;
         let going = event.eventRsvps.length > 0;
         let attending = event._count.eventRsvps;

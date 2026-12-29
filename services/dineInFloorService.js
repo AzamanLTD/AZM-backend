@@ -25,6 +25,7 @@ const { Prisma } = require('@prisma/client');
 const kitchenRouting = require('./businessOS/kitchenRoutingService');
 const { RestaurantOpsService } = require('./businessOS/restaurantOpsService');
 const billRequests = require('./dineInBillRequestService');
+const { estimateFor } = require('./floorAttention');
 const saleTax = require('./businessOS/saleTax');
 const live = require('../src/sockets/liveChannels');
 const logger = require('../src/config/logger');
@@ -85,6 +86,7 @@ const TAB_SELECT = Object.freeze({
     kitchenOrders: {
         select: {
             id: true, status: true, ticketNumber: true, station: true, sentAt: true, readyAt: true, createdAt: true, courseHeldAt: true,
+            locationId: true, prepTimeMinutes: true,
             items: { select: { id: true, name: true, quantity: true, status: true, dineInTabItemId: true }, orderBy: { createdAt: 'asc' } },
         },
         orderBy: { createdAt: 'asc' },
@@ -104,8 +106,19 @@ function tableView(tab, { userId, names }) {
     const prices = new Map((tab.items || []).map((i) => [i.id, i]));
     // Dishes a waiter holds back for a later course.
     const heldSince = new Map();
+    const estimates = new Map();
     for (const t of tab.kitchenOrders || []) {
         if (t.status === 'HELD' && t.courseHeldAt) for (const i of t.items || []) if (i.dineInTabItemId) heldSince.set(i.dineInTabItemId, t.courseHeldAt);
+        if (tab.waiterUserId !== userId || !['NEW', 'PREPARING'].includes(t.status)) continue;
+        const by = estimateFor(tab, t);
+        for (const item of t.items || []) {
+            const id = item.dineInTabItemId;
+            if (!id || ['READY', 'SERVED', 'CANCELLED'].includes(item.status)) continue;
+            // A split line has an estimate only when every unfinished part
+            // has one. The last part determines when the line is complete.
+            const previous = estimates.get(id);
+            if (!by || previous === undefined || (previous && by > previous)) estimates.set(id, by);
+        }
     }
     const tickets = (tab.kitchenOrders || []).filter((t) => ACTIVE_TICKET.includes(t.status)).map((t) => ({
         id: t.id,
@@ -150,6 +163,7 @@ function tableView(tab, { userId, names }) {
             note: prices.get(l.tabItemId)?.note || null,
             options: prices.get(l.tabItemId)?.options || [],
             heldAt: heldSince.get(l.tabItemId) || null,
+            estimatedReadyAt: ['SENT', 'PREPARING'].includes(l.kitchenState) ? estimates.get(l.tabItemId) || null : null,
             lineTotalGhs: tab.currency === 'GHS' ? pesewasToGhs(toPesewas(prices.get(l.tabItemId)?.lineTotalGhs)) : null,
         })),
         tickets,

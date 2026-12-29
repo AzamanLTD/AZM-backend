@@ -120,4 +120,17 @@ const problemAnswered = (app, order, { problem, shopName }) => quietly(() => {
     });
 });
 
-module.exports = { ORDER_RIGHTS, problemAsked, problemAnswered, orderPage, newOrder, stageReached, stageTakenBack, branchSet, cancelledByShop, cancelledByCustomer };
+const deliveryFee = (app, order, status) => quietly(async () => {
+    if (status === 'PENDING') {
+        return tellPerson(app, { userId: order.customerId, title: 'Review delivery fee',
+            body: 'Open your order to review the cost before it leaves the shop.',
+            payload: orderPage(order, 'DELIVERY_FEE') });
+    }
+    return tellBusiness(app, {
+        businessProfileId: order.businessProfileId, rights: ORDER_RIGHTS, type: 'ORDER_TRACKING',
+        opens: 'ORDER', except: order.customerId, title: status === 'ACCEPTED' ? 'Delivery fee accepted' : 'Delivery fee declined',
+        body: 'Open the order to review the next step.', ids: { orderId: order.id, orderRef: order.orderRef },
+    });
+});
+
+module.exports = { deliveryFee, ORDER_RIGHTS, problemAsked, problemAnswered, orderPage, newOrder, stageReached, stageTakenBack, branchSet, cancelledByShop, cancelledByCustomer };
