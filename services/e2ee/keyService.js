@@ -66,6 +66,9 @@ class E2EEKeyService {
 
         // Server-side verification BEFORE persistence: fail closed on any
         // forged or misbound key (docs/e2ee-protocol.md §3).
+        // Registration may be the first call in a fresh server process.
+        // Neither a fingerprint lookup nor a test bootstrap is a prerequisite.
+        await protocol.init();
         if (!protocol.verifyDeviceBinding({ signingPublicKeyB64: signingPublicKey, identityPublicKeyB64: identityPublicKey, bindingSignatureB64: identityBindingSignature })) {
             throw e2eeError('Identity binding signature verification failed.', 400, 'E2EE_BINDING_INVALID');
         }

@@ -42,6 +42,23 @@ suite('Friendship-scoped envelope delivery', () => {
         else process.env.AZM_E2EE_ENABLED = was;
         await prisma.$disconnect();
     });
+    test('a fresh directory can enroll its first signed device before any fingerprint lookup', async () => {
+        // Generate on the client side without initializing the server protocol.
+        const client = require('libsodium-wrappers');
+        await client.ready;
+        const keys = client.crypto_sign_keypair();
+        const encode = value => Buffer.from(value).toString('base64');
+        const sign = text => encode(client.crypto_sign_detached(Buffer.from(text), keys.privateKey));
+        const signingPublicKey = encode(keys.publicKey);
+        const identityPublicKey = encode(client.crypto_box_keypair().publicKey);
+        const publicKey = encode(client.crypto_box_keypair().publicKey);
+        const entry = await service.registerDevice({
+            userId: outsider.id, deviceId: 'first-device', signingPublicKey, identityPublicKey,
+            identityBindingSignature: sign(`azaman-e2ee-v1-device-bind|${identityPublicKey}|${signingPublicKey}`),
+            signedPreKey: { keyId: 1, publicKey, signature: sign(`azaman-e2ee-v1-spk|1|${publicKey}`) },
+        });
+        expect(entry.deviceId).toBe('first-device');
+    });
     test('the REST handler refuses an envelope while disabled even with ordinary content attached', async () => {
         process.env.AZM_E2EE_ENABLED = 'false';
         try {
