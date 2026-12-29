@@ -300,6 +300,7 @@ class StoryService {
             where: { id },
             select: {
                 id: true, userId: true, mediaUrl: true, businessProfileId: true,
+                eventStartsAt: true, eventEndsAt: true,
                 businessProfile: { select: { userId: true } },
             },
         });
@@ -321,6 +322,15 @@ class StoryService {
         const id = storyIdOf(storyId);
         const story = await this._ownStory(id, userId);
         if (!story) return { alreadyGone: true };
+
+        // Scheduled posters have guest commitments. A plain deletion would
+        // cascade through the RSVP list without sending change notices. Only
+        // the venue schedule can cancel a future listing. Once open, the
+        // expiry job archives attendance before releasing the guest list.
+        if (story.eventStartsAt || story.eventEndsAt) {
+            throw new StoryError(409, 'EVENT_SCHEDULE_REQUIRED',
+                'Manage this listing in Stay events. Only upcoming events can be cancelled.');
+        }
 
         const removed = await this.prisma.$transaction(async (tx) => {
             await tx.storyHighlightItem.deleteMany({ where: { storyId: id } });
