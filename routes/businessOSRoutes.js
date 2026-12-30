@@ -2050,16 +2050,20 @@ router.post('/transit/irops/reassign', requirePermission('transit.trips.manage')
     // everything back. Never rolls the reassignment back.
     let told = null;
     try {
-        const seatMoves = new Map(result.seatChanges.map((c) => [c.bookingId, c]));
+        const { notifyTripPassengers, reassignedBody, REASSIGNMENT_TITLE } = require('../services/transitPassengerNotice');
+        // One ticket can cover several seats. Keep each set of changes in
+        // that booking's message, away from the shared trip event.
+        const seatMoves = Map.groupBy(result.seatChanges, (change) => change.bookingId);
         const plate = targetVehicle.licensePlate ? ` (${targetVehicle.licensePlate})` : '';
         const when = new Date(result.newTrip.departureAt).toISOString().slice(11, 16);
-        told = await require('../services/transitPassengerNotice').notifyTripPassengers(prisma, {
+        told = await notifyTripPassengers(prisma, {
             tripId: result.newTrip.id,
-            title: 'Your coach has changed',
+            bookingIds: result.bookingIds,
+            title: REASSIGNMENT_TITLE,
             action: 'TRANSIT_TRIP_REASSIGNED',
             notify: req.app.get('notificationService') || null,
             extra: { fromTripId: sourceTripId, newTripId: result.newTrip.id, departureAt: result.newTrip.departureAt, ...(reason ? { reason: String(reason).slice(0, 200) } : {}) },
-            bodyFor: (b) => require('../services/transitPassengerNotice').reassignedBody(b, {
+            bodyFor: (b) => reassignedBody(b, {
                 trip: result.newTrip, plate, when, moved: seatMoves.get(b.id),
             }),
         });
@@ -2072,9 +2076,10 @@ router.post('/transit/irops/reassign', requirePermission('transit.trips.manage')
     res.json({
         success: true,
         passengersTold: told ? told.told : null,
-        // Counter tickets without the app: told by SMS, or not reachable.
-        passengersToldBySms: told ? (told.bySms || 0) : null,
-        passengersNotReached: told ? (told.notReached || 0) : null,
+        // The desk needs to follow up on both missed counter notifications
+        // and failed app notices. A failed lookup leaves the counts unknown.
+        passengersToldBySms: told ? told.bySms : null,
+        passengersNotReached: told ? told.notReached + told.failed : null,
         message: `Reassigned ${result.passengerCount} passengers and ${result.cargoCount} cargo items to replacement vehicle`,
         newTripId: result.newTrip.id,
         crewCount: result.crewCount, crewTold,

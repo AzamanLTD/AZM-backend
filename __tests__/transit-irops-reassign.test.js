@@ -223,6 +223,143 @@ describe('reassignment moves seats, bookings, vehicle and counters together', ()
     });
 });
 
+describe('notices after a committed coach replacement', () => {
+    function changedSeats() {
+        const db = world({ targetLayout: [seat('5A', 'VIP'), seat('5B', 'VIP'), seat('2B'), seat('2C'), seat('3A', 'ECONOMY')] });
+        db.transitBooking.forEach((booking, i) => { booking.customerId = 701 + i; });
+        return db;
+    }
+
+    test('one private notice per moved booking includes every changed seat, even for a group', async () => {
+        const db = changedSeats();
+        const { a } = app(db);
+        const prisma = a.get('prisma');
+        const commit = prisma.$transaction;
+        prisma.$transaction = async (work) => {
+            const result = await commit(work);
+            // A new buyer can book the replacement while the notices are going out.
+            db.transitBooking.push({ id: 'later', customerId: 705, tripId: result.newTrip.id, status: 'CONFIRMED' });
+            return result;
+        };
+        const sendNotification = jest.fn();
+        a.set('notificationService', { sendNotification });
+        const shared = jest.spyOn(require('../src/sockets/liveChannels'), 'emitTrip');
+        try {
+            const res = await reassign(a, OWNER);
+            expect(res.status).toBe(200);
+            expect(res.body).toMatchObject({ success: true, passengersTold: 3, passengersToldBySms: 0, passengersNotReached: 0 });
+            expect(res.body).not.toHaveProperty('bookingIds');
+            const sent = sendNotification.mock.calls.map(([notice]) => notice);
+            expect(sent.map(n => n.userId).sort()).toEqual([701, 702, 703]);
+            const group = sent.find(n => n.userId === 701);
+            expect(group.actionPayload).toMatchObject({ bookingId: 'bk-paid', tripId: res.body.newTripId });
+            expect(group.body).toContain('1A to 5A');
+            expect(group.body).toContain('2A to 2B');
+            expect(group.body).toContain('cancel in the app');
+            expect(JSON.stringify(group)).not.toMatch(/bk-hold|bk-boarded|1B|5B/);
+            const single = sent.find(n => n.userId === 702);
+            expect(single.body).toContain('Your seat is now 5B (was 1B)');
+            expect(JSON.stringify(single)).not.toMatch(/bk-paid|1A|5A|2A|2B/);
+            const unchanged = sent.find(n => n.userId === 703);
+            expect(unchanged.body).toContain('another coach');
+            expect(unchanged.body).not.toMatch(/seat/i);
+            expect(shared).toHaveBeenCalledTimes(1);
+            expect(JSON.stringify(shared.mock.calls)).not.toMatch(/bookingId|bk-|seat|1A|5A|2A|2B|1B|5B/);
+        } finally {
+            shared.mockRestore();
+        }
+    });
+
+    test('a long route still fits every change on the group counter ticket into one queued SMS', async () => {
+        const db = changedSeats();
+        db.transitTrip[0].origin = 'A'.repeat(240);
+        db.transitTrip[0].destination = 'B'.repeat(240);
+        db.transitBooking[0].customerId = null;
+        db.transitBooking[0].metadata = { buyer: { phone: '0240000000' } };
+        db.globalSettings = [{ id: 1, rideCounterSmsEnabled: true }];
+        db.businessMessagingConfig = [{ businessProfileId: BIZ, smsConnected: true }];
+        db.businessMessageLog = [];
+        db.notification = [];
+        const { a } = app(db);
+        const res = await reassign(a, OWNER);
+        expect(res.status).toBe(200);
+        expect(res.body).toMatchObject({ passengersTold: 2, passengersToldBySms: 1, passengersNotReached: 0 });
+        expect(db.businessMessageLog).toHaveLength(1);
+        const [sms] = db.businessMessageLog;
+        expect(sms).toMatchObject({ status: 'QUEUED', recipient: '0240000000' });
+        expect(sms.message).toContain('1A to 5A');
+        expect(sms.message).toContain('2A to 2B');
+        expect(sms.message).toContain('See the counter before departure.');
+        expect(sms.message).not.toMatch(/cancel in the app|bk-|1B|5B/);
+        expect(db.notification).toHaveLength(2);
+        expect(JSON.stringify(db.notification)).not.toMatch(/0240000000|bk-paid|1A|5A|2A|2B/);
+    });
+
+    test('a failed app notice and a counter buyer without a phone both need follow-up, with no duplicate change', async () => {
+        const db = changedSeats();
+        db.transitBooking[1].customerId = null;
+        const { a } = app(db);
+        const sendNotification = jest.fn().mockRejectedValueOnce(new Error('unavailable'));
+        a.set('notificationService', { sendNotification });
+        const res = await reassign(a, OWNER);
+        expect(res.status).toBe(200);
+        expect(res.body).toMatchObject({ success: true, passengersTold: 1, passengersToldBySms: 0, passengersNotReached: 2 });
+        expect(sendNotification.mock.calls.map(([n]) => n.userId)).toEqual([701, 703]);
+        const replay = await reassign(a, OWNER);
+        expect(replay.status).toBe(409);
+        expect(replay.body.code).toBe('TRIP_NOT_REASSIGNABLE');
+        expect(sendNotification).toHaveBeenCalledTimes(2);
+        expect(db.transitTrip).toHaveLength(2);
+        expect(db.transitBooking[0].tripId).toBe(res.body.newTripId);
+    });
+
+    test('an unavailable notice list leaves the counts unknown and the replacement committed', async () => {
+        const db = changedSeats();
+        const { a } = app(db);
+        a.get('prisma').transitBooking.findMany = jest.fn().mockRejectedValue(new Error('unavailable'));
+        const res = await reassign(a, OWNER);
+        expect(res.status).toBe(200);
+        expect(res.body).toMatchObject({ success: true, passengersTold: null, passengersToldBySms: null, passengersNotReached: null });
+        expect(db.transitTrip).toHaveLength(2);
+        expect(db.transitBooking[0].tripId).toBe(res.body.newTripId);
+    });
+
+    test('an unexpected queue error does not interrupt the other bookings or repeat the replacement', async () => {
+        const db = changedSeats();
+        db.transitBooking[0].customerId = null;
+        const { a } = app(db);
+        const sendNotification = jest.fn();
+        a.set('notificationService', { sendNotification });
+        const queue = jest.spyOn(require('../services/transitCounterSaleService'), 'queueSms').mockRejectedValueOnce(new Error('queue unavailable'));
+        try {
+            const res = await reassign(a, OWNER);
+            expect(res.status).toBe(200);
+            expect(res.body).toMatchObject({ success: true, passengersTold: 2, passengersToldBySms: 0, passengersNotReached: 1 });
+            expect(queue).toHaveBeenCalledTimes(1);
+            expect(sendNotification.mock.calls.map(([n]) => n.userId)).toEqual([702, 703]);
+            expect(db.transitTrip).toHaveLength(2);
+        } finally {
+            queue.mockRestore();
+        }
+    });
+
+    test('a full counter group fits the queue limit and a larger app booking gets a complete fallback', () => {
+        const { REASSIGNMENT_TITLE, reassignedBody } = require('../services/transitPassengerNotice');
+        const trip = { origin: 'Accra', destination: 'Kumasi' };
+        const group = Array.from({ length: 30 }, (_, i) => ({
+            from: String(i).padStart(16, 'A'), to: String(i).padStart(16, 'B'),
+        }));
+        const moved = group.slice(0, 10);
+        const body = reassignedBody({ customerId: null }, { trip, when: '06:20', moved });
+        expect(`${REASSIGNMENT_TITLE}: ${body}`.length).toBeLessThanOrEqual(500);
+        for (const { from, to } of moved) expect(body).toContain(`${from} to ${to}`);
+        const large = reassignedBody({ customerId: 701 }, { trip, when: '06:20', moved: group });
+        expect(large).toContain('Open My trips to check your seats.');
+        expect(large).not.toContain(moved[0].from);
+        expect(large.length).toBeLessThanOrEqual(1000);
+    });
+});
+
 describe('a reassignment that cannot seat everyone changes nothing', () => {
     const untouched = (db) => {
         expect(db.transitTrip).toHaveLength(1);
