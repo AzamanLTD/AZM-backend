@@ -20,6 +20,7 @@
 const logger = require('../src/config/logger');
 
 const LIVE_BOOKING_STATUSES = ['PENDING', 'CONFIRMED', 'IN_PROGRESS'];
+const REASSIGNMENT_TITLE = 'Your coach has changed';
 
 /**
  * @param {object} args
@@ -48,21 +49,21 @@ const notifyTripPassengers = async (prisma, { tripId, title, bodyFor, action, ex
     let bySms = 0;
     let notReached = 0;
     for (const b of bookings) {
-        if (b.customerId == null) {
-            const meta = b.metadata && typeof b.metadata === 'object' ? b.metadata : {};
-            const phone = meta.buyer && typeof meta.buyer === 'object' ? meta.buyer.phone : null;
-            const { queueSms, SMS_NOTICE_EVENT } = require('./transitCounterSaleService');
-            const sms = await queueSms(prisma, {
-                businessProfileId: b.businessProfileId,
-                phone,
-                message: `${String(title)}: ${String(bodyFor(b))}`,
-                eventType: SMS_NOTICE_EVENT,
-            });
-            if (sms.status === 'QUEUED') bySms++;
-            else notReached++;
-            continue;
-        }
         try {
+            if (b.customerId == null) {
+                const meta = b.metadata && typeof b.metadata === 'object' ? b.metadata : {};
+                const phone = meta.buyer && typeof meta.buyer === 'object' ? meta.buyer.phone : null;
+                const { queueSms, SMS_NOTICE_EVENT } = require('./transitCounterSaleService');
+                const sms = await queueSms(prisma, {
+                    businessProfileId: b.businessProfileId,
+                    phone,
+                    message: `${String(title)}: ${String(bodyFor(b))}`,
+                    eventType: SMS_NOTICE_EVENT,
+                });
+                if (sms.status === 'QUEUED') bySms++;
+                else notReached++;
+                continue;
+            }
             if (notify && typeof notify.sendNotification === 'function') {
                 await notify.sendNotification({
                     userId: b.customerId,
@@ -107,10 +108,24 @@ const notifyTripPassengers = async (prisma, { tripId, title, bodyFor, action, ex
  * buyer is sent to the counter instead.
  */
 const reassignedBody = (b, { trip, plate = '', when, moved = null }) => {
-    const seatLine = moved ? ` Your seat is now ${moved.to} (was ${moved.from}).` : '';
+    const moves = Array.isArray(moved) ? moved : moved ? [moved] : [];
+    const counter = b.customerId == null;
+    let seatLine = '';
+    if (moves.length === 1) seatLine = ` Your seat is now ${moves[0].to} (was ${moves[0].from}).`;
+    if (moves.length > 1) seatLine = ` Your seats changed from ${moves.map(({ from, to }) => `${from} to ${to}`).join(', ')}.`;
     const line = `${trip.origin} to ${trip.destination}: you now travel on another coach${plate}, leaving at ${when} (GMT).${seatLine}`;
-    if (b.customerId == null) return `${line} Your ticket stays valid. If this no longer suits you, see the counter before departure.`;
-    return `${line} If this no longer suits you, cancel in the app before departure and you get everything back, fee included.`;
+    const advice = counter
+        ? 'Your ticket stays valid. If this no longer suits you, see the counter before departure.'
+        : 'If this no longer suits you, cancel in the app before departure and you get everything back, fee included.';
+    const message = `${line} ${advice}`;
+    // SMS has 500 characters including the title. Drop long terminal names
+    // before the channel could cut a seat assignment in half.
+    const limit = counter ? 500 - REASSIGNMENT_TITLE.length - 2 : 1000;
+    if (message.length <= limit) return message;
+    const compact = `Departure at ${when} GMT.${seatLine} ${counter ? 'See the counter before departure.' : advice}`;
+    if (compact.length <= limit) return compact;
+    const check = counter ? 'Ask at the counter for your seats.' : 'Open My trips to check your seats.';
+    return `Departure at ${when} GMT. ${check} ${advice}`;
 };
 
-module.exports = { notifyTripPassengers, reassignedBody, LIVE_BOOKING_STATUSES };
+module.exports = { notifyTripPassengers, reassignedBody, REASSIGNMENT_TITLE, LIVE_BOOKING_STATUSES };

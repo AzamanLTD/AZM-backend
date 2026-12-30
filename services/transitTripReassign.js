@@ -119,7 +119,8 @@ const planSeatMoves = ({ seatRows, sourceLayout, targetLayout }) => {
 
 /**
  * The whole reassignment, inside the caller's transaction `tx`.
- * Returns { newTrip, passengerCount, cargoCount, seatChanges }.
+ * The moved booking IDs scope notices to the people on the original coach,
+ * even if someone books the replacement immediately after commit.
  */
 const reassignTripTx = async (tx, { businessProfileId, sourceTripId, targetVehicle, departureAt = null, reason = null }) => {
     // 1. Close the source trip; this holds its row against new bookings.
@@ -214,10 +215,11 @@ const reassignTripTx = async (tx, { businessProfileId, sourceTripId, targetVehic
             data: { tripId: newTrip.id, seatId: m.to },
         });
     }
+    const bookingIds = bookings.map((b) => b.id);
     let passengerCount = 0;
     if (bookings.length) {
         const moved = await tx.transitBooking.updateMany({
-            where: { id: { in: bookings.map((b) => b.id) }, tripId: sourceTripId, status: { in: MOVABLE_BOOKING_STATUSES } },
+            where: { id: { in: bookingIds }, tripId: sourceTripId, status: { in: MOVABLE_BOOKING_STATUSES } },
             data: { tripId: newTrip.id, vehicleId: targetVehicle.id },
         });
         if (moved.count !== bookings.length) {
@@ -229,7 +231,7 @@ const reassignTripTx = async (tx, { businessProfileId, sourceTripId, targetVehic
         // (transitBookingService.cancelTransitBooking), whatever the
         // operator's cancellation rules say.
         const reassigned = { fromTripId: sourceTripId, at: new Date().toISOString(), ...(reason ? { reason: String(reason).slice(0, 500) } : {}) };
-        const metas = await tx.transitBooking.findMany({ where: { id: { in: bookings.map((b) => b.id) } }, select: { id: true, metadata: true } });
+        const metas = await tx.transitBooking.findMany({ where: { id: { in: bookingIds } }, select: { id: true, metadata: true } });
         for (const m of metas) {
             const meta = m.metadata && typeof m.metadata === 'object' && !Array.isArray(m.metadata) ? m.metadata : {};
             await tx.transitBooking.update({ where: { id: m.id }, data: { metadata: { ...meta, reassigned } } });
@@ -262,6 +264,7 @@ const reassignTripTx = async (tx, { businessProfileId, sourceTripId, targetVehic
 
     return {
         newTrip,
+        bookingIds,
         crewCount: crew.count,
         passengerCount,
         cargoCount: movedCargo.count,
