@@ -23,7 +23,10 @@ SELECT 'one_active_device', EXISTS (
     SELECT 1 FROM pg_index i
       JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
     WHERE i.indrelid = to_regclass(format('%I.%I', current_schema(), 'E2EEDevice'))
-      AND i.indisunique AND i.indisvalid AND i.indisready
+      -- Verify the actual release index. A matching definition under a
+      -- different name must not hide a malformed index occupying this name.
+      AND i.indexrelid = to_regclass(format('%I.%I', current_schema(), 'E2EEDevice_one_active_per_user'))
+      AND i.indisunique AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate
       AND i.indnkeyatts = 1 AND a.attname = 'userId' AND NOT a.attisdropped
       AND pg_get_expr(i.indpred, i.indrelid) = '"isActive"'
 )

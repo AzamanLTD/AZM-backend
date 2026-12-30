@@ -296,7 +296,16 @@ Before the pilot, the owner can run `infra/check-friend-approval.sql` in a
 read-only session with the intended application schema first on the search
 path. It checks five database prerequisites without reading account rows.
 A missing active-device index or a missing or disabled trigger blocks the
-pilot. The sender check recognizes this release's function text and may
+pilot. The check looks for `E2EEDevice_one_active_per_user` on the device
+table in that schema. It must immediately enforce uniqueness on the user
+identifier for active rows only. A differently named index cannot certify
+this release. For example, a spare index can temporarily hide an incorrect
+definition under the expected name. A fresh schema and the two approval
+migrations alone do not establish this prerequisite. If the check fails,
+keep the pilot disabled and review the database definition with the owner.
+Never remove user devices to turn the check green.
+
+The sender check recognizes this release's function text and may
 require review after formatting or implementation changes. It is a release
 check, not a proof of correctness. Keep the gate off if any result is false.
 
