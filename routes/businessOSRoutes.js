@@ -75,6 +75,7 @@ const { receivePurchaseOrder, purchaseLedger } = require('../services/businessOS
 const suppliers = require('../services/businessOS/supplierService');
 const { withPapers } = require('../services/businessOS/spendingService');
 const sizeStock = require('../services/sizeStock');
+const { lookupUnit } = require('../services/businessOS/unitReceipts');
 const { stockOverview } = require('../services/businessOS/stockOverview');
 const stockTransfers = require('../services/businessOS/stockTransferService');
 const stockReservations = require('../services/businessOS/stockReservationService');
@@ -5627,6 +5628,9 @@ router.delete('/retail/suppliers/:id', requirePermission('retail.manage'), wrap(
 
 // ── Purchase Orders ──────────────────────────────────────────────────────────
 
+// Serials belong to the shop's inventory staff, even in a testing store.
+const mayUseSerials = req => !req.adminBusinessScope && !req.businessContext?.isAdminImpersonation;
+
 // GET /api/business-os/retail/purchase-orders
 router.get('/retail/purchase-orders', requirePermission('retail.view', {
     outlet: 'business', useAssignedRights: true, strictAssignments: true,
@@ -5638,7 +5642,7 @@ router.get('/retail/purchase-orders', requirePermission('retail.view', {
     const bpId = await getBusinessProfileId(req);
     if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
 
-    res.json({ success: true, ...await purchaseLedger(prisma, bpId, req.query.openBefore) });
+    res.json({ success: true, ...await purchaseLedger(prisma, bpId, req.query.openBefore, mayUseSerials(req)) });
 }));
 
 function checkStockAuthority(tx, req, businessProfileId) {
@@ -5760,6 +5764,10 @@ router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage', {
     const bpId = await getBusinessProfileId(req);
     const { id } = req.params;
     const { status, notes, expectedDate, receiptTrace } = req.body;
+    if (!mayUseSerials(req) && Object.values(receiptTrace || {}).some(line => line?.serialNumbers !== undefined)) {
+        return res.status(403).json({ success: false, message: 'Use a workplace account to register serial numbers.' });
+    }
+    res.set('Cache-Control', 'private, no-store');
     if (receiptTrace !== undefined && status !== 'RECEIVED') {
         return res.status(400).json({ success: false, message: 'Batch details belong to a delivery being received.' });
     }
@@ -5776,7 +5784,7 @@ router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage', {
 
     const existing = await prisma.purchaseOrder.findFirst({
         where: { id, businessProfileId: bpId },
-        select: { id: true, status: true, supplierId: true },
+        select: { id: true, status: true, supplierId: true, poNumber: true },
     });
     if (!existing) return res.status(404).json({ success: false, message: 'Purchase order not found.' });
 
@@ -5799,7 +5807,7 @@ router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage', {
     const result = await prisma.$transaction(async (tx) => {
         let savedTrace;
         if (status === 'RECEIVED') {
-            savedTrace = await receivePurchaseOrder(tx, { context: req.businessContext, businessProfileId: bpId, receiptTrace, supplierId: existing.supplierId, id, data: updateData, sizes: req.body.sizes, came: req.body.came, actor: req.user, ipAddress: req.ip });
+            savedTrace = await receivePurchaseOrder(tx, { context: req.businessContext, businessProfileId: bpId, receiptTrace, supplierId: existing.supplierId, poNumber: existing.poNumber, id, data: updateData, sizes: req.body.sizes, came: req.body.came, actor: req.user, ipAddress: req.ip });
         } else {
             // Conditional on the status checked above: a cancellation or a note
             // that arrives late can never reopen or overwrite a received order,
@@ -5920,11 +5928,29 @@ router.get('/retail/stock-movements', requirePermission('retail.view', {
     const bpId = await getBusinessProfileId(req);
     if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
     const { productId, type, limit, cursor } = req.query;
-    const page = await stockMovements.listStockMovements(getPrisma(req), { businessProfileId: bpId, productId, type, limit, cursor });
+    res.set('Cache-Control', 'private, no-store');
+    const page = await stockMovements.listStockMovements(getPrisma(req), {
+        businessProfileId: bpId, productId, type, limit, cursor, allowSerials: mayUseSerials(req),
+    });
     res.json({ success: true, ...page });
 }));
 
 // ── Reserved Stock ───────────────────────────────────────────────────────────
+
+// Keep the serial out of access logs and return only the original receipt.
+router.post('/retail/serials/lookup', requirePermission('retail.view', {
+    outlet: 'business', useAssignedRights: true, strictAssignments: true,
+}), wrap(async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    if (req.access && !req.access.can('retail.view', null)) {
+        return res.status(403).json({ success: false, code: 'OUTLET_FORBIDDEN', message: 'Store-wide stock access is required.' });
+    }
+    const businessProfileId = await getBusinessProfileId(req);
+    if (!businessProfileId) return res.status(404).json({ success: false, message: 'No business profile found.' });
+    if (!mayUseSerials(req)) return res.status(403).json({ success: false, message: 'Use a workplace account to check serial numbers.' });
+    const receipt = await lookupUnit(getPrisma(req), businessProfileId, req.body);
+    res.json({ success: true, businessProfileId, receipt });
+}));
 
 // This is a whole-store inventory. Outlet-only grants do not confer access.
 router.get('/retail/stock-overview', requirePermission('retail.view', {
@@ -5938,7 +5964,9 @@ router.get('/retail/stock-overview', requirePermission('retail.view', {
     res.json({ success: true, ...await stockOverview(getPrisma(req), bpId, req.query) });
 }));
 
-const transferContext = req => ({ businessProfileId: req.businessProfileId, actor: req.user, ipAddress: req.ip });
+const transferContext = req => ({
+    businessProfileId: req.businessProfileId, actor: req.user, ipAddress: req.ip, impersonating: !mayUseSerials(req),
+});
 
 router.get('/retail/stock-transfers', requirePermission('retail.manage', {
     outlet: stockTransfers.entryOutlet, useAssignedRights: true,

@@ -3,7 +3,7 @@
 param(
     [Parameter(Mandatory)][string]$Portal,
     [Parameter(Mandatory)][string]$App,
-    [ValidateSet('floor','shop','stay','mobility','menu','inspection','overnight','studio')][string[]]$Cases = @('floor','shop','stay','inspection','mobility','overnight','menu','studio'),
+    [ValidateSet('floor','shop','serials','stay','mobility','menu','inspection','overnight','studio')][string[]]$Cases = @('floor','shop','serials','stay','inspection','mobility','overnight','menu','studio'),
     [ValidateRange(1,20)][int]$Rounds = 1,
     [switch]$FuelRequests,
     [switch]$Trace
@@ -20,6 +20,7 @@ $plans = @{
     floor = @{ port = 53117; steps = 'portal.claim','app.switch','portal.return' }
     menu = @{ port = 53128; steps = 'portal.soldout','app.soldout','portal.restore','app.restore' }
     shop = @{ port = 53119; steps = 'portal.stock','app.sell','portal.count','app.correct','portal.deliver','app.restocked','portal.switch' }
+    serials = @{ fixture = 'shop'; port = 53119; steps = 'portal.serial-receive','app.serial-lookup','portal.serial-dispatch','app.serial-transfer' }
     stay = @{ port = 53118; steps = 'portal.assign','app.finish','portal.fail','app.rework','portal.pass','app.closed','portal.switch' }
     inspection = @{ fixture = 'stay'; port = 53118; steps = 'portal.assign','app.finish','portal.fail','app.rework','app.inspect','app.closed' }
     overnight = @{ fixture = 'mobility'; port = 53120; steps = 'app.overnight' }
@@ -41,6 +42,9 @@ for ($round = 1; $round -le $Rounds; $round++) {
         if ($case -eq 'mobility') {
             $env:FUEL_HANDOFF = if ($fuel) { '1' } else { '0' }
             $env:MOBILITY_OVERNIGHT = if ($scenario -eq 'overnight') { '1' } else { '0' }
+        }
+        if ($case -eq 'shop') {
+            $env:SHOP_SERIALS = if ($scenario -eq 'serials') { '1' } else { '0' }
         }
         $key = $case.ToUpperInvariant()
         $env:VITE_API_URL = "http://127.0.0.1:$($plan.port)"
@@ -99,6 +103,7 @@ for ($round = 1; $round -le $Rounds; $round++) {
         } finally {
             if ($case -eq 'mobility') { Remove-Item Env:FUEL_HANDOFF -ErrorAction SilentlyContinue }
             if ($case -eq 'mobility') { Remove-Item Env:MOBILITY_OVERNIGHT -ErrorAction SilentlyContinue }
+            if ($case -eq 'shop') { Remove-Item Env:SHOP_SERIALS -ErrorAction SilentlyContinue }
             if ($case -eq 'floor') { Remove-Item Env:FLOOR_RETURN -ErrorAction SilentlyContinue }
             if (!$server.HasExited) { $server.Kill(); $server.WaitForExit() }
             [Environment]::SetEnvironmentVariable("${key}_LAB", $null, 'Process')

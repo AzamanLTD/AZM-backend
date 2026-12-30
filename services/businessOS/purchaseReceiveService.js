@@ -15,6 +15,7 @@
 // =============================================================================
 
 const { Prisma } = require('@prisma/client');
+const { registerUnits, serialsAvailable } = require('./unitReceipts');
 const { validateReceiptTrace } = require('./receiptTrace');
 const { lockWorkAuthority } = require('../access/lockWorkAuthority');
 const stockMovements = require('./stockMovementService');
@@ -70,7 +71,7 @@ async function receiptLocations(tx, businessProfileId, trace, cameOf) {
     return new Map(rows.map(row => [row.id, row.label]));
 }
 
-async function receivePurchaseOrder(tx, { businessProfileId, id, data, sizes = {}, came: said, receiptTrace, supplierId, actor, context, ipAddress }) {
+async function receivePurchaseOrder(tx, { businessProfileId, id, data, sizes = {}, came: said, receiptTrace, supplierId, poNumber, actor, context, ipAddress }) {
     // CAS: only the first receiver flips an open PO to RECEIVED. Open
     // only, so a receive can never overtake a cancellation that landed
     // after the caller's own check.
@@ -134,6 +135,18 @@ async function receivePurchaseOrder(tx, { businessProfileId, id, data, sizes = {
             before, after: product.stockQty,
         });
     }
+    if (received.some(line => line.receiptTrace?.serialNumbers)) {
+        const names = new Map(items.map(item => [item.id, item.productName]));
+        await registerUnits(tx, { businessProfileId, poNumber, receivedAt: data.receivedDate, lines: received, names });
+        // Audit readers do not necessarily have access to stock. Keep the
+        // identifiers exclusively in the register and the receiver's reply.
+        for (const line of received) {
+            const trace = line.receiptTrace;
+            if (!trace?.serialNumbers) continue;
+            trace.serialCount = trace.serialNumbers.length;
+            delete trace.serialNumbers;
+        }
+    }
     await stockMovements.recordStockChange(tx, 'RECEIPT', { businessProfileId, actor, targetId: id, ipAddress, metadata: { lines: received, ...(didNotCome.length ? { didNotCome } : {}) } });
     return receiptTrace ? confirmed : undefined;
 }
@@ -161,7 +174,7 @@ async function openBoundary(prisma, businessProfileId, id) {
  * The latest orders. A line of one still on its way also has the product's
  * picture and, for a product counted by size, the sizes to choose from.
  */
-async function listPurchaseOrders(prisma, businessProfileId, boundary) {
+async function listPurchaseOrders(prisma, businessProfileId, boundary, allowSerials) {
     const orders = await prisma.purchaseOrder.findMany({
         where: boundary ? olderOpen(businessProfileId, boundary) : { businessProfileId },
         include: { supplier: true, items: true }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: PAGE,
@@ -173,13 +186,18 @@ async function listPurchaseOrders(prisma, businessProfileId, boundary) {
         where: { businessProfileId, id: { in: ids } }, select: { id: true, imageUrls: true, stockQty: true, sizeStock: true, variants: true,
             location: { select: { businessProfileId: true, id: true, label: true, isActive: true } } },
     })).map((p) => [p.id, p]));
+    const serialsReady = allowSerials && [...products.values()].some(p => p.location?.isActive && p.stockQty != null)
+        && await serialsAvailable(prisma);
     return orders.map((order) => (!open(order) ? order : {
         ...order,
         items: order.items.map((item) => {
             const product = products.get(item.productId);
             const outlet = product?.location;
             const trace = outlet?.isActive && outlet.businessProfileId === businessProfileId
-                ? { receiptTrace: { locationId: outlet.id, locationName: outlet.label } } : {};
+                ? { receiptTrace: {
+                    locationId: outlet.id, locationName: outlet.label,
+                    ...(serialsReady && product.stockQty != null ? { serialsAllowed: true } : {}),
+                } } : {};
             return { ...item, ...trace, photoUrl: stockMovements.photoOf(product), sizes: sizeList(product)?.map((s) => s.name) ?? null };
         }),
     }));
@@ -187,9 +205,9 @@ async function listPurchaseOrders(prisma, businessProfileId, boundary) {
 
 // The 100 most recent orders are a display limit. Older open deliveries
 // still contribute to replenishment, including partially received packs.
-async function purchaseLedger(prisma, businessProfileId, openBefore) {
+async function purchaseLedger(prisma, businessProfileId, openBefore, allowSerials = false) {
     const boundary = openBefore === undefined ? null : await openBoundary(prisma, businessProfileId, openBefore);
-    const purchaseOrders = await listPurchaseOrders(prisma, businessProfileId, boundary);
+    const purchaseOrders = await listPurchaseOrders(prisma, businessProfileId, boundary, allowSerials);
     const last = purchaseOrders.at(-1);
     const more = purchaseOrders.length === PAGE && await prisma.purchaseOrder.findFirst({
         where: olderOpen(businessProfileId, last), select: { id: true },

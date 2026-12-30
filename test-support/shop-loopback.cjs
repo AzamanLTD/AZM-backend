@@ -114,11 +114,23 @@ const sql = (...parts) => fs.readFileSync(path.join(root, 'prisma', ...parts), '
         ['switch-first', '2026-01-05', 8],
         ['switch-second', '2026-06-01', 20],
     ];
+    // Enable only for the serial rehearsal so existing handoffs retain
+    // their branchless catalogues, including on older clients.
+    const serials = process.env.SHOP_SERIALS === '1';
     for (const [businessProfileId, hired, stockQty] of switching) {
+        const locationId = businessProfileId + '-branch';
+        const paired = serials && businessProfileId === 'switch-first';
+        if (serials) {
+            await db.businessLocation.create({
+                data: { id: locationId, businessProfileId, label: 'Outlet ' + businessProfileId, address: 'Local lab' },
+            });
+        }
         await hire(5, 'STAFF', ['retail.view', 'retail.manage'], { businessProfileId, hireDate: new Date(hired) });
         await db.businessProduct.create({
             data: {
                 id: businessProfileId + '-soap',
+                ...(serials ? { locationId } : {}),
+                ...(paired ? { sku: 'SOAP-A' } : {}),
                 businessProfileId,
                 name: 'Black soap 100g',
                 slug: businessProfileId + '-soap',
@@ -127,6 +139,20 @@ const sql = (...parts) => fs.readFileSync(path.join(root, 'prisma', ...parts), '
                 stockQty,
             },
         });
+        if (paired) {
+            // A second physical shelf has its own SKU, but the same item
+            // barcode. Only a confirmed receipt should increase its balance.
+            const annex = await db.businessLocation.create({
+                data: { id: 'switch-first-annex', businessProfileId, label: 'Outlet Annex', address: 'Local lab' },
+            });
+            await db.businessProduct.create({
+                data: {
+                    id: 'switch-first-annex-soap', businessProfileId, locationId: annex.id,
+                    name: 'Black soap 100g', slug: 'switch-first-annex-soap',
+                    barcode: '6034000000024', sku: 'SOAP-B', category: 'RETAIL', stockQty: 0,
+                },
+            });
+        }
     }
     // The owner's switch for the cash till has no writer in the API. The tax
     // lands between two pesewas on the first sale, so rounding is exercised.
@@ -146,14 +172,22 @@ const sql = (...parts) => fs.readFileSync(path.join(root, 'prisma', ...parts), '
         next();
     });
     // Only what the round trip uses, in the order the server mounts it.
-    const only = (pattern) => (r, s, next) => (pattern.test(r.path) ? next() : s.sendStatus(404));
+    const only = (pattern, extra) => (r, s, next) => (pattern.test(r.path) || extra?.(r) ? next() : s.sendStatus(404));
     const products = '/api/business';
     app.use(products, only(/^\/(products(\/[^/]+)?|BIZ-SHOP-LAB\/products)$/), req('./routes/businessRoutes'));
     const base = '/api/business-os';
+    const serialRoutes = r => {
+        if (!serials) return false;
+        if (r.path === '/retail/stock-transfers') return r.method === 'GET' || r.method === 'POST';
+        return r.method === 'POST' && (
+            r.path === '/retail/serials/lookup' || /^\/retail\/stock-transfers\/[^/]+\/actions$/.test(r.path)
+        );
+    };
     app.use(
         base,
         only(
             /^\/(employees\/(me|my-workplaces)|pos\/(products|settlement|order)|retail\/(suppliers|purchase-orders(\/[^/]+)?|stock-counts(\/[^/]+\/(reconcile|items\/[^/]+))?|stock-movements|stock-overview|reserved-stock|low-stock|products\/(lookup|[^/]+\/barcode)))$/,
+            serialRoutes,
         ),
     );
     app.use(base, req('./routes/businessOSPosRoutes'));

@@ -631,6 +631,58 @@ run('parcels (PostgreSQL)', () => {
         expect(history.filter(e => e.step === 'DELIVERED')).toHaveLength(1);
     });
 
+    test.each(['CODE', 'WITHOUT_CODE', 'RETURNED'])(
+        'two staff retry collection against %s and only the winning desk can replay its decision',
+        async competing => {
+            const senderPhone = phone();
+            const receiverPhone = phone();
+            const customers = [await account(senderPhone), await account(receiverPhone)];
+            const desk = () => w.staff(biz, ['transit.cargo.manage']);
+            const staff = [await desk(), await desk()];
+            const { parcel, handoverCode } = (await add({ senderPhone, receiverPhone })).body;
+            await set(parcel.id, 'LOADED');
+            const guard = version((await set(parcel.id, 'IN_TRANSIT')).body.parcel);
+            const methods = ['CODE', competing];
+            const submit = i => {
+                if (methods[i] === 'RETURNED') {
+                    return set(parcel.id, 'RETURNED', { ...guard, reason: 'Collected by the sender' }, staff[i]);
+                }
+                if (methods[i] === 'WITHOUT_CODE') return set(parcel.id, 'DELIVERED', guard, staff[i]);
+                return w.post(staff[i], `/transit/cargo/${parcel.id}/handover`, { ...guard, code: handoverCode });
+            };
+
+            // Both desks retry against the same snapshot before seeing the first response.
+            w.notices.length = 0;
+            const results = await Promise.all([submit(0), submit(1), submit(0), submit(1)]);
+            const winner = results.findIndex(r => r.body.changed === true) % 2;
+            expect(winner).toBeGreaterThanOrEqual(0);
+            const accepted = [results[winner], results[winner + 2]];
+            expect(accepted.map(r => r.status)).toEqual([200, 200]);
+            expect(accepted.map(r => r.body.changed).sort()).toEqual([false, true]);
+            for (const rejected of [results[1 - winner], results[3 - winner]]) {
+                expect(await code(rejected)).toEqual([409, 'PARCEL_CHANGED']);
+            }
+
+            const returned = methods[winner] === 'RETURNED';
+            const status = returned ? 'RETURNED' : 'DELIVERED';
+            const terminal = await w.db.cargoParcelEvent.findMany({
+                where: { parcelId: parcel.id, step: { in: ['RETURNED', 'DELIVERED'] } },
+            });
+            expect(terminal).toHaveLength(1);
+            expect(terminal[0]).toMatchObject({ step: status, status, tripId: trip.id, actorId: staff[winner].id });
+            for (const customer of customers) {
+                expect(w.toldTo(customer).map(n => n.title)).toEqual([
+                    returned ? 'The parcel was returned' : 'The parcel was handed over',
+                ]);
+                const current = (await w.get(customer, `/api/marketplace/transit/parcels/${parcel.id}`)).body.parcel;
+                expect(current).toMatchObject({ status, handoverCode: null });
+                const step = current.steps.at(-1);
+                expect(step.step).toBe(status);
+                expect(step.handoverMethod).toBe(returned ? undefined : methods[winner]);
+            }
+        },
+    );
+
     test('simultaneous code and photo handovers cannot claim each other’s result', async () => {
         const { id, path, guard, handoverCode } = await inTransit();
         const proofOfDeliveryUrl = 'https://files.example/pickup.jpg';

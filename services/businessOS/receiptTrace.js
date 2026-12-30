@@ -14,12 +14,33 @@ function calendarDate(value) {
     return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
+// Preserve case and internal spaces for the printed receipt. The shop's
+// uniqueness key and lookup both use the same case-insensitive spelling.
+function serialNumber(value) {
+    if (typeof value !== 'string' || /[^\x20-\x7e]/.test(value)) return null;
+    const number = value.trim();
+    return number && number.length <= 64 ? number : null;
+}
+
 function validateReceiptTrace({ trace, locationId, units, sizes }) {
-    if (!only(trace, ['locationId', 'batches']) || !text(locationId) || trace.locationId !== locationId) {
+    if (!only(trace, ['locationId', 'batches', 'serialNumbers']) || !text(locationId) || trace.locationId !== locationId) {
         throw new Error('Choose the same branch as the product before recording batches.');
     }
     if (!Number.isSafeInteger(units) || units <= 0) {
         throw new Error('Record batches only for goods that arrived.');
+    }
+    const result = { locationId };
+    if (Object.hasOwn(trace, 'serialNumbers')) {
+        const ids = trace.serialNumbers;
+        if (!Array.isArray(ids) || ids.length !== units || units > 100) {
+            throw new Error('Enter one serial per unit received, up to 100 per line.');
+        }
+        const numbers = Array.from(ids, serialNumber);
+        if (numbers.includes(null) || new Set(numbers.map(n => n.toUpperCase())).size !== units) {
+            throw new Error('Use distinct serials of 1 to 64 printable ASCII characters.');
+        }
+        result.serialNumbers = numbers;
+        if (!Object.hasOwn(trace, 'batches')) return result;
     }
     if (!Array.isArray(trace.batches) || trace.batches.length < 1 || trace.batches.length > 100) {
         throw new Error('Enter between 1 and 100 batches for this line.');
@@ -69,7 +90,7 @@ function validateReceiptTrace({ trace, locationId, units, sizes }) {
     if (remaining || (left && [...left.values()].some(count => count !== 0))) {
         throw new Error('Make batch quantities add up to all received units, including each size.');
     }
-    return { locationId, batches };
+    return { ...result, batches };
 }
 
-module.exports = { validateReceiptTrace };
+module.exports = { serialNumber, validateReceiptTrace };

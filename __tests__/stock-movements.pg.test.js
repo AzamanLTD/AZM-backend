@@ -269,6 +269,88 @@ run('shop stock movements (PostgreSQL)', () => {
         businessProfileId: biz.id, label: 'Osu', address: 'Main Street',
     } });
 
+    test('serials use unpacked units, retain their receipt and cannot be looked up by another shop', async () => {
+        const outlet = await outletFor(A.biz);
+        const product = await addProduct(A.biz, A.owner, 0);
+        await db.businessProduct.update({ where: { id: product.id }, data: { locationId: outlet.id } });
+        const po = await makePO([{ productId: product.id, productName: product.name, unitCostGhs: '10.00', quantity: 2, unitsPerPack: 2 }]);
+        const item = po.items[0].id;
+        const receive = serialNumbers => api('patch', `/purchase-orders/${po.id}`, {
+            status: 'RECEIVED', came: { [item]: 1 }, receiptTrace: { [item]: { locationId: outlet.id, serialNumbers } },
+        });
+        await receive(['AA']).expect(400);
+        await receive(['AA', 'aa']).expect(400);
+        expect(await stockOf(product.id)).toBe(0);
+        const saved = await receive([' Z-2 ', 'A 01']).expect(200);
+        expect(saved.body.receiptTrace[item]).toEqual({ locationId: outlet.id, serialNumbers: ['Z-2', 'A 01'] });
+        expect(await stockOf(product.id)).toBe(2);
+        await db.businessLocation.update({ where: { id: outlet.id }, data: { label: 'Moved' } });
+        const read = serialNumber => api('post', '/serials/lookup', { serialNumber });
+        const found = await read(' z-2 ').expect(200);
+        expect(found.headers['cache-control']).toContain('no-store');
+        expect(found.body).toEqual({ success: true, businessProfileId: A.biz.id, receipt: {
+            serialNumber: 'Z-2', poNumber: po.poNumber, productId: product.id, productName: product.name,
+            locationId: outlet.id, locationName: 'Osu', receivedAt: saved.body.purchaseOrder.receivedDate,
+        } });
+        expect((await history('?type=RECEIPT')).movements[0].lines[0].receiptTrace.serialNumbers).toEqual(['Z-2', 'A 01']);
+        const audit = await db.auditLog.findFirst({ where: { targetId: po.id, action: 'RETAIL_STOCK_RECEIVED' } });
+        expect(audit.metadata.lines[0].receiptTrace.serialCount).toBe(2);
+        expect(JSON.stringify(audit.metadata)).not.toContain('Z-2');
+        const staffOnly = await require('../services/businessOS/stockMovementService').listStockMovements(db, {
+            businessProfileId: A.biz.id, type: 'RECEIPT', allowSerials: false,
+        });
+        expect(JSON.stringify(staffOnly)).not.toContain('Z-2');
+        await read('z').expect(404);
+        await read(' ').expect(400);
+        as(B.owner);
+        await read('Z-2').expect(404);
+        await api('post', '/serials/lookup', { serialNumber: 'Z-2', businessProfileId: A.biz.id }).expect(400);
+    });
+
+    test('serials on shared or untracked stock and repeated units across lines cannot create evidence', async () => {
+        const outlet = await outletFor(A.biz);
+        const products = await Promise.all([addProduct(A.biz, A.owner, 1), addProduct(A.biz, A.owner, null)]);
+        const ids = products.map(p => p.id);
+        const po = await makePO(products.map(p => ({ productId: p.id, productName: p.name, unitCostGhs: '1.00', quantity: 1 })));
+        const trace = Object.fromEntries(po.items.map(i => [i.id, { locationId: outlet.id, serialNumbers: ['Shared-1'] }]));
+        const save = () => api('patch', `/purchase-orders/${po.id}`, { status: 'RECEIVED', receiptTrace: trace });
+        await save().expect(409);
+        await db.businessProduct.updateMany({ where: { id: { in: ids } }, data: { locationId: outlet.id } });
+        const list = (await api('get', '/purchase-orders')).body.purchaseOrders[0].items;
+        expect(list.find(i => i.productId === ids[1]).receiptTrace.serialsAllowed).toBeUndefined();
+        await save().expect(409);
+        await db.businessProduct.update({ where: { id: ids[1] }, data: { stockQty: 1 } });
+        expect((await save().expect(400)).body.code).toBe('INVALID_RECEIPT_TRACE');
+        expect(await Promise.all(ids.map(stockOf))).toEqual([1, 1]);
+        await api('post', '/serials/lookup', { serialNumber: 'Shared-1' }).expect(404);
+    });
+
+    test('two deliveries competing for a serial credit only one and do not hold any serial from the losing order', async () => {
+        const outlet = await outletFor(A.biz);
+        const orders = [];
+        for (let i = 0; i < 2; i++) {
+            const p = await addProduct(A.biz, A.owner, 1);
+            await db.businessProduct.update({ where: { id: p.id }, data: { locationId: outlet.id } });
+            const po = await makePO([{ productId: p.id, productName: p.name, unitCostGhs: '9.00', quantity: 2 }]);
+            orders.push({ p, po });
+        }
+        const receive = (i, code) => {
+            const { po } = orders[i];
+            const trace = { locationId: outlet.id, serialNumbers: ['item-' + i, code], batches: [{ quantity: 2, batch: 'B' }] };
+            return api('patch', `/purchase-orders/${po.id}`, { status: 'RECEIVED', receiptTrace: { [po.items[0].id]: trace } });
+        };
+        const replies = await Promise.all([receive(0, 'Same'), receive(1, 'same')]);
+        expect(replies.map(r => r.status).sort()).toEqual([200, 409]);
+        const lost = replies.findIndex(r => r.status === 409);
+        expect(replies[lost].body.code).toBe('SERIAL_ALREADY_RECEIVED');
+        expect(await stockOf(orders[lost].p.id)).toBe(1);
+        expect(await stockOf(orders[1 - lost].p.id)).toBe(3);
+        expect((await history('?type=RECEIPT')).movements).toHaveLength(1);
+        await api('post', '/serials/lookup', { serialNumber: 'item-' + lost }).expect(404);
+        await receive(lost, 'Replacement').expect(200);
+        expect(await stockOf(orders[lost].p.id)).toBe(3);
+    });
+
     test('a partial pack receipt keeps its original outlet and splits without rewriting old history', async () => {
         const p = await addProduct(A.biz, A.owner, 4);
         const outlet = await outletFor(A.biz);
@@ -276,7 +358,7 @@ run('shop stock movements (PostgreSQL)', () => {
         const po = await makePO([{ productId: p.id, productName: p.name, unitCostGhs: '10.00', quantity: 4, unitsPerPack: 6 }]);
         const item = po.items[0].id;
         const listed = await api('get', '/purchase-orders');
-        expect(listed.body.purchaseOrders[0].items[0].receiptTrace).toEqual({ locationId: outlet.id, locationName: outlet.label });
+        expect(listed.body.purchaseOrders[0].items[0].receiptTrace).toEqual({ locationId: outlet.id, locationName: outlet.label, serialsAllowed: true });
         const trace = { locationId: outlet.id, batches: [
             { quantity: 5, batch: 'A-123', bestBefore: '2028-01-02' },
             { quantity: 7, batch: 'B-456' },
@@ -319,6 +401,7 @@ run('shop stock movements (PostgreSQL)', () => {
                 businessProfileId, employeeId: employee.id, roleId: role.id, locationId: outlet.id,
             } });
             as(clerk);
+            await api('post', '/serials/lookup', { serialNumber: 'branch-only' }).expect(403);
             expect((await api('get', '/stock-movements')).status).toBe(403);
             expect((await api('get', '/purchase-orders')).status).toBe(403);
             expect((await api('get', '/stock-counts')).status).toBe(403);

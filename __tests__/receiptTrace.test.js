@@ -8,6 +8,21 @@ const review = (batches, overrides = {}) => validateReceiptTrace({
 });
 
 describe('Purchase receipt evidence', () => {
+    it('keeps case, internal spaces and leading zeroes on a full line of individually marked units', () => {
+        const serialNumbers = Array.from({ length: 100 }, (_, i) => '  00 ab-' + i + '  ');
+        const result = review([], { trace: { locationId: 'west', serialNumbers }, units: 100 });
+        expect(result).toEqual({ locationId: 'west', serialNumbers: serialNumbers.map(s => s.trim()) });
+    });
+
+    it.each([null, 'X', [], [''], ['  '], [42], ['A\nB'], ['X\t'], ['\u202eA'], ['A'.repeat(65)],
+        ['\u00e9'], [null], [['x']], ['xyz', ' XYZ '], Array.from({ length: 101 }, (_, i) => String(i)),
+    ].map(ids => [ids]))('invalid serials never become a partial receipt: %p', serialNumbers => {
+        expect(() => review([], {
+            trace: { locationId: 'west', serialNumbers },
+            units: Array.isArray(serialNumbers) ? serialNumbers.length || 1 : 1,
+        })).toThrow();
+    });
+
     it('keeps the order, past dates and exact labels without changing the received quantities', () => {
         const sizes = Object.freeze({ S: 3, 'M regular': 4, L: 0 });
         const rows = Object.freeze([

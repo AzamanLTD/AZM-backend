@@ -10,7 +10,7 @@ every mutation route (POST/PUT/PATCH/DELETE) in `routes/*.js` whose path
 matches a money term, plus an explicit list of value-moving routes whose paths
 carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 
-**Measured population: 181 in-scope routes.**
+**Measured population: 182 in-scope routes.**
 
 | class | count | meaning |
 |---|---|---|
@@ -19,7 +19,7 @@ carry no money term (`/ghs`, `/fiat`, `/initiate`, `/satisfy`, `/pay`…).
 | CUSTOMER_EXEMPT | 3 | moves value; step-up not required, economic reason recorded |
 | BUSINESS | 18 | KYB-scoped business operator on their own business |
 | OPERATOR | 21 | admin/operator action — separate operator authorisation, never customer step-up |
-| NON_VALUE | 94 | matches a money term, moves no value |
+| NON_VALUE | 95 | matches a money term, moves no value |
 | WEBHOOK | 4 | provider callback; never customer-gated |
 
 `whenStepUpEnforced(...)` is a no-op unless `STEP_UP_ENFORCEMENT=on`.
@@ -149,7 +149,7 @@ separate operator authorisation.
 | `admin POST /withdrawals/:id/reject` | operator/admin action — needs separate operator authorisation, never customer step-up |
 | `admin POST /withdrawals/:id/resolve-review` | operator/admin action — needs separate operator authorisation, never customer step-up |
 
-## 6. Non-value matches (94)
+## 6. Non-value matches (95)
 
 | route | reason |
 |---|---|
@@ -177,6 +177,7 @@ separate operator authorisation.
 | `businessOS PATCH /restaurant/sections/reorder` | does not move value |
 | `businessOS PATCH /restaurant/tables/:id/metadata` | does not move value |
 | `businessOS PATCH /retail/products/:id/barcode` | does not move value |
+| `businessOS POST /retail/serials/lookup` | shop inventory staff read an original receipt without changing stock, charging a customer or moving money |
 | `businessOS POST /retail/stock-counts` | does not move value |
 | `businessOS PATCH /retail/stock-counts/:id/items/:itemId` | does not move value |
 | `businessOS POST /retail/stock-counts/:id/reconcile` | does not move value |

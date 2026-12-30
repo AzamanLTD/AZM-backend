@@ -3334,6 +3334,7 @@ model BusinessProfile {
   teamMessages               BusinessTeamMessage[]
   suppliers                  Supplier[]
   purchaseOrders             PurchaseOrder[]
+  unitReceipts               ShopUnitReceipt[]
   stockCounts                StockCount[]
   payoutRequests             BusinessPayoutRequest[]
   shifts                     Shift[]
@@ -4086,6 +4087,28 @@ model PurchaseOrder {
   @@index([status])
 }
 
+// Immutable receiving evidence. A later sale, transfer or product rename
+// must not change where a unit was originally received.
+model ShopUnitReceipt {
+  businessProfileId   String
+  serialKey           String          @db.VarChar(64)
+  serialNumber        String          @db.VarChar(64)
+  purchaseOrderItemId String
+  position            Int
+  poNumber            String          @db.VarChar(50)
+  productId           String
+  productName         String          @db.VarChar(200)
+  locationId          String
+  locationName        String
+  receivedAt          DateTime
+  businessProfile     BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+
+  transfers           ShopTransferUnit[]
+
+  @@id([businessProfileId, serialKey])
+  @@unique([purchaseOrderItemId, position])
+}
+
 model PurchaseOrderItem {
   id              String        @id @default(uuid())
   purchaseOrderId String
@@ -4158,8 +4181,25 @@ model StockTransferAction {
 
   transfer StockTransfer @relation(fields: [businessProfileId, transferId], references: [businessProfileId, id], onDelete: Restrict)
 
+  units    ShopTransferUnit[]
+
   @@unique([businessProfileId, requestId])
   @@index([businessProfileId, transferId, createdAt])
+}
+
+// The sequence is allocated under the unit receipt lock. Timestamps alone
+// cannot order a dispatch and an immediate receipt at different branches.
+model ShopTransferUnit {
+  sequence          BigInt @id @default(autoincrement())
+  businessProfileId String
+  serialKey         String @db.VarChar(64)
+  requestId         String @db.VarChar(100)
+
+  receipt ShopUnitReceipt     @relation(fields: [businessProfileId, serialKey], references: [businessProfileId, serialKey], onDelete: Cascade)
+  action  StockTransferAction @relation(fields: [businessProfileId, requestId], references: [businessProfileId, requestId], onDelete: Cascade)
+
+  @@unique([businessProfileId, requestId, serialKey])
+  @@index([businessProfileId, serialKey, sequence])
 }
 
 model StockCount {

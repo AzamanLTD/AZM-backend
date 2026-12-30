@@ -1,4 +1,5 @@
 const { peopleWorld } = require('./helpers/peopleWorld');
+const { registerUnits } = require('../services/businessOS/unitReceipts');
 
 const run = process.env.TEST_DATABASE_URL ? describe : describe.skip;
 run('branch stock transfers (real PostgreSQL and Business OS router)', () => {
@@ -89,6 +90,157 @@ run('branch stock transfers (real PostgreSQL and Business OS router)', () => {
         expect(decisions.map(r => r.status).sort()).toEqual([200, 409]);
         expect((await read()).body.transfers[0].remainingQty).toBe(3);
         expect((await stocks()).reduce((a, b) => a + b)).toBe(5);
+    });
+
+    describe('optional unit evidence', () => {
+        const [a, b, c, d, e] = ['A', 'B', 'C', 'D', 'E'].map(s => 'SN-Transfer-' + s);
+        // These units are already counted on the fixtures' shelves. Seed only
+        // their receipt evidence, through the same register used by purchasing.
+        function register(serialNumbers, p = from, location = origin, shop = biz) {
+            const itemId = shop.id + '-' + p.id + '-' + serialNumbers[0];
+            return w.db.$transaction(tx => registerUnits(tx, {
+                businessProfileId: shop.id, receivedAt: new Date(), poNumber: 'PO-TRANSFER',
+                names: new Map([[itemId, p.name]]),
+                lines: [{
+                    itemId, productId: p.id, before: 0,
+                    receiptTrace: { serialNumbers, locationId: location.id, locationName: location.label },
+                }],
+            }));
+        }
+        const privateEvidence = body => expect(JSON.stringify(body)).not.toMatch(/SN-Transfer-/i);
+        const reject = async (request, status, code) => {
+            const { body } = await request.expect(status);
+            expect(body.code).toBe(code);
+            privateEvidence(body);
+        };
+        const invalid = request => reject(request, 400, 'INVALID_TRANSFER_SERIALS');
+        const unavailable = request => reject(request, 409, 'SERIAL_UNAVAILABLE');
+        const used = request => reject(request, 409, 'TRANSFER_REF_USED');
+        const rescan = (...numbers) => numbers.reverse().map(s => s.toLowerCase());
+
+        test('partial delivery and return move only the scanned units and keep retries independent of scan order', async () => {
+            await register([a, b, c, d, e]);
+            const dispatch = serialNumbers => send({ serialNumbers, quantity: 4 });
+            const sent = (await dispatch([a, b, c, d]).expect(200)).body;
+            privateEvidence(sent);
+            const { id } = sent.transfer;
+            expect(sent.transfer.serialsRequired).toBe(true);
+            const desk = (await read().expect(200)).body;
+            expect(desk).toMatchObject({ serialsAllowed: true, transfers: [{ id, serialsRequired: true, remainingQty: 4 }] });
+            privateEvidence(desk);
+            expect(await stocks()).toEqual([3, 1]);
+            const receive = serialNumbers => action(id, { expectedRemaining: 4, serialNumbers });
+            await invalid(receive());
+            await invalid(receive([a]));
+            await unavailable(receive([a, e]));
+            const received = (await receive([c, a]).expect(200)).body;
+            expect(received.transfer).toMatchObject({ receivedQty: 2, remainingQty: 2 });
+            privateEvidence(received);
+            expect(await stocks()).toEqual([3, 3]);
+            const putBack = serialNumbers => action(id, {
+                kind: 'RETURN', expectedRemaining: 2, requestId: 'return-serials', serialNumbers,
+            });
+            await invalid(putBack());
+            await unavailable(putBack([a, b]));
+            const returned = (await putBack(rescan(b, d)).expect(200)).body;
+            expect(returned.transfer).toMatchObject({ receivedQty: 2, returnedQty: 2, remainingQty: 0 });
+            privateEvidence(returned);
+            for (const retry of [dispatch(rescan(a, b, c, d)), receive(rescan(c, a)), putBack([b, d])]) {
+                const { body } = await retry.expect(200);
+                expect(body).toMatchObject({ replayed: true, transfer: { id, remainingQty: 0 } });
+                privateEvidence(body);
+            }
+            await used(dispatch([a, b, c, e]));
+            await used(receive([a, d]));
+            await used(putBack([a, b]));
+            expect(await stocks()).toEqual([5, 3]);
+            const records = await w.recordsOf(biz, 'RETAIL_STOCK_ADJUSTED');
+            expect(records).toHaveLength(3);
+            privateEvidence(records);
+            privateEvidence((await w.call(owner, 'get', '/retail/stock-movements').expect(200)).body);
+            const persisted = await w.db.$queryRaw`
+                SELECT "requestId", "serialKey" FROM "ShopTransferUnit"
+                WHERE "businessProfileId" = ${biz.id} ORDER BY "requestId", "serialKey"`;
+            expect(persisted).toEqual([
+                ...[a, b, c, d].map(s => ({ requestId: draft.requestId, serialKey: s.toUpperCase() })),
+                ...[a, c].map(s => ({ requestId: 'receive-001', serialKey: s.toUpperCase() })),
+                ...[b, d].map(s => ({ requestId: 'return-serials', serialKey: s.toUpperCase() })),
+            ]);
+
+            // A receipt at Tema changes both product ID and branch. The original
+            // shop receipt alone no longer proves the unit is on the Accra shelf.
+            const again = number => send({ quantity: 1, serialNumbers: [number], requestId: 'dispatch-again' });
+            await unavailable(again(a));
+            await again(b).expect(200);
+            const reverse = number => send({
+                fromProductId: to.id, fromLocationId: destination.id, fromSku: to.sku,
+                toProductId: from.id, toLocationId: origin.id, toSku: from.sku,
+                quantity: 1, serialNumbers: [number], requestId: 'dispatch-reverse',
+            });
+            await unavailable(reverse(d));
+            await reverse(a).expect(200);
+            expect(await stocks()).toEqual([4, 2]);
+        });
+
+        test('malformed evidence or units outside this shop, branch or product never change stock', async () => {
+            await register([a, b]);
+            await register([c], await product(origin, 'A2', 1));
+            // Keep the product reference identical on these historical rows
+            // to prove that branch and business checks each stand alone.
+            await register([d], from, destination);
+            const other = await w.business('RETAIL');
+            await register([e], from, origin, other.biz);
+            for (const serialNumbers of [a, [a], [a, 42], [a, ' '], [a, a.toLowerCase()], [a, 'x'.repeat(65)]]) {
+                await invalid(send({ quantity: 2, serialNumbers }));
+            }
+            for (const wrong of [c, d, e, 'SN-Transfer-unknown']) {
+                await unavailable(send({ quantity: 2, serialNumbers: [a, wrong] }));
+            }
+            expect(await stocks()).toEqual([7, 1]);
+            expect((await read().expect(200)).body.transfers).toEqual([]);
+            expect(await w.recordsOf(biz, 'RETAIL_STOCK_ADJUSTED')).toHaveLength(0);
+            await send({ quantity: 2, serialNumbers: [a, b] }).expect(200);
+        });
+
+        test('a unit cannot be dispatched twice or received against another open transfer', async () => {
+            await register([a, b]);
+            const one = (requestId, number) => send({ quantity: 1, serialNumbers: [number], requestId });
+            // Both requests would fit the shelf quantity. Only the unit conflicts.
+            const results = await Promise.all([one('shipment-first', a), one('shipment-second', a.toLowerCase())]);
+            expect(results.map(r => r.status).sort()).toEqual([200, 409]);
+            const refused = results.find(r => r.status === 409).body;
+            expect(refused.code).toBe('SERIAL_UNAVAILABLE');
+            privateEvidence(refused);
+            const { id } = results.find(r => r.status === 200).body.transfer;
+            await one('shipment-third', b).expect(200);
+            const receive = number => action(id, { quantity: 1, expectedRemaining: 1, serialNumbers: [number] });
+            await unavailable(receive(b));
+            expect(await stocks()).toEqual([5, 1]);
+            await receive(a).expect(200);
+            expect(await stocks()).toEqual([5, 2]);
+            expect((await read().expect(200)).body.transfers).toHaveLength(2);
+        });
+
+        test('a quantity-only shipment cannot gain serials at receipt or return', async () => {
+            await register([a, b]);
+            const { id } = (await send().expect(200)).body.transfer;
+            await invalid(action(id, { serialNumbers: [a, b] }));
+            await invalid(action(id, { kind: 'RETURN', serialNumbers: [a, b] }));
+            expect(await stocks()).toEqual([2, 1]);
+            await action(id).expect(200);
+            expect(await stocks()).toEqual([2, 3]);
+        });
+
+        test('a serial without a proven size cannot be assigned to a size at dispatch', async () => {
+            await register([a]);
+            const sized = S => ({ variants: [{ name: 'S' }, { name: 'M' }], sizeStock: { group: 'Size', left: { S, M: 0 } } });
+            await edit(from, sized(7));
+            await edit(to, sized(1));
+            const choice = { sizeGroup: 'Size', size: 'S', quantity: 1 };
+            await invalid(send({ ...choice, serialNumbers: [a] }));
+            expect(await stocks()).toEqual([7, 1]);
+            await send(choice).expect(200);
+        });
     });
 
     test('retail management is required at each end, including on retries and previously visible transfers', async () => {
