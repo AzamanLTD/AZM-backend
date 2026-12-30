@@ -86,6 +86,8 @@ function lab({ category = 'RETAIL', experience = {} } = {}) {
             create: jest.fn(async ({ data }) => { versions.push(copy(data)); return data; }),
         },
         businessStorefrontWidgetCatalog: { findMany: jest.fn(async () => []) },
+        storefrontAnalyticsEvent: { create: jest.fn(async () => ({})) },
+        azmStake: { findMany: jest.fn(async () => []) },
         $queryRawUnsafe: jest.fn(async () => [{ locked: 1 }]),
     };
     prisma.$transaction = jest.fn((fn) => fn(prisma));
@@ -94,6 +96,7 @@ function lab({ category = 'RETAIL', experience = {} } = {}) {
     app.set('prisma', prisma);
     app.use(express.json());
     app.use('/api/storefront', require('../routes/storefrontExperienceRoutes'));
+    app.use('/api/storefront', require('../routes/storefrontRoutes'));
     app.use((err, req, res, next) => res.status(500).json({ success: false, message: err.message }));
     const version = () => rows.get('DRAFT').updatedAt.toISOString();
     return {
@@ -103,6 +106,9 @@ function lab({ category = 'RETAIL', experience = {} } = {}) {
         get: () => request(app).get(PATH).set('Authorization', auth),
         save: (body) => request(app).put(PATH).set('Authorization', auth).send({ expectedUpdatedAt: version(), ...body }),
         publish: () => publishStorefrontSafely(prisma, BIZ, OWNER, version()),
+        publishFromStudio: (path = 'publish') => request(app).post(`/api/storefront/me/${path}`)
+            .set('Authorization', auth).send({ expectedUpdatedAt: version() }),
+        publicRender: () => request(app).get(`/api/storefront/${BIZ}/render`),
         publicRead: () => request(app).get(`/api/storefront/${BIZ}/experience`),
         stored: () => rows.get('DRAFT').layoutJson.experience,
     };
@@ -952,6 +958,107 @@ describe('Ordered storefront sections', () => {
 describe('optional storefront welcome', () => {
     const signature = { version: 1, template: 'signature', palette: 'brand', motion: 'settle' };
     const curtain = { version: 1, template: 'curtain', palette: 'logo', motion: 'reveal' };
+
+    test.each(Object.keys(EXPECTED_TEMPLATES))('%s serves the published welcome and brand together, then honours opt-out', async category => {
+        const { business, get, save, publishFromStudio, publicRead, publicRender } = lab({ category });
+        const brand = {
+            logoUrl: 'https://example.test/logo.png', coverPhotoUrl: 'https://example.test/cover.png',
+            brandAccentColor: '#296852', brandNeutralColor: '#F1F5FA',
+        };
+        Object.assign(business, brand);
+        const welcome = { welcome: curtain, welcomePlacement: 'left' };
+        await save(welcome).expect(200);
+        await publicRender().expect(404);
+        await publishFromStudio().expect(200);
+        const published = (await publicRender().expect(200)).body.data;
+        expect(published.business).toMatchObject({ category, ...brand });
+        expect(published.experience).toMatchObject(welcome);
+        expect(published.experience.welcome).toEqual(curtain);
+        expect(published.experience).toEqual((await publicRead().expect(200)).body.data);
+
+        await get().expect(200);
+        await save({ welcome: null }).expect(200);
+        expect((await publicRender()).body.data.experience).toMatchObject(welcome);
+        await publishFromStudio('publish-safe').expect(200);
+        const disabled = (await publicRender().expect(200)).body.data;
+        expect(disabled.business).toMatchObject({ category, ...brand });
+        expect(disabled.experience).not.toHaveProperty('welcome');
+        expect(disabled.experience).not.toHaveProperty('welcomePlacement');
+        expect(disabled.experience).toEqual((await publicRead().expect(200)).body.data);
+    });
+
+    test('an in-flight render cannot restore an old welcome after the business republishes', async () => {
+        const { prisma, get, save, publishFromStudio, publicRender } = lab({ category: 'HOSPITALITY' });
+        await save({ welcome: signature }).expect(200);
+        await publishFromStudio().expect(200);
+        await get().expect(200);
+        await save({ welcome: curtain, welcomePlacement: 'center' }).expect(200);
+        let release;
+        const blocked = new Promise(resolve => { release = resolve; });
+        const readingOldLayout = new Promise(resolve => {
+            prisma.businessStorefrontWidgetCatalog.findMany.mockImplementationOnce(() => {
+                resolve();
+                return blocked;
+            });
+        });
+        const earlier = renderStorefront(prisma, BIZ);
+        await readingOldLayout;
+        try {
+            await publishFromStudio('publish-safe').expect(200);
+            expect((await publicRender()).body.data.experience.welcome).toEqual(curtain);
+        } finally {
+            release([]);
+            await earlier;
+        }
+        expect((await publicRender()).body.data.experience).toMatchObject({ welcome: curtain, welcomePlacement: 'center' });
+    });
+
+    test('visitors share only the same store read and a failed read can be retried', async () => {
+        const { prisma, publishFromStudio, publicRender } = lab({ experience: { welcome: signature } });
+        await publishFromStudio().expect(200);
+        const layouts = prisma.businessStorefrontLayout.findUnique;
+        layouts.mockClear().mockRejectedValueOnce(new Error('Read interrupted'));
+        const visitors = await Promise.allSettled([
+            renderStorefront(prisma, BIZ), renderStorefront(prisma, BIZ),
+        ]);
+        expect(visitors.map(visitor => visitor.status)).toEqual(['rejected', 'rejected']);
+        expect(layouts).toHaveBeenCalledTimes(1);
+        const other = lab({ category: 'FUEL' });
+        const [first, second] = await Promise.all([
+            renderStorefront(prisma, BIZ), renderStorefront(other.prisma, 'other-store'),
+        ]);
+        expect(first.experience.welcome).toEqual(signature);
+        expect(second).toBeNull();
+        expect((await publicRender()).body.data.experience.welcome).toEqual(signature);
+        expect(layouts).toHaveBeenCalledTimes(2);
+    });
+
+    test('a failed Redis write cannot restore a withdrawn welcome in the memory fallback', async () => {
+        const { prisma, publishFromStudio } = lab({ experience: { welcome: signature } });
+        await publishFromStudio().expect(200);
+        let failWrite;
+        const delayedWrite = new Promise((resolve, reject) => { failWrite = reject; });
+        const redis = { status: 'ready', get: jest.fn(async () => null), del: jest.fn(async () => 1) };
+        const started = new Promise(resolve => {
+            redis.setex = jest.fn(() => {
+                resolve();
+                return delayedWrite;
+            });
+        });
+        let service;
+        jest.isolateModules(() => {
+            jest.spyOn(require('../src/lib/redisConnection'), 'getRedis').mockReturnValue(redis);
+            jest.spyOn(require('../services/storefrontService'), 'validateNitroEligibility').mockResolvedValue({ eligible: true });
+            service = require('../services/storefrontRenderService');
+        });
+        const earlier = service.renderStorefront(prisma, BIZ);
+        await started;
+        await service.invalidateCache(BIZ);
+        redis.status = 'close';
+        failWrite(new Error('Connection lost'));
+        await earlier;
+        expect(service._memoryCache.size).toBe(0);
+    });
 
     test.each(Object.keys(EXPECTED_TEMPLATES))('%s preserves placement separately from the four-field welcome', async category => {
         const { get, save, stored, state, publish, publicRead } = lab({ category });
