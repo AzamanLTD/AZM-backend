@@ -904,7 +904,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     // the ticket, escrow or order is written.
     const refusal = await findOrderRefusalLocked(tx, { businessProfileId, productIds, lock: 'UPDATE' });
     if (refusal) throw refusal;
-    await shopFulfilment.confirmFoodFulfilment(tx, business, fulfilmentFields.fulfilment);
+    const routing = await shopFulfilment.checkoutRouting(tx, business, fulfilmentFields.fulfilment);
 
     // For ESCROW mode, create a Ticket (communication channel) + SmartEscrow
     // and link the order to the escrow. This follows the same pattern as
@@ -995,6 +995,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
         customerNotes: customerNotes ? String(customerNotes).slice(0, 500) : null,
         deliveryNotes: deliveryNotes ? String(deliveryNotes).slice(0, 500) : null,
         fulfilment: fulfilmentFields.fulfilment,
+        ...routing,
         ...(fulfilmentFields.deliveryAddress ? { deliveryAddress: fulfilmentFields.deliveryAddress } : {}),
         ...(fulfilmentFields.deliveryNotes !== undefined ? { deliveryNotes: fulfilmentFields.deliveryNotes } : {}),
         // How checkout said it is paid. Staff treat an unpaid order as
@@ -1012,6 +1013,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
           create: orderItemsData,
         },
       },
+      omit: { shopCourier: true },
       include: { items: true, escrow: true },
     });
 
@@ -1303,7 +1305,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
       // As at the cart checkout: the dish may have sold out since the checks above.
       const refusal = await findOrderRefusalLocked(tx, { businessProfileId, productIds: [productId], lock: 'UPDATE' });
       if (refusal) throw refusal;
-      await shopFulfilment.confirmFoodFulfilment(tx, business, fulfilmentFields.fulfilment);
+      const routing = await shopFulfilment.checkoutRouting(tx, business, fulfilmentFields.fulfilment);
       // The price the product shows: its own offer, if one runs.
       const offered = moneyFields.currency === 'GHS'
         ? await promotions.priceOffersForNewOrder(tx, { businessProfileId, items: [{ productId, unitPrice: lineMoney.unitPriceGhs, quantity: qty }] })
@@ -1325,6 +1327,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
           customerNotes: customerNotes ? String(customerNotes).slice(0, 500) : null,
           deliveryNotes: deliveryNotes ? String(deliveryNotes).slice(0, 500) : null,
           fulfilment: fulfilmentFields.fulfilment,
+          ...routing,
           ...(fulfilmentFields.deliveryAddress ? { deliveryAddress: fulfilmentFields.deliveryAddress } : {}),
           ...(fulfilmentFields.deliveryNotes !== undefined ? { deliveryNotes: fulfilmentFields.deliveryNotes } : {}),
           awaitingShop: requestedCurrency === 'GHS' && business.category === 'RETAIL',
@@ -1340,6 +1343,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
             create: [{ productId, name: line.name, quantity: qty, ...lineMoney, ...selectionOf(line) }],
           },
         },
+        omit: { shopCourier: true },
         include: { items: true },
       });
       return created;

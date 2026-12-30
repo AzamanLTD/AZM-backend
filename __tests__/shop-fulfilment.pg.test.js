@@ -514,6 +514,30 @@ run('shop fulfilment (PostgreSQL)', () => {
         });
     });
 
+    it.each(['PAID', 'AWAITING_PAYMENT'])('requires dispatch again after a free delivery is recalled (%s)', async status => {
+        const courier = { kind: 'IN_HOUSE' };
+        const settings = await prisma.businessProfile.findUnique({ where: { id: biz.id } });
+        await service.writeStoreOptions(prisma, biz.id, { delivery: true, deliveryPlan: { inHouse: true, couriers: [] } });
+        try {
+            const order = await rawOrder({ fulfilment: 'DELIVERY', paymentMode: 'DIRECT', status, shopCourier: courier });
+            const args = { orderId: order.id, businessProfileId: biz.id, actorId: owner.id };
+            const deliver = () => service.handOver(prisma, { ...args, collected: true, code: service.pickupCodeFor(order.id) });
+            const dispatch = () => service.moveStage(prisma, { ...args, stage: 'OUT_FOR_DELIVERY', expectedCourier: courier });
+            await expectRefusal(deliver(), 409, 'DISPATCH_REQUIRED');
+            expect((await dispatch()).dispatchRequired).toBe(false);
+            expect((await service.stepBack(prisma, { ...args, from: 'OUT_FOR_DELIVERY' })).dispatchRequired).toBe(true);
+            await expectRefusal(deliver(), 409, 'DISPATCH_REQUIRED');
+            await dispatch();
+            expect((await deliver()).stage).toBe('HANDED_OVER');
+
+            const legacy = await rawOrder({ fulfilment: 'DELIVERY', paymentMode: 'DIRECT', status });
+            const old = await service.handOver(prisma, { ...args, orderId: legacy.id, collected: true, code: service.pickupCodeFor(legacy.id) });
+            expect(old.stage).toBe('HANDED_OVER');
+        } finally {
+            await prisma.businessProfile.update({ where: { id: biz.id }, data: { businessMeta: settings.businessMeta ?? {} } });
+        }
+    });
+
     it('stops a handover if another worker reassigned a delivery after the review', async () => {
         const order = await rawOrder({ fulfilment: 'DELIVERY', paymentMode: 'DIRECT', shopCourier: { kind: 'IN_HOUSE' } });
         const rider = { kind: 'COURIER', name: 'Parcel Desk' };

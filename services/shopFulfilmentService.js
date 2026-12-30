@@ -202,6 +202,16 @@ const ORDER_SELECT = Object.freeze({
     businessProfile: { select: { isTesting: true } },
 });
 
+// Null means no plan at checkout. A configured shop starts unassigned.
+// Never present that marker as a real rider or expose it to customers.
+const selectedCourier = order => order.shopCourier?.kind === 'UNASSIGNED' ? null : order.shopCourier ?? null;
+const needsDispatch = order => order.fulfilment === 'DELIVERY' && order.shopCourier != null &&
+    order.shopStage !== 'HANDED_OVER' && (order.shopStage !== 'OUT_FOR_DELIVERY' || !selectedCourier(order));
+
+function requireDispatch(order) {
+    if (needsDispatch(order)) fail(409, 'DISPATCH_REQUIRED', 'Mark the order out for delivery before handover.');
+}
+
 function staffView(order) {
     return {
         id: order.id,
@@ -217,7 +227,9 @@ function staffView(order) {
         fulfilment: fulfilmentOf(order),
         stage: order.shopStage || null,
         stageAt: order.shopStageAt || null,
-        courier: order.shopCourier ?? null,
+        courier: selectedCourier(order),
+        // Clients use canHandOver to enable assignment and cancellation too.
+        dispatchRequired: needsDispatch(order),
         ...(order.deliveryFees?.length ? { deliveryFee: feeView(order) } : {}),
         steps: stepsFor(order),
         nextStages: workable(order) ? nextStagesFor(order) : [],
@@ -267,6 +279,7 @@ const STORE_SELECT = Object.freeze({ id: true, businessName: true, isTesting: tr
 function customerView(order) {
     const view = staffView(order);
     delete view.courier;
+    delete view.dispatchRequired;
     delete view.customer;
     delete view.nextStages;
     for (const field of ['canHandOver', 'canStepBack', 'stageBefore', 'history', 'branchNeeded']) delete view[field];
@@ -467,6 +480,23 @@ async function confirmFoodFulfilment(tx, business, wanted) {
     requireFulfilment(current, wanted);
 }
 
+// Snapshot the routing requirement under the settings lock for new Shop
+// deliveries only. Later settings changes must not block legacy handovers.
+async function checkoutRouting(tx, business, wanted) {
+    if (wanted !== 'DELIVERY' || business.category !== 'RETAIL') {
+        await confirmFoodFulfilment(tx, business, wanted);
+        return {};
+    }
+    const [shop] = await tx.$queryRaw`
+        SELECT "category"::text, "businessMeta", "isSuspended", "isPausedByOwner"
+        FROM "BusinessProfile" WHERE "id" = ${business.id} FOR SHARE`;
+    if (!shop || shop.category !== business.category || shop.isSuspended || shop.isPausedByOwner) {
+        fail(409, 'STORE_UNAVAILABLE', 'This store is no longer taking this order.');
+    }
+    requireFulfilment(shop, wanted);
+    return staffOptions(shop).deliveryPlan ? { shopCourier: { kind: 'UNASSIGNED' } } : {};
+}
+
 // Only store names of delivery services. Never put credentials, addresses or
 // personal rider details in businessMeta. Staff arrange collection manually.
 function deliveryPlan(plan) {
@@ -656,7 +686,7 @@ async function chooseCourier(prisma, { businessProfileId, orderId, courier, prev
         if (order.shopStage === 'OUT_FOR_DELIVERY') {
             fail(409, 'ALREADY_SENT', 'Take back the delivery step before changing the rider.');
         }
-        if (!sameCourier(order.shopCourier, previous)) fail(409, 'ORDER_CHANGED', 'Delivery changed. Refresh and try again.');
+        if (!sameCourier(selectedCourier(order), previous)) fail(409, 'ORDER_CHANGED', 'Delivery changed. Refresh and try again.');
         checkFeeVersion(expectedDeliveryFeeVersion, order.deliveryFees[0]);
         await tx.deliveryFeeOffer.updateMany({
             where: { orderId, replacedAt: null }, data: { replacedAt: new Date() },
@@ -670,7 +700,7 @@ async function chooseCourier(prisma, { businessProfileId, orderId, courier, prev
 // Only a reviewed version for the selected courier can travel with the goods.
 const feeEligible = order => order.currency === 'GHS' && paysAtStore(order) &&
     order.fulfilment === 'DELIVERY' && !order.awaitingShop && order.customerId != null &&
-    !['OUT_FOR_DELIVERY', 'HANDED_OVER'].includes(order.shopStage) && Boolean(order.shopCourier);
+    !['OUT_FOR_DELIVERY', 'HANDED_OVER'].includes(order.shopStage) && Boolean(selectedCourier(order));
 
 function feeView(order) {
     const fee = order.deliveryFees[0];
@@ -847,7 +877,7 @@ async function moveStage(prisma, { businessProfileId, orderId, stage, expectedCo
         if (target === 'OUT_FOR_DELIVERY' && fulfilmentOf(order) === 'PICKUP') fail(409, 'WRONG_STAGE_FOR_FULFILMENT', 'A pickup is ready for pickup, not out for delivery.');
         fail(409, 'STAGE_NOT_FORWARD', 'An order only moves forward.');
     }
-    if (target === 'OUT_FOR_DELIVERY' && !sameCourier(order.shopCourier ?? null, expectedCourier)) {
+    if (target === 'OUT_FOR_DELIVERY' && !sameCourier(selectedCourier(order), expectedCourier)) {
         fail(409, 'ORDER_CHANGED', 'Delivery changed. Refresh and check the delivery service before sending.');
     }
     return staffView(await claimStage(prisma, order, { to: target, step: target, actorId, onMoved, expectedDeliveryFeeVersion }));
@@ -862,8 +892,11 @@ async function claimStage(prisma, order, { to, step, actorId, onMoved, expectedD
     const tickets = require('./businessOS/orderTicketService');
     const { made, moved } = await prisma.$transaction(async (tx) => {
         const dispatch = step === 'OUT_FOR_DELIVERY';
+        if (dispatch && needsDispatch(order) && !selectedCourier(order)) {
+            fail(409, 'COURIER_REQUIRED', 'Choose a delivery service before sending this order.');
+        }
         const courier = dispatch
-            ? await configuredCourier(tx, order.businessProfileId, order.shopCourier, true) : null;
+            ? await configuredCourier(tx, order.businessProfileId, selectedCourier(order), true) : null;
         const claimed = await tx.businessOrder.updateMany({
             where: {
                 id: order.id, businessProfileId: order.businessProfileId, shopStage: order.shopStage, status: order.status,
@@ -999,6 +1032,8 @@ async function handOver(prisma, { businessProfileId, orderId, code, collected, a
     };
     const handedOver = { shopStage: 'HANDED_OVER', shopStageAt: now, handedOverById: actorId ?? null };
     if (order.status === 'PAID') {
+        // The paid claim below compares both the reviewed stage and courier.
+        requireDispatch(order);
         // One write: the store's side of the escrow and the handover step.
         const { markDelivered } = require('./businessOrderService');
         try {
@@ -1029,8 +1064,12 @@ async function handOver(prisma, { businessProfileId, orderId, code, collected, a
             if (order.fulfilment === 'DELIVERY') {
                 await tx.$queryRaw`SELECT id FROM "BusinessOrder" WHERE id=${order.id} FOR UPDATE`;
                 const current = await tx.businessOrder.findUniqueOrThrow({ where: { id: order.id },
-                    select: { id: true, shopStage: true, shopCourier: true } });
+                    select: { id: true, fulfilment: true, shopStage: true, shopCourier: true } });
+                if (!sameCourier(order.shopCourier, current.shopCourier) || order.shopStage !== current.shopStage) {
+                    fail(409, 'ORDER_CHANGED', 'This order just changed. Refresh and try again.');
+                }
                 await requireDeliveryApproval(tx, current, { handover: true });
+                requireDispatch(current);
             }
             return tx.businessOrder.updateMany({
                 where: { id: order.id, businessProfileId, status: 'AWAITING_PAYMENT', paymentMode: 'DIRECT', escrowId: null,
@@ -1132,6 +1171,7 @@ module.exports = {
     writeStoreOptions,
     fulfilmentForCheckout,
     confirmFoodFulfilment,
+    checkoutRouting,
     listAddresses,
     createAddress,
     updateAddress,

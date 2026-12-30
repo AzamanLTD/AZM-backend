@@ -90,6 +90,83 @@ run('the till: branch, size and undo (PostgreSQL)', () => {
         expect((await sell([[only, 1]], { locationId: shop.places[0].id }, one.owner)).status).toBe(400);
     });
 
+    test('assigned cashiers sell at their own active outlet and undo only in the branch where they hold refunds', async () => {
+        const [first, second] = shop.places;
+        const clerk = await world.staff(shop.biz, []);
+        const employee = await db.businessEmployee.findUnique({
+            where: { businessProfileId_userId: { businessProfileId: shop.biz.id, userId: clerk.id } },
+        });
+        const grant = async (permission, locationId) => {
+            const role = await db.businessRole.create({ data: {
+                businessProfileId: shop.biz.id, key: unique(), label: permission, permissions: [permission],
+            } });
+            return db.employeeRoleAssignment.create({ data: {
+                employeeId: employee.id, businessProfileId: shop.biz.id, locationId, roleId: role.id,
+            } });
+        };
+        const saleRight = await grant('orders.manage', first.id);
+        await grant('orders.refund', second.id);
+        const product = await world.product(shop.biz, { name: 'Outlet soap', stockQty: 4, locationId: first.id, sku: unique() });
+        const other = await world.product(shop.biz, { name: 'Outlet soap', stockQty: 3, locationId: second.id });
+        const shared = await world.product(shop.biz, { name: 'Outlet soap', stockQty: 5 });
+        const get = path => world.call(clerk, 'get', '/business-os/' + path);
+        const picker = () => get('pos/settlement?includeBranches=1');
+        const profile = (await get('employees/me').expect(200)).body.employee;
+        expect(profile.canUseTill).toBe(true);
+        expect(profile.effectivePermissions).not.toContain('orders.manage');
+        expect((await picker().expect(200)).body).toMatchObject({
+            branchRequired: true, branches: [{ id: first.id, label: first.label }],
+        });
+        const shelves = 'pos/products?q=Outlet%20soap';
+        await get(shelves).expect(400);
+        await get(shelves + '&branchId=' + second.id).expect(403);
+        const listed = (await get(shelves + '&branchId=' + first.id).expect(200)).body;
+        expect(listed.products.map(p => p.id).sort()).toEqual([product.id, shared.id].sort());
+        expect(listed.counts.all).toBe(2);
+        const scan = 'retail/products/lookup?sku=' + product.sku + '&locationId=';
+        expect((await get(scan + first.id).expect(200)).body.id).toBe(product.id);
+        await get(scan + second.id).expect(403);
+        const alias = locationId => world.call(clerk, 'post', '/business-os/pos/cash-sale', {
+            items: [{ productId: shared.id, quantity: 1 }], locationId, cashReceived: '100.00', idempotencyKey: unique(),
+        });
+        await alias(second.id).expect(403);
+        expect((await sell([[shared, 1]], {}, clerk)).status).toBe(400);
+        expect((await sell([[other, 1]], { locationId: second.id }, clerk)).status).toBe(403);
+        const sale = { locationId: first.id, idempotencyKey: unique() };
+        const ring = () => sell([[product, 1]], sale, clerk);
+        const sold = await ring();
+        expect(sold.status).toBe(201);
+        expect(sold.body.order.locationId).toBe(first.id);
+        expect((await ring()).status).toBe(200);
+        const wrongRefund = await world.call(clerk, 'post', '/business-os/pos/orders/' + sold.body.order.id + '/undo', {
+            locationId: second.id, reason: 'Wrong branch',
+        });
+        expect(wrongRefund.status).toBe(403);
+        expect((await row(product)).stockQty).toBe(3);
+        expect((await row(shared)).stockQty).toBe(5);
+        const elsewhere = await sell([[other, 1]], { locationId: second.id });
+        expect((await undo(elsewhere.body.order, 'Wrong item', clerk)).status).toBe(200);
+        expect((await row(other)).stockQty).toBe(3);
+        // A revoked shift cannot recover a receipt using its old request key,
+        // even if the person's older stored grants include orders.manage.
+        await db.businessEmployee.update({ where: { id: employee.id }, data: { permissions: ['orders.manage'] } });
+        await db.employeeRoleAssignment.update({ where: { id: saleRight.id }, data: { locationId: second.id } });
+        expect((await ring()).status).toBe(403);
+        await db.businessRole.update({ where: { id: saleRight.roleId }, data: { archivedAt: new Date() } });
+        await picker().expect(403);
+        expect((await get('employees/me').expect(200)).body.employee.canUseTill).toBe(false);
+    });
+
+    test('undo never credits a shelf moved to another branch after the sale', async () => {
+        const soap = await world.product(shop.biz, { stockQty: 4, locationId: shop.places[0].id });
+        const sold = await sell([[soap, 1]], { locationId: shop.places[0].id });
+        expect(sold.status).toBe(201);
+        await db.businessProduct.update({ where: { id: soap.id }, data: { locationId: shop.places[1].id } });
+        const reversed = await undo(sold.body.order, 'Returned at original outlet');
+        expect(reversed.body).toMatchObject({ putBack: [], countByHand: [{ productId: soap.id, units: 1 }] });
+        expect((await row(soap)).stockQty).toBe(3);
+    });
+
     test('the till sees what its branch sells, without what the shop paid', async () => {
         const there = await world.product(shop.biz, { name: 'Zebra there', locationId: shop.places[1].id, costPriceGhs: '3.00' });
         await world.product(shop.biz, { name: 'Zebra hidden', isActive: false });

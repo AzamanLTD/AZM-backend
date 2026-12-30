@@ -250,7 +250,10 @@ exports.getMyBusiness = async (req, res) => {
         return res.status(200).json({
             success: true,
             business,
-            access: { isOwner: actor.isOwner, permissions: actor.permissions },
+            access: {
+                isOwner: actor.isOwner, permissions: actor.permissions,
+                ...(actor.canUseTill !== undefined ? { canUseTill: actor.canUseTill } : {}),
+            },
         });
     } catch (err) {
         logger.error({ err: err }, '[getMyBusiness] error');

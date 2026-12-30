@@ -72,7 +72,11 @@ async function listForWork(prisma, { businessProfileId, query = {}, photoOnly = 
             FROM "BusinessProduct" p WHERE ${all(found)}`,
     ]);
     const shown = ids.slice(0, take).map((row) => row.id);
-    const rows = await prisma.businessProduct.findMany({ where: { id: { in: shown } }, include: WITH });
+    // An item can be moved between branches while this page is being built.
+    const rows = await prisma.businessProduct.findMany({
+        where: { id: { in: shown }, businessProfileId, ...(branch ? { OR: [{ locationId: null }, { locationId: branch }] } : {}) },
+        include: WITH,
+    });
     await attachGhsPrices(prisma, rows);
     const byId = new Map(rows.map((row) => [row.id, row]));
     return {

@@ -175,7 +175,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
           return res.status(409).json({ success: false, message: 'This checkout idempotency key was already used for different cart contents.' });
         }
         try {
-          const order = await prisma.businessOrder.findUnique({ where: { id: existing.id }, include: { items: true, escrow: true } });
+          const order = await prisma.businessOrder.findUnique({ where: { id: existing.id }, omit: { shopCourier: true }, include: { items: true, escrow: true } });
           const promoted = privatePrice ? { order } : await promotionService.completeReplayedPromotion(prisma, {
             order, code: body.promotionCode, customerId: userId, paymentMode: body.paymentMode, logger: req.app.get('logger'),
           });
@@ -307,7 +307,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
               return originalJson({ success: false, message: 'This checkout idempotency key was already used for different cart contents.' });
             }
             try {
-              const order = await prisma.businessOrder.findUnique({ where: { id: existing.id }, include: { items: true, escrow: true } });
+              const order = await prisma.businessOrder.findUnique({ where: { id: existing.id }, omit: { shopCourier: true }, include: { items: true, escrow: true } });
               const promoted = privatePrice ? { order } : await promotionService.completeReplayedPromotion(prisma, {
                 order, code: body.promotionCode, customerId: userId, paymentMode: body.paymentMode, logger: req.app.get('logger'),
               });
@@ -339,7 +339,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
             // lines and agreed price without applying another promotion.
             const winner = await prisma.businessOrder.findFirst({
               where: { id: order.id, businessProfileId, customerId: userId, idempotencyKey, idempotencyRequestHash: requestHash },
-              include: { items: true, escrow: true },
+              omit: { shopCourier: true }, include: { items: true, escrow: true },
             });
             if (!winner) {
               originalStatus(409);
@@ -379,6 +379,8 @@ router.post('/:businessProfileId/checkout', protect, protectActive, async (req, 
             return originalJson({ success: false, code: promoted.refusal.code, message: promoted.refusal.message });
           }
           if (promoted.order) payload.data.order = promoted.order;
+          // A promotion may have reloaded the full row, including staff routing.
+          delete payload.data.order.shopCourier;
           // An offer that ended between the check above and now: the unpaid
           // order is withdrawn and the customer sees the new total first. An
           // order this request only found again was agreed when it was made.
@@ -528,6 +530,7 @@ router.get('/me/orders', protect, protectActive, async (req, res, next) => {
     };
     const rows = await prisma.businessOrder.findMany({
       where,
+      omit: { shopCourier: true },
       include: { items: true, escrow: true, businessProfile: { select: { id: true, businessName: true, isTesting: true, category: true, logoUrl: true } } },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: take + 1,
@@ -546,6 +549,7 @@ router.get('/me/orders/:orderId', protect, protectActive, async (req, res, next)
     const prisma = req.app.get('prisma');
     const order = await prisma.businessOrder.findFirst({
       where: { id: req.params.orderId, customerId: req.user.id, ...excludingTillOrders() },
+      omit: { shopCourier: true },
       include: { items: true, escrow: true, ticket: true, businessProfile: { select: { id: true, businessName: true, isTesting: true, category: true, logoUrl: true } } },
     });
     if (!order) return res.status(404).json({ success: false, message: 'Order not found.' });
@@ -564,7 +568,7 @@ router.get('/:businessProfileId/orders', protect, protectActive, async (req, res
     const skip = Math.max(parseInt(req.query.offset, 10) || 0, 0);
     const where = { businessProfileId, customerId: req.user.id, ...excludingTillOrders() };
     const [orders, total] = await Promise.all([
-      prisma.businessOrder.findMany({ where, include: { items: true, escrow: true }, orderBy: { createdAt: 'desc' }, take, skip }),
+      prisma.businessOrder.findMany({ where, omit: { shopCourier: true }, include: { items: true, escrow: true }, orderBy: { createdAt: 'desc' }, take, skip }),
       prisma.businessOrder.count({ where }),
     ]);
     await attachVariantSnapshotsToOrders(prisma, orders);
@@ -577,7 +581,7 @@ router.get('/:businessProfileId/orders', protect, protectActive, async (req, res
 router.get('/:businessProfileId/orders/:orderId', protect, protectActive, async (req, res, next) => {
   try {
     const prisma = req.app.get('prisma');
-    const order = await prisma.businessOrder.findFirst({ where: { id: req.params.orderId, businessProfileId: req.params.businessProfileId, customerId: req.user.id, ...excludingTillOrders() }, include: { items: true, escrow: true, ticket: true } });
+    const order = await prisma.businessOrder.findFirst({ where: { id: req.params.orderId, businessProfileId: req.params.businessProfileId, customerId: req.user.id, ...excludingTillOrders() }, omit: { shopCourier: true }, include: { items: true, escrow: true, ticket: true } });
     if (!order) return res.status(404).json({ success: false, message: 'Order not found.' });
     await attachVariantSnapshots(prisma, order);
     return res.json({ success: true, data: { order } });

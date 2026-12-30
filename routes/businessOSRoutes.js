@@ -278,6 +278,9 @@ router.get('/employees/me', wrap(async (req, res) => {
         success: true,
         employee: {
             ...employee,
+            ...(employee.businessProfile?.category === 'RETAIL' ? {
+                canUseTill: await tillAccess.canUseTill(prisma, req.user.id, employee.businessProfileId),
+            } : {}),
             permissions: effectivePermissions.includes('*') ? ['*'] : effectivePermissions,
             effectivePermissions,
         },
@@ -4302,7 +4305,8 @@ router.post('/kiosk/clock-out', wrap(async (req, res) => {
 // idempotency key (unscoped findFirst), debited AZM balance with a
 // non-atomic read-modify-write, and wrote the order and its ledger entry
 // outside a transaction.
-router.post('/pos/cash-sale', requirePermission('orders.manage'), wrap(async (req, res) => {
+const tillAccess = require('../services/businessOS/tillAccess');
+router.post('/pos/cash-sale', requirePermission('orders.manage', tillAccess.sale), wrap(async (req, res) => {
     // r32/I — LEGACY CASH-SALE DELEGATION: this route previously re-implemented
     // POS settlement inline with three defects the unified PosOrderService does
     // not have: (1) the idempotency lookup was not scoped to the business, so
@@ -4318,7 +4322,7 @@ router.post('/pos/cash-sale', requirePermission('orders.manage'), wrap(async (re
     const { PosOrderService, applyPosErrorResponse, isPosOrderError } = require('../services/businessOS/posOrderService');
     let result;
     try {
-        result = await new PosOrderService(prisma).createOrder({
+        result = await new PosOrderService(prisma, tillAccess.guard(req, 'orders.manage')).createOrder({
             businessProfileId: bpId,
             actorId: req.user.id,
             items,
@@ -4327,7 +4331,7 @@ router.post('/pos/cash-sale', requirePermission('orders.manage'), wrap(async (re
             idempotencyKey,
             tipAmount,
             source: source || 'POS_CASH_SALE',
-            locationId,
+            locationId: tillAccess.branchId(locationId),
             tableId,
             customerId,
         });
@@ -6092,8 +6096,8 @@ router.patch('/retail/products/:id/barcode', requirePermission('retail.manage'),
 // reservedQty: units set aside for orders awaiting handover, already off
 // stockQty; null when the product is not tracked or the figure is unknown.
 // A stock keeper needs it as much as the till does.
-router.get('/retail/products/lookup', requirePermission(['orders.view', 'retail.view', 'retail.manage'], {
-    outlet: 'query:locationId', useAssignedRights: true,
+router.get('/retail/products/lookup', requirePermission(['orders.view', 'orders.manage', 'retail.view', 'retail.manage'], {
+    outlet: 'query:locationId', useAssignedRights: true, strictAssignments: true,
 }), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = req.businessProfileId || await getBusinessProfileId(req);

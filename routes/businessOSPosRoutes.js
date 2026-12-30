@@ -8,6 +8,7 @@ const { protectActive } = require('../middleware/banGuardMiddleware');
 const { requirePermission } = require('../middleware/requirePermission');
 const { PosOrderService, applyPosErrorResponse } = require('../services/businessOS/posOrderService');
 const { undoTillSale } = require('../services/businessOS/tillUndoService');
+const tillAccess = require('../services/businessOS/tillAccess');
 const { listForWork } = require('../services/productListService');
 const { announceSale } = require('../services/till/liveBasket');
 const logger = require('../src/config/logger');
@@ -45,8 +46,13 @@ router.use(protect, protectActive);
 //   { success: true, available: false, currency: null,  methods: [] }
 // `testing: true` beside them at the till of a testing business.
 // Same right as ringing up a sale.
-router.get('/pos/settlement', requirePermission('orders.manage'), wrap(async (req, res) => {
-    const settlement = await new PosOrderService(getPrisma(req)).getSettlement(await getBusinessProfileId(req));
+router.get('/pos/settlement', requirePermission('orders.manage', tillAccess.settlement), wrap(async (req, res) => {
+    const businessProfileId = await getBusinessProfileId(req);
+    const settlement = await new PosOrderService(getPrisma(req)).getSettlement(businessProfileId);
+    if (req.query.includeBranches === '1') {
+        res.set('Cache-Control', 'private, no-store');
+        Object.assign(settlement, await tillAccess.listBranches(req, getPrisma(req), businessProfileId));
+    }
     // Only the rates used at this till are needed for the pre-sale estimate.
     // The charge still reads the current defaults inside its own transaction.
     if (req.query.includeTax === '1' && settlement.available) {
@@ -71,9 +77,9 @@ router.get('/pos/settlement', requirePermission('orders.manage'), wrap(async (re
 // `variants` naming the size and add-ons as the basket does. `locationId`: the branch.
 // `liveBasketId`: the basket the customer is watching (routes/tillLiveRoutes.js); the
 // receipt then goes to their phone. `receipt`: { url, kept }, for the Receipt QR.
-router.post('/pos/order', requirePermission('orders.manage'), wrap(async (req, res) => {
+router.post('/pos/order', requirePermission('orders.manage', tillAccess.sale), wrap(async (req, res) => {
     const businessProfileId = await getBusinessProfileId(req);
-    const result = await new PosOrderService(getPrisma(req)).createOrder({
+    const result = await new PosOrderService(getPrisma(req), tillAccess.guard(req, 'orders.manage')).createOrder({
         businessProfileId,
         actorId: req.user.id,
         items: req.body.items,
@@ -82,7 +88,7 @@ router.post('/pos/order', requirePermission('orders.manage'), wrap(async (req, r
         azmAmount: req.body.azmAmount,
         idempotencyKey: req.body.idempotencyKey,
         source: req.body.source,
-        locationId: req.body.locationId,
+        locationId: tillAccess.branchId(req.body.locationId),
         tableId: req.body.tableId,
         customerId: req.body.customerId,
         // Passed through so a tip is REFUSED (POS_TIP_UNSUPPORTED), never
@@ -100,9 +106,13 @@ router.post('/pos/order', requirePermission('orders.manage'), wrap(async (req, r
 
 // GET /api/business-os/pos/products?branchId&q&sectionId&limit&cursor — what the till
 // can sell at that branch, with sizes, options and what is left of each.
-router.get('/pos/products', requirePermission('orders.manage'), wrap(async (req, res) => {
+router.get('/pos/products', requirePermission('orders.manage', tillAccess.products), wrap(async (req, res) => {
     const businessProfileId = await getBusinessProfileId(req);
     res.set('Cache-Control', 'private, no-store');
+    const id = tillAccess.branchId(req.query.branchId);
+    if (id && !await getPrisma(req).businessLocation.findFirst({
+        where: { id, businessProfileId, isActive: true }, select: { id: true },
+    })) tillAccess.forbidden();
     try {
         res.json({ success: true, ...await listForWork(getPrisma(req), { businessProfileId, query: req.query, view: 'TILL' }) });
     } catch (err) {
@@ -113,9 +123,12 @@ router.get('/pos/products', requirePermission('orders.manage'), wrap(async (req,
 
 // POST /api/business-os/pos/orders/:orderId/undo { reason } — a cash sale taken back,
 // once, by somebody who may give refunds (services/businessOS/tillUndoService).
-router.post('/pos/orders/:orderId/undo', requirePermission('orders.refund'), wrap(async (req, res) => {
+router.post('/pos/orders/:orderId/undo', requirePermission('orders.refund', tillAccess.refund), wrap(async (req, res) => {
     const businessProfileId = await getBusinessProfileId(req);
-    res.json({ success: true, ...await undoTillSale(getPrisma(req), { businessProfileId, orderId: req.params.orderId, reason: req.body?.reason, actor: req.user, ip: req.ip, app: req.app }) });
+    res.json({ success: true, ...await undoTillSale(getPrisma(req), {
+        businessProfileId, orderId: req.params.orderId, reason: req.body?.reason, actor: req.user,
+        ip: req.ip, app: req.app, checkBranch: tillAccess.guard(req, 'orders.refund'),
+    }) });
 }));
 
 module.exports = router;

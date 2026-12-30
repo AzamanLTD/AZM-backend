@@ -26,3 +26,17 @@ If two staff members act on the same count, refresh after a conflict and compare
 ## Limits
 
 This register preserves receipt and transfer evidence. It does not allocate serials to online reservations, counter sales, customer returns or damaged goods. Staff must still reconcile physical stock. A refund does not prove that the item came back, and a previously reserved unit must not be deducted again at collection.
+
+## Selling at a specific outlet
+
+An outlet cashier can use the till without gaining general order or refund powers. The staff profile's canUseTill field is a navigation hint. Request branches with the settlement settings and use only a returned active branch. If branchRequired is true, an empty list means the staff member cannot sell anywhere. A single result still needs an explicit choice. Older clients without that choice may receive a refusal. Never retry an outlet refusal as an unrestricted sale.
+
+Keep the operator, business, location and sale key together through product lookup, the customer's phone connection and the receipt. A change of outlet ends the old basket. An offline sale keeps its original location when the device reconnects. A retry with the original key must not sell twice. Use an authorized account to check the original order before attempting another sale after a shift change.
+
+A reversal uses the outlet recorded on the order. If the item has since moved to a different location, count it there before adjusting stock. The checkout still records quantities. A matching count does not establish which physical serial was sold or returned.
+
+## Completing a Shop delivery
+
+For new deliveries with a configured delivery plan, choose a courier and mark the order out for delivery before handing it over. This also applies if the courier charges no separate fee. After recall, dispatch again. A quoted fee must be approved on its own terms. An accepted discount already included in the price must not be subtracted again. Older orders without a routing commitment keep the previous handover rules.
+
+Rehearse with two outlets and two workers. Revoke a worker's branch during review, switch the linked phone to a different branch and retry a saved sale. Each mismatch must leave stock and the customer's receipt unchanged. Then try the original authorized sale and a reversal at its recorded location. For a delivery, repeat after recall and after replacing the courier. Check that a stale fee decision cannot authorize the new terms.

@@ -290,7 +290,7 @@ async function settle(tx, { basketId, businessProfileId, cashierId, orderId, loc
         SELECT "id", "locationId", "customerId", "connectedBy", "status", "expiresAt", "closedBy" FROM "TillBasket"
          WHERE "id" = ${basketId} AND "businessProfileId" = ${businessProfileId} AND "cashierId" = ${cashierId} FOR UPDATE`;
     if (!row) return null;
-    if (row.connectedBy === 'PRESENCE' && row.locationId !== locationId) {
+    if ((row.connectedBy === 'PRESENCE' || row.locationId != null) && row.locationId !== locationId) {
         fail(409, 'WRONG_BRANCH', 'Return to the branch where this basket was opened.');
     }
     if (stateOf(row).status === 'LIVE' && row.customerId !== null) {

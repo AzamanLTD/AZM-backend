@@ -31,6 +31,28 @@ test.each([[], ['A', 'a '], ['one', 'two', 'three'], [null], ['  ']].map(courier
     },
 );
 
+describe('Shop delivery routing at checkout', () => {
+    const shop = { id: 'shop', category: 'RETAIL' };
+    const plan = { inHouse: true, couriers: ['Parcel Desk'] };
+
+    test('only configured delivery orders need a dispatch, based on the locked settings', async () => {
+        const db = store({ category: 'RETAIL' });
+        expect(await service.checkoutRouting(db, shop, 'DELIVERY')).toEqual({});
+        await service.writeStoreOptions(db, shop.id, { deliveryPlan: plan });
+        expect(await service.checkoutRouting(db, shop, 'DELIVERY')).toEqual({ shopCourier: { kind: 'UNASSIGNED' } });
+        expect(await service.checkoutRouting(db, shop, 'PICKUP')).toEqual({});
+        await service.writeStoreOptions(db, shop.id, { delivery: false });
+        await expect(service.checkoutRouting(db, shop, 'DELIVERY')).rejects.toMatchObject({ code: 'DELIVERY_UNAVAILABLE' });
+    });
+
+    test.each([{ isSuspended: true }, { isPausedByOwner: true }, { category: 'FOOD_BEVERAGE' }])(
+        'a store changed during checkout cannot receive this order (%o)', async changed => {
+            const db = store({ category: 'RETAIL', ...changed });
+            await expect(service.checkoutRouting(db, shop, 'DELIVERY')).rejects.toMatchObject({ code: 'STORE_UNAVAILABLE' });
+        },
+    );
+});
+
 describe('table-only restaurants', () => {
     const food = { id: 'cafe', category: 'FOOD_BEVERAGE', selfServiceDineIn: true };
     const off = { pickup: false, delivery: false };
