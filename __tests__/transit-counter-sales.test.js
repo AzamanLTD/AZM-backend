@@ -98,6 +98,18 @@ describe('the counter routes', () => {
         expect(counterSvc.sellForCash).not.toHaveBeenCalled();
     });
 
+    test('losing a counter grant during the write gives a definite refusal', async () => {
+        counterSvc.sellForCash.mockRejectedValueOnce(Object.assign(new Error('internal detail'), {
+            code: 'WORK_ACCESS_CHANGED', statusCode: 403,
+        }));
+        const res = await request(app()).post('/api/business-os/transit/counter/sales')
+            .set('x-test-rights', 'transit.counter.sell')
+            .send({ tripId: 't1', seatIds: ['1A'], buyerName: 'Efua' });
+        expect(res.status).toBe(403);
+        expect(res.body).toMatchObject({ success: false, code: 'WORK_ACCESS_CHANGED' });
+        expect(res.body.message).not.toContain('internal detail');
+    });
+
     test('an agent sells for cash and gets the printable ticket', async () => {
         const res = await request(app()).post('/api/business-os/transit/counter/sales')
             .set('x-test-rights', 'transit.counter.sell')
@@ -108,6 +120,22 @@ describe('the counter routes', () => {
         expect(res.body.booking.metadata).toBeUndefined();
         const args = counterSvc.sellForCash.mock.calls[0][1];
         expect(args).toMatchObject({ businessProfileId: 'biz-1', sellerUserId: 9, sendSms: false });
+    });
+
+    test('the counter sends the departure review and uses only the signed-in seller', async () => {
+        const reviewed = { expectedDepartureAt: '2027-01-04T10:00:00.000Z', expectedVehicleId: 'v1' };
+        counterSvc.sellForCash.mockRejectedValueOnce(Object.assign(new Error('Check the trip again.'), {
+            code: 'TRIP_CHANGED', httpStatus: 409,
+        }));
+        const res = await request(app()).post('/api/business-os/transit/counter/sales')
+            .set('x-test-rights', 'transit.counter.sell')
+            .send({ tripId: 't1', seatIds: ['1A'], buyerName: 'Efua', ...reviewed,
+                authority: { role: 'ADMIN' }, sellerUserId: 99 });
+        expect(res.status).toBe(409);
+        expect(res.body).toEqual({ success: false, code: 'TRIP_CHANGED', message: 'Check the trip again.' });
+        const args = counterSvc.sellForCash.mock.calls[0][1];
+        expect(args).toMatchObject({ ...reviewed, businessProfileId: 'biz-1', sellerUserId: 9 });
+        expect(args.authority).toEqual({ role: undefined, context: undefined });
     });
 
     test('the conductor boards a ticket with "Manage boarding"', async () => {

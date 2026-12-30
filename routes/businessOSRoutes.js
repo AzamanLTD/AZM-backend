@@ -2291,6 +2291,9 @@ router.get('/transit/manifests/:tripId/export', requirePermission('transit.manif
 // them to pay from their own wallet in the app.
 // ═══════════════════════════════════════════════════════════════════════════
 const _counterFail = (res, err) => {
+    if (err?.code === 'WORK_ACCESS_CHANGED' && err.statusCode === 403) {
+        return res.status(403).json({ success: false, code: err.code, message: 'Reopen your workplace to check your access.' });
+    }
     const status = err && (err.httpStatus || err.status);
     if (!status || !err.code) throw err;
     return res.status(status).json({
@@ -2341,7 +2344,7 @@ router.get('/transit/counter/trips', requirePermission('transit.counter.sell'), 
         select: {
             id: true, routeName: true, origin: true, destination: true, departureAt: true, status: true,
             availableSeats: true, fareGhs: true,
-            vehicle: { select: { capacity: true, licensePlate: true, type: true } },
+            vehicle: { select: { id: true, capacity: true, licensePlate: true, type: true } },
         },
     });
     const fares = require('../services/transitFares');
@@ -2353,7 +2356,7 @@ router.get('/transit/counter/trips', requirePermission('transit.counter.sell'), 
                 id: t.id, routeName: t.routeName || null, origin: t.origin, destination: t.destination,
                 departureAt: t.departureAt, status: t.status, availableSeats: t.availableSeats,
                 capacity: t.vehicle ? t.vehicle.capacity : null,
-                vehicle: t.vehicle ? { licensePlate: t.vehicle.licensePlate || null, type: t.vehicle.type || null } : null,
+                vehicle: t.vehicle ? { id: t.vehicle.id, licensePlate: t.vehicle.licensePlate || null, type: t.vehicle.type || null } : null,
                 // A trip with no cedi fare cannot be sold at the counter.
                 fareGhs: fareGhs ? fareGhs.toFixed(2) : null,
                 sellable: !!fareGhs,
@@ -2409,8 +2412,8 @@ router.delete('/transit/counter/holds/:holdId', requirePermission('transit.count
 
 // POST /api/business-os/transit/counter/sales — sell seats for cash.
 // Body { tripId, seatIds, passengerNames?, buyerName, buyerPhone?, sendSms?,
-// expectedTotalGhs? }. Returns the booking, the printable ticket and the SMS
-// status.
+// expectedTotalGhs?, expectedDepartureAt?, expectedVehicleId?, expectedSeats? }.
+// Returns the booking, the printable ticket and the SMS status.
 router.post('/transit/counter/sales', requirePermission('transit.counter.sell'), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
@@ -2420,6 +2423,9 @@ router.post('/transit/counter/sales', requirePermission('transit.counter.sell'),
             tripId: b.tripId, businessProfileId: bpId, sellerUserId: req.user.id, seatIds: b.seatIds,
             passengerNames: b.passengerNames, buyerName: b.buyerName, buyerPhone: b.buyerPhone,
             sendSms: b.sendSms === true, expectedTotalGhs: b.expectedTotalGhs,
+            expectedDepartureAt: b.expectedDepartureAt, expectedVehicleId: b.expectedVehicleId,
+            expectedSeats: b.expectedSeats,
+            authority: { role: req.user.role, context: req.businessContext },
         });
         try {
             require('../src/sockets/liveChannels').emitTrip(out.booking.tripId, { tripId: out.booking.tripId, seatsChanged: true });
