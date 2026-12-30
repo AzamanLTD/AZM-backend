@@ -16,6 +16,7 @@
 'use strict';
 
 const logger = require('../src/config/logger');
+const { friendModeFields, plainWritesPaused } = require('./chat/friendWriteMode');
 const userBlocks = require('./userBlockService');
 const privacy = require('./privacyChoices');
 const { StoryError, storyIdOf } = require('./storyError');
@@ -65,7 +66,7 @@ async function openStory(prisma, id, senderId) {
                 { requesterId: story.userId, addresseeId: senderId },
             ],
         },
-        select: { id: true, disappearAfterSeconds: true, encryptionRequired: true },
+        select: { ...friendModeFields, id: true, disappearAfterSeconds: true },
     });
     if (!friendship) throw new StoryError(403, 'NOT_FRIENDS', 'You can only chat with accepted friends.');
     await userBlocks.assertCanContact(prisma, senderId, story.userId);
@@ -74,7 +75,7 @@ async function openStory(prisma, id, senderId) {
     if (!(await maySeeStory(prisma, senderId, story))) {
         throw new StoryError(410, 'STORY_GONE', 'This story is no longer available.');
     }
-    if (friendship.encryptionRequired) throw new StoryError(409, 'E2EE_REQUIRED', 'Open your private conversation to reply.');
+    if (plainWritesPaused(friendship, senderId)) throw new StoryError(409, 'E2EE_REQUIRED', 'Open your private conversation to reply.');
     return { story, friendshipId: friendship.id, expiry: expiryOf(friendship) };
 }
 

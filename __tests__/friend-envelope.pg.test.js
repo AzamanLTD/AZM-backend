@@ -195,13 +195,15 @@ suite('Friendship-scoped envelope delivery', () => {
         friendshipId = thread.id;
         const clear = { friendshipId, senderId: alice.id, receiverId: peer.id, content: 'ordinary before approval' };
         try {
-            await approve(a, peerDevice);
             const old = await prisma.directMessage.create({ data: clear });
+            // Keep the old writer on the side that has not approved yet.
+            // Otherwise a first-approval lock alone could pass this test.
+            await approve(peerDevice, a);
             // Begin an old writer while the second approval is still uncommitted.
             // A non-locking trigger would see the earlier public mode.
             let stale;
             await prisma.$transaction(async tx => {
-                const confirmed = await approve(peerDevice, a, {}, { $transaction: work => work(tx) });
+                const confirmed = await approve(a, peerDevice, {}, { $transaction: work => work(tx) });
                 expect(confirmed.body.data.ready).toBe(true);
                 stale = prisma.directMessage.create({ data: clear }).then(() => 'saved', error => error.message);
             });

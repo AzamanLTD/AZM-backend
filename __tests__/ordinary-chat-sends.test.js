@@ -25,6 +25,7 @@ jest.mock('ws', () => {
 const jwt = require('jsonwebtoken');
 const WebSocket = require('ws');
 const dms = require('../controllers/directMessageController');
+const messageActs = require('../services/chat/messageActs');
 const groups = require('../controllers/groupChatController');
 const { GroupChatService } = require('../services/groupChatService');
 const FriendSocketService = require('../services/friendSocketService');
@@ -45,7 +46,7 @@ function fakeIo() {
     return { emitted, to: (room) => target(room), in: () => ({ allSockets: async () => new Set(['online']) }) };
 }
 
-function fakePrisma(encryptionRequired = false) {
+function fakePrisma(encryptionRequired = false, encryptionConsent = null) {
     const created = [];
     const create = jest.fn(async ({ data }) => {
         created.push(data);
@@ -56,7 +57,10 @@ function fakePrisma(encryptionRequired = false) {
         directMessage: { create, findFirst: async () => null },
         groupMessage: { create, findFirst: async () => null },
         friendship: {
-            findUnique: async () => ({ requesterId: ME, addresseeId: FRIEND, status: 'ACCEPTED', encryptionRequired, requester: {}, addressee: {} }),
+            findUnique: async ({ select }) => ({
+                requesterId: ME, addresseeId: FRIEND, status: 'ACCEPTED', encryptionRequired, requester: {}, addressee: {},
+                encryptionConsent: select?.encryptionConsent?.select?.requesterApproved ? encryptionConsent : null,
+            }),
             update: async () => ({}),
         },
         groupMember: { findUnique: async () => ({ removedAt: null }), findFirst: async () => ({ id: 'gm' }), findMany: async () => [] },
@@ -71,8 +75,8 @@ function response() {
 
 // Each path takes one common message and reports what was stored, what was
 // emitted and whether the sender was told it was refused.
-async function directRest(body) {
-    const prisma = fakePrisma(); const io = fakeIo(); const res = response();
+async function directRest(body, encrypted = false, consent = null) {
+    const prisma = fakePrisma(encrypted, consent); const io = fakeIo(); const res = response();
     const { type, ...rest } = body;
     await dms.sendMessage({
         app: { get: (k) => ({ prisma, socketio: io }[k]) }, params: { friendshipId: 'f1' }, user: { id: ME },
@@ -92,8 +96,8 @@ async function groupRest(body) {
     return { created: prisma.created, emitted: io.emitted, refusal: res.out.status === 400 ? res.out.body.code : null, res: res.out };
 }
 
-const socketPath = (Service, event, shape) => async (body, encrypted = false) => {
-    const prisma = fakePrisma(encrypted); const io = fakeIo(); const handlers = {}; const sent = [];
+const socketPath = (Service, event, shape) => async (body, encrypted = false, consent = null) => {
+    const prisma = fakePrisma(encrypted, consent); const io = fakeIo(); const handlers = {}; const sent = [];
     new Service(io, prisma).registerHandlers({
         id: 's', user: { id: ME }, rooms: new Set(),
         on: (e, fn) => { handlers[e] = fn; }, emit: (e, payload) => sent.push({ event: e, payload }),
@@ -116,6 +120,54 @@ test.each([['original', friendV1], ['current', friendV2], ['legacy type', friend
         expect(result.emitted).toHaveLength(0);
     },
 );
+
+describe('the sender has confirmed a private phone but the other person has not', () => {
+    test.each([['REST', directRest], ['original socket', friendV1], ['current socket', friendV2], ['older type', friendV2Older]])(
+        '%s pauses only the approving sender', async (_name, send) => {
+            const text = { type: 'TEXT', content: 'hello' };
+            const pending = await send(text, false, { requesterApproved: true, addresseeApproved: false });
+            expect(pending.res?.body?.code ?? pending.refusal).toBe('E2EE_REQUIRED');
+            expect(pending.created).toHaveLength(0);
+            expect(pending.emitted).toHaveLength(0);
+            const other = await send(text, false, { requesterApproved: false, addresseeApproved: true });
+            expect(other.created).toHaveLength(1);
+            expect(other.created[0].content).toBe('hello');
+        },
+    );
+
+    test('edits and delayed previews respect the original sender pending approval', async () => {
+        const prisma = fakePrisma();
+        const io = fakeIo();
+        const preview = jest.fn();
+        prisma.directMessage.update = jest.fn();
+        prisma.directMessage.findUnique = jest.fn(async ({ select, include }) => {
+            const mode = (select ?? include).friendship.select;
+            return {
+                id: 'm1', senderId: ME, receiverId: FRIEND, messageType: 'TEXT', createdAt: new Date(),
+                content: 'https://example.com/', friendshipId: 'f1',
+                friendship: {
+                    requesterId: FRIEND, addresseeId: ME, encryptionRequired: false,
+                    encryptionConsent: { addresseeApproved: mode.encryptionConsent.select.addresseeApproved },
+                },
+            };
+        });
+        const req = {
+            app: { get: key => ({ prisma, socketio: io, linkPreviewService: { fetch: preview } }[key]) },
+            prisma, user: { id: ME }, params: { id: 'm1', messageId: 'm1' },
+            body: { newContent: 'a correction', linkPreview: { url: 'https://example.com/' } },
+        };
+        for (const run of [dms.editMessage, dms.updateLinkPreview]) {
+            const res = response();
+            await run(req, res);
+            expect([res.out.status, res.out.body.code]).toEqual([409, 'E2EE_REQUIRED']);
+        }
+        const edit = await messageActs.edit({ prisma, io }, ME, { context: 'friend', messageId: 'm1', newContent: 'a correction' });
+        expect(edit).toMatchObject({ ok: false, reason: 'E2EE_REQUIRED' });
+        expect(prisma.directMessage.update).not.toHaveBeenCalled();
+        expect(preview).not.toHaveBeenCalled();
+        expect(io.emitted).toHaveLength(0);
+    });
+});
 
 const PATHS = [
     ['direct REST', directRest], ['group REST', groupRest],

@@ -16,6 +16,7 @@
 const { readMediaDimensions, withMediaDimensions } = require('./chat/mediaDimensions');
 const logger = require('../src/config/logger');
 const { pushDirectMessage } = require('./chatOfflinePush');
+const { friendModeFields, plainWritesPaused } = require('./chat/friendWriteMode');
 const userBlocks = require('./userBlockService');
 const privacy = require('./privacyChoices');
 const { addTeamBadges } = require('./teamBadgeService');
@@ -153,7 +154,7 @@ class FriendSocketService {
                 // Verify friendship
                 const friendship = await this.prisma.friendship.findUnique({
                     where: { id: friendshipId },
-                    select: { requesterId: true, addresseeId: true, status: true, disappearAfterSeconds: true, encryptionRequired: true }
+                    select: { ...friendModeFields, status: true, disappearAfterSeconds: true }
                 });
 
                 if (!friendship || friendship.status !== 'ACCEPTED') {
@@ -166,7 +167,7 @@ class FriendSocketService {
                     return;
                 }
 
-                if (friendship.encryptionRequired) {
+                if (plainWritesPaused(friendship, parsedSenderId)) {
                     return socket.emit('friend_message_error', { reason: 'E2EE_REQUIRED', tempId });
                 }
                 const receiverId = friendship.requesterId === parsedSenderId
@@ -288,7 +289,7 @@ class FriendSocketService {
 
                 const friendship = await this.prisma.friendship.findUnique({
                     where: { id: friendshipId },
-                    select: { requesterId: true, addresseeId: true, status: true, disappearAfterSeconds: true, encryptionRequired: true }
+                    select: { ...friendModeFields, status: true, disappearAfterSeconds: true }
                 });
                 if (!friendship) return socket.emit('friend_error', { reason: 'not_found', localId });
                 if (friendship.status !== 'ACCEPTED') {
@@ -299,7 +300,7 @@ class FriendSocketService {
                     return socket.emit('friend_error', { reason: 'not_participant', localId });
                 }
 
-                if (friendship.encryptionRequired) {
+                if (plainWritesPaused(friendship, parseInt(senderId))) {
                     return socket.emit('message_error', { reason: 'E2EE_REQUIRED', localId });
                 }
                 const receiverId = friendship.requesterId === parseInt(senderId)

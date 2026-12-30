@@ -258,8 +258,11 @@ and `peerSigningPublicKey`. The authenticated account determines which side
 approves. This is an account decision tied to registered signed identities.
 It is not an independent human verification of the person at the other end.
 
-One approval leaves an ordinary chat unchanged. Only two approvals for the
-same currently active pair set `required`. From then on the only user
+The first approval pauses ordinary writes by the person who approved. Their
+history reports `encryptionPending` while the other person can still use
+ordinary chat. This check also applies to old clients, edits, forwards, story
+replies and delayed link previews. Only two approvals for the same currently
+active pair set `required`. From then on the only user
 message accepted is a validated envelope on the dedicated delivery path.
 The history API also returns `encryptionRequired`. A client must stop sending
 when the mode is required but `ready` is false, or the current state cannot
@@ -273,3 +276,34 @@ server records. The pilot does not provide private attachments, groups,
 restoration of lost keys or encrypted business chats. Legacy send, quote,
 edit, story reply and forward paths cannot add ordinary content after
 activation. An accepted friend may still read earlier shared messages.
+
+### First approval rollout and rollback
+
+Keep the pilot closed during rollout. The owner must separately apply
+`20270106120000_friend_first_approval` after the original consent migration.
+The automatic overlay does not include this follow-up. The file checks for
+the enabled trigger and replaces only its function. It changes no rows and
+enables no feature.
+
+The approval service locks the friendship for update. An ordinary writer
+takes a shared lock on the same row, then reads the sender's approval in a
+separate statement at PostgreSQL's default read committed isolation. A write
+that won the lock can finish before approval. A writer waiting behind an
+approval must see the committed decision. Avoid combining those two reads
+into one statement, which could take its snapshot before waiting.
+
+Before enabling the pilot, use a disposable PostgreSQL database and two
+independent connections to verify both orderings and an approval rollback.
+Confirm that the approving party's late send fails with `E2EE_REQUIRED` after
+commit, while a rolled-back approval causes no restriction. The in-memory
+regression covers the trigger and both sender roles in sequence. It cannot
+establish concurrent lock behavior.
+
+For an application rollback, retain both guards and keep the pilot closed.
+If a database rollback is unavoidable, first stop ordinary direct-message
+writes and approvals across all instances. The owner can restore just the
+`CREATE OR REPLACE FUNCTION direct_message_private_guard()` definition from
+`20270106113000_friend_encryption_consent` in a transaction. Preserve the
+trigger, device bindings, approvals and permanent conversation locks. This
+restores only mutual protection. Do not resume writes for pending senders
+until the first-approval protection is restored and verified.

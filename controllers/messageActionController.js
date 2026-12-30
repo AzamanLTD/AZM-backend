@@ -17,6 +17,7 @@ const logger = require('../src/config/logger');
 const { pushDirectMessage, pushGroupMessage } = require('../services/chatOfflinePush');
 const { announceGroupActivity } = require('../services/groupActivityService');
 const { STICKER_REFUSAL, knownSticker } = require('../services/ordinaryChatMessage');
+const { friendModeFields, plainWritesPaused } = require('../services/chat/friendWriteMode');
 const userBlocks = require('../services/userBlockService');
 const { teamBadgesFor, addTeamBadges } = require('../services/teamBadgeService');
 const { StarsUnavailable, toggleStar, withOwnStars, listStarred } = require('../services/messageStarService');
@@ -564,6 +565,7 @@ exports.forwardMessage = async (req, res) => {
                     OR: [{ requesterId: userId }, { addresseeId: userId }],
                     status: 'ACCEPTED',
                 },
+                select: { ...friendModeFields, disappearAfterSeconds: true },
             });
             if (!friendship) {
                 return res.status(403).json({ success: false, message: 'Not a participant in target conversation' });
@@ -574,7 +576,7 @@ exports.forwardMessage = async (req, res) => {
                 : friendship.requesterId;
             if (await userBlocks.isBlockedBetween(prisma, userId, receiverId)) return userBlocks.refuse(res);
 
-            if (friendship.encryptionRequired) {
+            if (plainWritesPaused(friendship, userId)) {
                 return res.status(409).json({ success: false, code: 'E2EE_REQUIRED', message: 'Cannot forward into a private conversation.' });
             }
 
