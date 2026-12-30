@@ -120,10 +120,11 @@ function guardOf(method, path, segment, args) {
     }
     // Store-wide stock must use the assigned business grant. Neither
     // a generic permission nor a neighboring guard proves its scope.
-    const stockRead = method === 'get' && ['/retail/stock-overview', '/retail/stock-movements', '/retail/purchase-orders'].includes(path);
-    if ((method === 'post' && path === '/retail/purchase-orders') ||
+    const stockRead = method === 'get' && ['/retail/stock-overview', '/retail/stock-movements', '/retail/purchase-orders', '/retail/stock-counts'].includes(path);
+    if ((method === 'post' && ['/retail/purchase-orders', '/retail/stock-counts', '/retail/stock-counts/:id/reconcile'].includes(path)) ||
+        (method === 'patch' && path === '/retail/stock-counts/:id/items/:itemId') ||
         (method === 'patch' && path === '/retail/purchase-orders/:id')) {
-        return /^,\s*requirePermission\(('retail\.manage'),\s*\{\s*outlet:\s*'business',\s*useAssignedRights:\s*true,?\s*\}\),/.exec(args);
+        return /^,\s*requirePermission\(('retail\.manage'),\s*\{\s*outlet:\s*'business',\s*useAssignedRights:\s*true,\s*strictAssignments:\s*true,?\s*\}\),/.exec(args);
     }
     const transfer = path === '/retail/stock-transfers' || path === '/retail/stock-transfers/:id/actions';
     const lookup = method === 'get' && path === '/retail/products/lookup';
@@ -136,7 +137,7 @@ function guardOf(method, path, segment, args) {
             args,
         )
         : stockRead
-        ? /^,\s*requirePermission\(('retail\.view'),\s*\{\s*outlet:\s*'business',\s*useAssignedRights:\s*true,?\s*\}\),/.exec(
+        ? /^,\s*requirePermission\(('retail\.view'),\s*\{\s*outlet:\s*'business',\s*useAssignedRights:\s*true,\s*strictAssignments:\s*true,?\s*\}\),/.exec(
             args,
         )
         : /requirePermission\((\[[^\]]*\]|'[^']+')\)/.exec(segment)
@@ -283,13 +284,17 @@ describe('r26/P1 — route-coverage inventory (businessOSRoutes.js)', () => {
 
     test.each([
         ['get', '/retail/stock-movements', 'retail.view'],
+        ['get', '/retail/stock-counts', 'retail.view'],
+        ['post', '/retail/stock-counts', 'retail.manage'],
+        ['patch', '/retail/stock-counts/:id/items/:itemId', 'retail.manage'],
+        ['post', '/retail/stock-counts/:id/reconcile', 'retail.manage'],
         ['get', '/retail/purchase-orders', 'retail.view'],
         ['post', '/retail/purchase-orders', 'retail.manage'],
         ['patch', '/retail/purchase-orders/:id', 'retail.manage'],
     ])('%s %s requires assigned business stock rights', (method, path, right) => {
         const read = source => buildInventory(source).find(r => r.path === path && r.method === method.toUpperCase());
         expect(read(fs.readFileSync(ROUTES_FILE, 'utf8')).permission).toEqual([right]);
-        for (const options of ['', ", { outlet: 'business', useAssignedRights: false }", ", { outlet: 'body:locationId', useAssignedRights: true }"]) {
+        for (const options of ['', ", { outlet: 'business', useAssignedRights: true }", ", { outlet: 'business', useAssignedRights: false }", ", { outlet: 'body:locationId', useAssignedRights: true }"]) {
             const changed = `router.${method}('${path}', requirePermission('${right}'${options}), wrap(handler));`;
             expect(classify(read(changed)).valid).toBe(false);
         }

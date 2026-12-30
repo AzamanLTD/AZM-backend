@@ -63,6 +63,11 @@ function shop({ auditFails = false } = {}) {
         }); state.tail = next.catch(() => {}); return next; };
         if (k === '$queryRaw') return async (parts, ...values) => {
             const sql = parts.join('?');
+            if (sql.includes('FROM "BusinessProfile"')) {
+                expect(sql).toMatch(/FOR SHARE/);
+                expect(values).toEqual(['bp-1']);
+                return [{ userId: 1, isSuspended: false, isTesting: false }];
+            }
             expect(sql).toMatch(/FOR UPDATE/);
             if (/"StockCount"/.test(sql)) {
                 state.locks.push('count');

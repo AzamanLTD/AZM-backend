@@ -30,7 +30,13 @@ function shop({ items = [], stock = [] } = {}) {
     });
     const db = new Proxy(checked, { get: (t, k) => {
         if (k === '$transaction') return (fn) => fn(db);
-        if (k === '$queryRaw') return async () => stock.map((p) => ({ ...p }));
+        if (k === '$queryRaw') return async (sql, ...values) => {
+            if (sql.join('?').includes('FROM "BusinessProfile"')) {
+                expect(values).toEqual(['bp-1']);
+                return [{ userId: 1, isSuspended: false, isTesting: false }];
+            }
+            return stock.map((p) => ({ ...p }));
+        };
         return t[k];
     } });
     return db;

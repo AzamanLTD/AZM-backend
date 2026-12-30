@@ -16,6 +16,7 @@
 
 const { Prisma } = require('@prisma/client');
 const { validateReceiptTrace } = require('./receiptTrace');
+const { lockWorkAuthority } = require('../access/lockWorkAuthority');
 const stockMovements = require('./stockMovementService');
 const { unitsOf } = require('../retailCostService');
 const { sizesOf, sizeList, changeSize } = require('../sizeStock');
@@ -69,7 +70,7 @@ async function receiptLocations(tx, businessProfileId, trace, cameOf) {
     return new Map(rows.map(row => [row.id, row.label]));
 }
 
-async function receivePurchaseOrder(tx, { businessProfileId, id, data, sizes = {}, came: said, receiptTrace, supplierId, actor, ipAddress }) {
+async function receivePurchaseOrder(tx, { businessProfileId, id, data, sizes = {}, came: said, receiptTrace, supplierId, actor, context, ipAddress }) {
     // CAS: only the first receiver flips an open PO to RECEIVED. Open
     // only, so a receive can never overtake a cancellation that landed
     // after the caller's own check.
@@ -80,6 +81,9 @@ async function receivePurchaseOrder(tx, { businessProfileId, id, data, sizes = {
             ? 'Purchase order was cancelled. No stock was added.'
             : 'Purchase order already received.');
     }
+    // The order is now locked. As with transfers, lock grants before
+    // products so overlapping actions do not take the two in reverse.
+    await lockWorkAuthority(tx, { actor, context, businessProfileId, locationId: null, right: 'retail.manage', method: 'PATCH' });
     const items = await tx.purchaseOrderItem.findMany({ where: { purchaseOrderId: id } });
     const cameOf = whatCame(items, said);
     const labels = await receiptLocations(tx, businessProfileId, receiptTrace, cameOf);
