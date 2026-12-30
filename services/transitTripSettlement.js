@@ -37,6 +37,7 @@
 // =============================================================================
 
 const { Prisma } = require('@prisma/client');
+const { createHash } = require('node:crypto');
 const fares = require('./transitFares');
 const { paymentOf } = require('./transitBoardingService');
 const { directPaymentOf } = require('./transitReservationService');
@@ -129,6 +130,29 @@ const settleTrip = async (prisma, { tripId, businessProfileId, now = Date.now(),
     return { tripId, settled, report };
 };
 
+// This is a comparison value, never a permission or proof of identity.
+// A different booking can have the same fare and number of seats. Include
+// pending reservations, seat assignments, direct payments and escrow state.
+// Keep buyer names, notes, receipts and contact details out of the snapshot.
+function cancellationReview(trip, bookings, escrows, payments) {
+    const sorted = rows => rows.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+    const snapshot = [
+        'ride-review-v1', trip.businessProfileId, trip.id, trip.status, trip.departureAt,
+        trip.origin, trip.destination, trip.routeName, trip.vehicleId, trip.fareGhs,
+        _meta(trip.metadata).departedAt, _meta(trip.metadata).arrivedAt,
+        sorted(bookings.map(b => [
+            b.id, b.customerId, b.status, b.checkedInAt, b.currency, b.amountGhs, b.feeGhs,
+            b.penaltyAmountGhs, b.escrowId, channelOf(b), _meta(b.metadata).paidBy,
+            Boolean(directPaymentOf(b)), b.seats.map(s => s.seatId).sort(),
+        ])),
+        sorted(escrows.map(e => [e.id, e.status, e.currency, e.amountGhs, e.feeGhs])),
+        sorted(payments.map(p => [
+            p.id, p.billId, p.status, p.amount, p.received, p.refundState, p.refundAmount,
+        ])),
+    ];
+    return createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
+}
+
 /** Seats, sales by channel, boarding and cedi money for one trip. */
 const tripReport = async (prisma, { tripId, businessProfileId }) => {
     const trip = await _ownTrip(prisma, { tripId, businessProfileId });
@@ -137,7 +161,7 @@ const tripReport = async (prisma, { tripId, businessProfileId }) => {
             where: { tripId },
             select: {
                 id: true, status: true, amountGhs: true, feeGhs: true, penaltyAmountGhs: true, currency: true, metadata: true, escrowId: true,
-                _count: { select: { seats: true } },
+                customerId: true, checkedInAt: true, seats: { select: { seatId: true } },
             },
         }),
         trip.vehicleId
@@ -145,12 +169,19 @@ const tripReport = async (prisma, { tripId, businessProfileId }) => {
             : null,
     ]);
     const escrowIds = bookings.map((b) => b.escrowId).filter(Boolean);
-    const escrows = escrowIds.length
-        ? await prisma.smartEscrow.findMany({ where: { id: { in: escrowIds } }, select: { id: true, status: true } })
-        : [];
+    const [escrows, payments] = await Promise.all([
+        escrowIds.length ? prisma.smartEscrow.findMany({
+            where: { id: { in: escrowIds } },
+            select: { id: true, status: true, currency: true, amountGhs: true, feeGhs: true },
+        }) : [],
+        bookings.length ? prisma.outsidePayment.findMany({
+            where: { kind: 'SEAT', business: businessProfileId, billId: { in: bookings.map(b => b.id) } },
+            select: { id: true, billId: true, status: true, amount: true, received: true, refundState: true, refundAmount: true },
+        }) : [],
+    ]);
     const escrowStatus = new Map(escrows.map((e) => [e.id, e.status]));
 
-    const seats = (b) => b._count.seats || 1;
+    const seats = (b) => b.seats.length || 1;
     const sum = (rows, f) => rows.reduce((n, b) => n + f(b), 0);
     const live = bookings.filter((b) => LIVE.includes(b.status));
     const byChannel = (ch) => live.filter((b) => channelOf(b) === ch);
@@ -188,6 +219,7 @@ const tripReport = async (prisma, { tripId, businessProfileId }) => {
 
     const meta = _meta(trip.metadata);
     return {
+        cancellationReview: cancellationReview(trip, bookings, escrows, payments),
         trip: {
             id: trip.id, routeName: trip.routeName || null, origin: trip.origin, destination: trip.destination,
             departureAt: trip.departureAt, status: trip.status,

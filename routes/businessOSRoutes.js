@@ -2516,7 +2516,16 @@ router.post('/transit/trips/:id/cancel', requirePermission('transit.trips.manage
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
     const { cancelTripWithRefunds } = require('../services/transitTripCancellationService');
-    const result = await cancelTripWithRefunds(prisma, { tripId: req.params.id, businessProfileId: bpId, actorUserId: req.user.id, app: req.app });
+    const result = await cancelTripWithRefunds(prisma, {
+        tripId: req.params.id, businessProfileId: bpId, actorUserId: req.user.id, app: req.app,
+        cancellationReview: req.body?.cancellationReview,
+    });
+    if (result.invalidReview) return res.status(400).json({
+        success: false, code: 'INVALID_TRIP_REVIEW', message: 'Check the trip again before cancelling it.',
+    });
+    if (result.reviewChanged) return res.status(409).json({
+        success: false, code: 'TRIP_REVIEW_CHANGED', message: 'The trip or its figures changed. Review the trip again before cancelling.',
+    });
     if (result.notFound) return res.status(404).json({ success: false, message: 'Trip not found' });
     if (result.summary.failed > 0) {
         // Explicit partial failure: failed bookings remain in their prior
