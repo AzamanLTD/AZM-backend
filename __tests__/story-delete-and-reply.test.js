@@ -237,8 +237,15 @@ describe('who has seen a story', () => {
 });
 
 describe('replying to a person\'s story', () => {
-    test('a private chat cannot receive a cleartext story reply or reaction', async () => {
-        db.tables.friendship.find(f => f.id === 'f-kojo').encryptionRequired = true;
+    test.each([
+        ['a private chat', true],
+        ['a chat waiting for the other person', false],
+    ])('%s cannot receive a cleartext story reply or reaction', async (_name, required) => {
+        db.tables.friendship.find(f => f.id === 'f-kojo').encryptionRequired = required;
+        await db.friendEncryptionConsent.create({ data: {
+            friendshipId: 'f-kojo', requesterEnrollment: 'device-1', addresseeEnrollment: 'device-2',
+            requesterApproved: true, addresseeApproved: required,
+        } });
         for (const body of [{ text: 'Private' }, { reaction: REACTIONS[0] }]) {
             const res = await reply(KOJO, 10, body);
             expect([res.status, res.body.code]).toEqual([409, 'E2EE_REQUIRED']);

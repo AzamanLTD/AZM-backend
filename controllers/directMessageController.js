@@ -13,6 +13,7 @@ const logger = require('../src/config/logger');
 const { checkOrdinaryMessage } = require('../services/ordinaryChatMessage');
 const { withOwnStars } = require('../services/messageStarService');
 const { visibleMessage, withCurrentQuotes } = require('../services/chat/messageView');
+const { friendModeFields, plainWritesPaused, approvalPending } = require('../services/chat/friendWriteMode');
 const userBlocks = require('../services/userBlockService');
 const privacy = require('../services/privacyChoices');
 const { teamBadgeOf, teamBadgesFor, addTeamBadges } = require('../services/teamBadgeService');
@@ -43,8 +44,7 @@ exports.getMessages = async (req, res) => {
         // Verify the user is part of this friendship
         const friendship = await prisma.friendship.findUnique({
             where: { id: friendshipId },
-            select: { requesterId: true, addresseeId: true, status: true, disappearAfterSeconds: true, encryptionRequired: true,
-                encryptionConsent: { select: { requesterApproved: true, addresseeApproved: true } } }
+            select: { ...friendModeFields, status: true, disappearAfterSeconds: true }
         });
 
         if (!friendship) {
@@ -106,9 +106,7 @@ exports.getMessages = async (req, res) => {
             encryptionRequired: friendship.encryptionRequired === true,
             // The first person to approve should not resume plaintext on a
             // cold start while the other device is still being confirmed.
-            encryptionPending: !friendship.encryptionRequired && (friendship.requesterId === userId
-                ? friendship.encryptionConsent?.requesterApproved === true
-                : friendship.encryptionConsent?.addresseeApproved === true),
+            encryptionPending: approvalPending(friendship, userId),
             ...(records ? { view: 'transactions' } : {}),
             friend: friend || null,
             disappearAfterSeconds: friendship.disappearAfterSeconds ?? null,
@@ -202,7 +200,7 @@ exports.sendMessage = async (req, res) => {
         // Verify friendship exists and user is a participant
         const friendship = await prisma.friendship.findUnique({
             where: { id: friendshipId },
-            select: { requesterId: true, addresseeId: true, status: true, disappearAfterSeconds: true, encryptionRequired: true }
+            select: { ...friendModeFields, status: true, disappearAfterSeconds: true }
         });
 
         if (!friendship) {
@@ -221,7 +219,7 @@ exports.sendMessage = async (req, res) => {
             ? friendship.addresseeId
             : friendship.requesterId;
 
-        if (friendship.encryptionRequired) {
+        if (plainWritesPaused(friendship, userId)) {
             return res.status(409).json({ success: false, code: 'E2EE_REQUIRED', message: 'Use a verified device to send private messages.' });
         }
 
@@ -477,7 +475,7 @@ exports.editMessage = async (req, res) => {
         const userId = req.user.id;
 
         const msg = await prisma.directMessage.findUnique({
-            where: { id }, include: { friendship: { select: { encryptionRequired: true } } },
+            where: { id }, include: { friendship: { select: friendModeFields } },
         });
         if (!msg || msg.senderId !== userId) return res.status(403).json({ error: 'Unauthorized' });
 
@@ -485,7 +483,7 @@ exports.editMessage = async (req, res) => {
             return res.status(409).json({ error: 'This message is no longer available.' });
         }
         if (typeof newContent !== 'string' || !newContent.trim()) return res.status(400).json({ error: 'Enter a message.' });
-        if (msg.friendship?.encryptionRequired) {
+        if (plainWritesPaused(msg.friendship, userId)) {
             return res.status(409).json({ success: false, code: 'E2EE_REQUIRED', message: 'Private conversations cannot be edited here.' });
         }
         // 15 minute limit
@@ -758,7 +756,10 @@ exports.updateLinkPreview = async (req, res) => {
         // Find the message and verify ownership
         const message = await req.prisma.directMessage.findUnique({
             where: { id: messageId },
-            select: { id: true, senderId: true, receiverId: true, messageType: true, content: true, mediaUrl: true },
+            select: {
+                id: true, senderId: true, receiverId: true, messageType: true, content: true, mediaUrl: true,
+                friendship: { select: friendModeFields },
+            },
         });
 
         if (!message) {
@@ -770,6 +771,10 @@ exports.updateLinkPreview = async (req, res) => {
             return res.status(403).json({ message: 'Not authorized to update this message' });
         }
         if (await userBlocks.isBlockedBetween(req.prisma, message.senderId, message.receiverId)) return userBlocks.refuse(res);
+
+        if (plainWritesPaused(message.friendship, req.user.id)) {
+            return res.status(409).json({ success: false, code: 'E2EE_REQUIRED', message: 'Private chats cannot add link previews.' });
+        }
 
         // What the phone sent only says that a card is wanted.
         const made = await previewFor(req.prisma, {

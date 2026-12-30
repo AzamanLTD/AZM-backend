@@ -88,7 +88,7 @@ async function preview({ prisma, io, senderId, sender, conversation, recipients,
         const payload = {
             userId: String(userId), title,
             body: choicesOf(user).messageText ? body : withoutWords,
-            data: { ...data, ...identity },
+            data: data.privateDelivery === '1' ? data : { ...data, ...identity },
         };
         for (const socket of active.get(userId).values()) {
             // Recheck after the database read. Never broadcast to the account
