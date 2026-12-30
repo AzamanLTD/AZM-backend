@@ -77,6 +77,8 @@ run('hotel staff on their phones (real PostgreSQL)', () => {
             await db.reservation.deleteMany({ where: { businessProfileId: { in: ids } } });
             await db.hotelRoom.deleteMany({ where: { businessProfileId: { in: ids } } });
             await db.businessEmployee.deleteMany({ where: { businessProfileId: { in: ids } } });
+            await db.businessRole.deleteMany({ where: { businessProfileId: { in: ids } } });
+            await db.businessLocation.deleteMany({ where: { businessProfileId: { in: ids } } });
         }
         await db.businessProfile.deleteMany({ where: { businessName: { startsWith: NAME } } });
         await db.user.deleteMany({ where: { username: { startsWith: USER } } });
@@ -119,6 +121,94 @@ run('hotel staff on their phones (real PostgreSQL)', () => {
     }
     const task = (h, roomId, o = {}) => db.hotelHousekeepingTask.create({
         data: { businessProfileId: h.profile.id, roomId, taskType: o.type || 'CHECKOUT_CLEAN', priority: o.priority ?? 5, status: o.status || 'PENDING', employeeId: o.employeeId ?? null, completedAt: o.completedAt ?? null },
+    });
+
+    test('claim follows the actual room and rechecks its outlet and worker rights after authorization', async () => {
+        const h = await seedHotel();
+        const businessProfileId = h.profile.id;
+        const { user, employee } = await h.staffOf('HOUSEKEEPER');
+        const location = label => db.businessLocation.create({
+            data: { businessProfileId, label, address: 'Accra', latitude: 5.56, longitude: -0.18 },
+        });
+        const local = await location('East');
+        const other = await location('West');
+        await db.hotelRoom.update({ where: { id: h.r204.id }, data: { locationId: local.id } });
+        const free = await task(h, h.r204.id);
+        const role = await db.businessRole.create({
+            data: { businessProfileId, key: 'STAY_CLEANER', label: 'Cleaner', permissions: ['hotel.housekeeping.manage'] },
+        });
+        const grant = await db.employeeRoleAssignment.create({
+            data: { businessProfileId, employeeId: employee.id, roleId: role.id, locationId: other.id },
+        });
+        as(user);
+        const claim = () => request(app).post(`/api/business-os/hotel/housekeeping/${free.id}/take`).send({ locationId: other.id });
+        expect((await claim()).status).toBe(403);
+        const afterAuthorization = locationId => require('../services/hotelStaffService').takeTask(db, {
+            taskId: free.id, userId: user.id, businessProfileId,
+            authority: { actor: { id: user.id }, context: { businessProfileId }, locationId },
+        });
+        await expect(afterAuthorization(other.id)).rejects.toMatchObject({ code: 'HOUSEKEEPING_CHANGED' });
+        await expect(afterAuthorization(local.id)).rejects.toMatchObject({ code: 'WORK_ACCESS_CHANGED' });
+        await db.employeeRoleAssignment.update({ where: { id: grant.id }, data: { locationId: local.id } });
+        await db.businessLocation.update({ where: { id: local.id }, data: { isActive: false } });
+        const closed = await claim();
+        expect(closed.status).toBe(409);
+        expect(closed.body.code).toBe('HOUSEKEEPING_CHANGED');
+        expect(await db.hotelHousekeepingTask.findUnique({ where: { id: free.id } }))
+            .toMatchObject({ status: 'PENDING', employeeId: null, userId: null });
+        await db.businessLocation.update({ where: { id: local.id }, data: { isActive: true } });
+        const taken = await claim();
+        expect(taken.status).toBe(200);
+        expect(taken.body.data).toMatchObject({ id: free.id, mine: true, status: 'IN_PROGRESS', room: { id: h.r204.id } });
+    });
+
+    test('a front desk role does not widen the cleaning list or allow finishing a clean at another branch', async () => {
+        const h = await seedHotel();
+        const businessProfileId = h.profile.id;
+        const { user, employee } = await h.staffOf('HOUSEKEEPER');
+        const branch = label => db.businessLocation.create({
+            data: { businessProfileId, label, address: 'Accra', latitude: 5.56, longitude: -0.18 },
+        });
+        const east = await branch('East');
+        const west = await branch('West');
+        const assign = async (key, permissions, locationId) => {
+            const role = await db.businessRole.create({ data: { businessProfileId, key, label: key, permissions } });
+            return db.employeeRoleAssignment.create({ data: { businessProfileId, employeeId: employee.id, roleId: role.id, locationId } });
+        };
+        await assign('STAY_CLEANER', ['hotel.housekeeping.manage'], east.id);
+        const desk = await assign('STAY_DESK', ['hotel.front_desk.manage'], null);
+        const seedRoom = async (room, locationId) => {
+            await db.hotelRoom.update({ where: { id: room.id }, data: { locationId } });
+            const mine = await task(h, room.id, { employeeId: employee.id, status: 'IN_PROGRESS' });
+            const done = await task(h, room.id, { employeeId: employee.id, status: 'COMPLETED', completedAt: new Date() });
+            const open = await task(h, room.id);
+            return { mine, done, open };
+        };
+        const local = await seedRoom(h.r204, east.id);
+        const other = await seedRoom(h.r305, west.id);
+        as(user);
+        const rooms = () => request(app).get('/api/business-os/hotel/housekeeping/mine').query({ locationId: west.id });
+        const mine = await rooms();
+        expect(mine.status).toBe(200);
+        expect(mine.headers['cache-control']).toBe('no-store');
+        expect(mine.body.data.mine.map(t => t.id)).toEqual([local.mine.id]);
+        expect(mine.body.data.doneToday.map(t => t.id)).toEqual([local.done.id]);
+        expect(mine.body.data.open.map(t => t.id)).toEqual([local.open.id]);
+        const finish = t => request(app).post(`/api/business-os/hotel/housekeeping/${t.id}/done`).send({ locationId: east.id });
+        expect((await finish(other.mine)).status).toBe(403);
+        const report = () => request(app).post(`/api/business-os/hotel/rooms/${h.r305.id}/problem`).send({ note: 'Door lock', locationId: east.id });
+        const allowed = await report();
+        expect(allowed.status).toBe(201);
+        expect(allowed.body.data).toMatchObject({ room: { id: h.r305.id }, taskType: 'MAINTENANCE', status: 'PENDING' });
+        await db.employeeRoleAssignment.delete({ where: { id: desk.id } });
+        expect((await report()).status).toBe(403);
+        await db.businessLocation.update({ where: { id: east.id }, data: { isActive: false } });
+        expect((await rooms()).body.data).toEqual({ mine: [], open: [], doneToday: [] });
+        expect((await finish(local.mine)).status).toBe(409);
+        await db.businessLocation.update({ where: { id: east.id }, data: { isActive: true } });
+        expect((await finish(local.mine)).status).toBe(200);
+        expect(await db.hotelHousekeepingTask.count({ where: { businessProfileId, taskType: 'MAINTENANCE' } })).toBe(1);
+        expect(await db.hotelHousekeepingTask.findUnique({ where: { id: other.mine.id } })).toMatchObject({ status: 'IN_PROGRESS' });
     });
 
     test('H1: my rooms, and taking a task nobody has', async () => {

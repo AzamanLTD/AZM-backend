@@ -21,7 +21,7 @@
 // =============================================================================
 'use strict';
 
-const { withTaskRoom } = require('./housekeepingWrite');
+const { withTaskRoom, lockRoomAuthority } = require('./housekeepingWrite');
 
 const fail = (httpStatus, code, message) => Object.assign(new Error(message), { httpStatus, statusCode: httpStatus, code });
 
@@ -102,16 +102,22 @@ const claimable = [{ status: 'PENDING' }, { status: 'IN_PROGRESS', inspectionPas
  * finished today. Most urgent first; in mine, cleans sent back by an
  * inspector come before the rest (needsRework, inspectionReason).
  */
-async function myRooms(prisma, { userId, businessProfileId, asOwner, now = new Date() }) {
+async function myRooms(prisma, { userId, businessProfileId, asOwner, locationIds = null, now = new Date() }) {
     const me = await myEmployee(prisma, { userId, businessProfileId, asOwner });
     const include = { room: { select: ROOM_SELECT } };
+    // Apply the room scope before sorting and limiting each section. A
+    // worker can still own a task that has since moved out of their remit.
+    const active = { location: { businessProfileId, isActive: true } };
+    const branch = locationIds === null ? { OR: [{ locationId: null }, active] }
+        : { locationId: { in: locationIds }, ...active };
+    const scope = { businessProfileId, room: { businessProfileId, ...branch } };
     const order = [{ priority: 'asc' }, { createdAt: 'asc' }];
     const [mine, open, done] = await Promise.all([
         // false sorts before null in PostgreSQL: sent back cleans are never cut by the limit.
-        prisma.hotelHousekeepingTask.findMany({ where: { businessProfileId, ...mineWhere(me), status: { in: OPEN } }, include, orderBy: [{ inspectionPassed: 'asc' }, ...order], take: 50 }),
-        prisma.hotelHousekeepingTask.findMany({ where: { businessProfileId, employeeId: null, userId: null, OR: claimable }, include, orderBy: [{ inspectionPassed: 'asc' }, ...order], take: 50 }),
+        prisma.hotelHousekeepingTask.findMany({ where: { ...scope, ...mineWhere(me), status: { in: OPEN } }, include, orderBy: [{ inspectionPassed: 'asc' }, ...order], take: 50 }),
+        prisma.hotelHousekeepingTask.findMany({ where: { ...scope, employeeId: null, userId: null, OR: claimable }, include, orderBy: [{ inspectionPassed: 'asc' }, ...order], take: 50 }),
         prisma.hotelHousekeepingTask.findMany({
-            where: { businessProfileId, ...mineWhere(me), status: { in: ['COMPLETED', 'INSPECTED', 'FAILED'] }, completedAt: { gte: startOfToday(now) } },
+            where: { ...scope, ...mineWhere(me), status: { in: ['COMPLETED', 'INSPECTED', 'FAILED'] }, completedAt: { gte: startOfToday(now) } },
             include, orderBy: { completedAt: 'desc' }, take: 50,
         }),
     ]);
@@ -127,19 +133,19 @@ async function myRooms(prisma, { userId, businessProfileId, asOwner, now = new D
  * task nobody has, and starts it. Two taking it at once: one wins, the other
  * is told it is taken.
  */
-async function takeTask(prisma, { taskId, userId, businessProfileId, asOwner, now = new Date() }) {
-    const me = await myEmployee(prisma, { userId, businessProfileId, asOwner });
-    const taken = await prisma.hotelHousekeepingTask.updateMany({
-        where: { id: String(taskId), businessProfileId, OR: [{ employeeId: null, userId: null, OR: claimable }, { status: 'PENDING', ...mineWhere(me) }] },
-        data: { employeeId: me.id, userId: me.userId, status: 'IN_PROGRESS', assignedAt: now, startedAt: now },
+async function takeTask(prisma, { taskId, userId, businessProfileId, asOwner, authority, now = new Date() }) {
+    return withTaskRoom(prisma, taskId, businessProfileId, async (tx, room) => {
+        const where = { id: String(taskId), businessProfileId };
+        await lockRoomAuthority(tx, room, { businessProfileId, userId, authority });
+        const me = await myEmployee(tx, { userId, businessProfileId, asOwner });
+        const taken = await tx.hotelHousekeepingTask.updateMany({
+            where: { ...where, OR: [{ employeeId: null, userId: null, OR: claimable }, { status: 'PENDING', ...mineWhere(me) }] },
+            data: { employeeId: me.id, userId: me.userId, status: 'IN_PROGRESS', assignedAt: now, startedAt: now },
+        });
+        if (taken.count !== 1) throw fail(409, 'TASK_TAKEN', 'Someone else has this one, or it is done already.');
+        const saved = await tx.hotelHousekeepingTask.findFirst({ where, include: { room: { select: ROOM_SELECT } } });
+        return taskView(saved, me);
     });
-    if (taken.count === 0) {
-        const task = await prisma.hotelHousekeepingTask.findFirst({ where: { id: String(taskId), businessProfileId }, select: { id: true } });
-        if (!task) throw fail(404, 'TASK_NOT_FOUND', 'Task not found.');
-        throw fail(409, 'TASK_TAKEN', 'Someone else has this one, or it is done already.');
-    }
-    const task = await prisma.hotelHousekeepingTask.findFirst({ where: { id: String(taskId), businessProfileId }, include: { room: { select: ROOM_SELECT } } });
-    return taskView(task, me);
 }
 
 /**
@@ -167,7 +173,8 @@ async function completeTask(prisma, input) {
 
 async function writeCompletion(prisma, input, portal) {
     const { taskId, businessProfileId, note, photoUrl, app } = input;
-    const { result, finished } = await withTaskRoom(prisma, taskId, businessProfileId, async tx => {
+    const { result, finished } = await withTaskRoom(prisma, taskId, businessProfileId, async (tx, room) => {
+        await lockRoomAuthority(tx, room, input);
         const me = await myEmployee(tx, input);
         const where = { id: String(taskId), businessProfileId };
         if (portal) {
@@ -251,28 +258,36 @@ function readPhoto(photoUrl) {
  * POST /api/business-os/hotel/rooms/:id/problem { note, photoUrl } — a repair
  * task for the room, with the photo as its "before" picture.
  */
-async function reportProblem(prisma, { roomId, userId, username = null, businessProfileId, note, photoUrl, io = null }) {
+async function reportProblem(prisma, { roomId, userId, username = null, businessProfileId, note, photoUrl, authority, viaFrontDesk, io = null }) {
     const words = note == null ? '' : String(note).replace(/\s+/g, ' ').trim();
     if (!words) throw fail(400, 'NOTE_REQUIRED', 'Say what is wrong.');
     if (words.length > MAX_NOTE) throw fail(400, 'NOTE_TOO_LONG', `Keep it under ${MAX_NOTE} characters.`);
     const photo = readPhoto(photoUrl);
-    const room = await prisma.hotelRoom.findFirst({ where: { id: String(roomId), businessProfileId }, select: ROOM_SELECT });
-    if (!room) throw fail(404, 'ROOM_NOT_FOUND', 'Room not found.');
     const by = username ? ` · reported by ${username}` : '';
-    const task = await prisma.hotelHousekeepingTask.create({
-        data: {
-            businessProfileId,
-            roomId: room.id,
-            taskType: 'MAINTENANCE',
-            priority: 2,
-            description: `${words}${by}`.slice(0, 500),
-            beforePhotoUrl: photo,
-            reservationId: room.currentReservationId || null,
-        },
-        include: { room: { select: ROOM_SELECT } },
+    const task = await prisma.$transaction(async tx => {
+        const [room] = await tx.$queryRaw`
+            SELECT id, "locationId", "currentReservationId" FROM "HotelRoom"
+            WHERE "businessProfileId" = ${businessProfileId} AND id = ${String(roomId)} FOR UPDATE`;
+        if (!room) throw fail(404, 'ROOM_NOT_FOUND', 'Room not found.');
+        await lockRoomAuthority(tx, room, { businessProfileId, userId, authority }, {
+            right: viaFrontDesk ? 'hotel.front_desk.manage' : 'hotel.housekeeping.manage',
+        });
+        return tx.hotelHousekeepingTask.create({
+            data: {
+                businessProfileId,
+                roomId: room.id,
+                taskType: 'MAINTENANCE',
+                priority: 2,
+                description: `${words}${by}`.slice(0, 500),
+                beforePhotoUrl: photo,
+                reservationId: room.currentReservationId || null,
+            },
+            include: { room: { select: ROOM_SELECT } },
+        });
     });
     try {
-        if (io) io.to(`business:${businessProfileId}`).emit('hotel:room_problem', { taskId: task.id, roomNumber: room.roomNumber });
+        // The business channel may include staff from other branches.
+        if (io) io.to(`business:${businessProfileId}`).emit('hotel:room_problem', { refresh: true });
     } catch (_) { /* the board's refresh catches up */ }
     return taskView(task, null);
 }

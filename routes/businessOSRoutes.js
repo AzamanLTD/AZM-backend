@@ -1172,19 +1172,26 @@ router.post('/hotel/housekeeping/:id/assign', requirePermission('hotel.housekeep
     res.json({ success: true, task });
 }));
 
-router.patch('/hotel/housekeeping/:id/checklist', requirePermission('hotel.housekeeping.manage'), wrap(async (req, res) => {
+router.patch('/hotel/housekeeping/:id/checklist', requirePermission('hotel.housekeeping.manage', {
+    outlet: housekeepingTaskOutlet, useAssignedRights: true, strictAssignments: true,
+}), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const task = await svc.hotelOpsService.updateChecklist(req.params.id, req.body?.itemIndex, req.body?.done, bpId, req.user.id);
+    const task = await svc.hotelOpsService.updateChecklist(req.params.id, req.body?.itemIndex, req.body?.done, bpId, req.user.id, {
+        actor: req.user, context: req.businessContext, locationId: req.access?.outletId,
+    });
     res.json({ success: true, task });
 }));
 
-router.post('/hotel/housekeeping/:id/complete', requirePermission('hotel.housekeeping.manage'), wrap(async (req, res) => {
+router.post('/hotel/housekeeping/:id/complete', requirePermission('hotel.housekeeping.manage', {
+    outlet: housekeepingTaskOutlet, useAssignedRights: true, strictAssignments: true,
+}), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const task = await hotelStaff.completeTask(svc.prisma, {
         taskId: req.params.id, userId: req.user.id, businessProfileId: bpId, asOwner: Boolean(await require('../services/businessActor').testingOwnerId(svc.prisma, req, bpId)),
         notes: req.body?.notes, photoProofUrl: req.body?.photoProofUrl, app: req.app,
+        authority: { actor: req.user, context: req.businessContext, locationId: req.access?.outletId },
     });
     res.json({ success: true, task });
 }));
@@ -3510,6 +3517,10 @@ router.post('/orders/bulk-status', requirePermission('orders.manage'), wrap(asyn
     // write would mark an unpaid order PAID, start the release clock with
     // no notice to the buyer, or say COMPLETED over an unreleased escrow.
     bulkWhere.escrowId = null;
+    // Checkout orders have their own payment proof and code-confirmed
+    // handover. Keep bulk transitions for legacy sales only. Cancellation
+    // above still takes the stock restoration and refund review path.
+    bulkWhere.fulfilment = null;
 
     const updateData = { status };
     if (status === 'DELIVERED') updateData.deliveredAt = new Date();
@@ -3523,7 +3534,7 @@ router.post('/orders/bulk-status', requirePermission('orders.manage'), wrap(asyn
     if (result.count === 0 && eligible > 0) {
         return res.status(409).json({
             success: false,
-            message: 'No order is in a state that allows this transition (escrow-owned, terminal or mismatched statuses are never bulk-overwritten).',
+            message: 'No selected order can move in bulk. Use the store handover for pickup and delivery orders.',
             skipped,
         });
     }
@@ -3536,7 +3547,7 @@ router.post('/orders/bulk-status', requirePermission('orders.manage'), wrap(asyn
     if (result.count > 0) {
         try {
             const hooks = require('../services/storeRewards/orderHooks');
-            const moved = await prisma.businessOrder.findMany({ where: { id: { in: orderIds }, businessProfileId: bpId, status, escrowId: null }, select: { id: true }, take: 500 });
+            const moved = await prisma.businessOrder.findMany({ where: { id: { in: orderIds }, businessProfileId: bpId, status, escrowId: null, fulfilment: null }, select: { id: true }, take: 500 });
             for (const m of moved) await hooks.afterOrderPaid(prisma, m.id);
         } catch (err) {
             logger.warn({ err: err && err.message }, '[storeRewards] bulk-status hook failed');

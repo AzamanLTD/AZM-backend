@@ -357,7 +357,7 @@ const _handOverError = (code, message) => Object.assign(new Error(message), { co
 
 // extraData: more columns written in the same claim (the shop handover step,
 // services/shopFulfilmentService), so the hand-over is one write.
-const markDelivered = async (prisma, { orderId, businessProfileId, deliveryNotes, extraData, pickupClaim }) => {
+const markDelivered = async (prisma, { orderId, businessProfileId, deliveryNotes, extraData, pickupClaim, legacyOnly = false }) => {
     const pre = await prisma.businessOrder.findUnique({ where: { id: orderId }, select: { escrowId: true } });
     const data = {
         ...(extraData || {}),
@@ -369,6 +369,9 @@ const markDelivered = async (prisma, { orderId, businessProfileId, deliveryNotes
     const claimWhere = { id: orderId, businessProfileId, status: 'PAID', businessProfile: { is: { isSuspended: false } } };
     // The shop service supplies the reviewed order fields after checking the code.
     if (pickupClaim) claimWhere.AND = pickupClaim;
+    // Enforce this on the same write that moves a paid order. The dedicated
+    // handover supplies the reviewed code version, courier and stage instead.
+    if (legacyOnly) claimWhere.fulfilment = null;
     let updated;
     if (pre && pre.escrowId) {
         // An escrow-backed order is handed over only while its payment is
@@ -387,11 +390,14 @@ const markDelivered = async (prisma, { orderId, businessProfileId, deliveryNotes
         updated = await prisma.businessOrder.updateMany({ where: claimWhere, data });
     }
     if (updated.count === 0) {
-        const order = await prisma.businessOrder.findUnique({ where: { id: orderId }, select: { businessProfileId: true, status: true } });
+        const order = await prisma.businessOrder.findUnique({ where: { id: orderId }, select: { businessProfileId: true, status: true, fulfilment: true } });
         if (!order) throw new Error('Order not found.');
         if (order.businessProfileId !== businessProfileId) throw new Error('You do not own this order.');
         if (order.status !== 'PAID') {
             throw new Error(`Order must be in PAID status to mark as delivered. Current status: ${order.status}.`);
+        }
+        if (legacyOnly && order.fulfilment != null) {
+            throw _handOverError('ORDER_HANDOVER_REQUIRED', 'Use the store handover to confirm the customer code.');
         }
         if (pickupClaim) throw _handOverError('ORDER_CHANGED', 'This order just changed. Refresh and try again.');
         throw _handOverError('STORE_SUSPENDED', 'This store is suspended and cannot hand orders over.');

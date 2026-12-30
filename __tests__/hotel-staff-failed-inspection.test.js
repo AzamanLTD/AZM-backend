@@ -29,12 +29,12 @@ const WAITER = 13;
 const REASON = 'Hair in the shower, bins not emptied';
 
 function hotel(taskRows) {
-    const room = { id: 'room-204', businessProfileId: BIZ, roomNumber: '204', floor: 2, status: 'CLEANING', roomType: 'DELUXE', currentReservationId: null };
+    const room = { id: 'room-204', businessProfileId: BIZ, roomNumber: '204', floor: 2, status: 'CLEANING', roomType: 'DELUXE', currentReservationId: null, locationId: null };
     const employees = [
         { id: 'emp-efua', userId: EFUA, role: 'HOUSEKEEPER', permissions: ['hotel.housekeeping.manage'] },
         { id: 'emp-yaw', userId: YAW, role: 'HOUSEKEEPER', permissions: ['hotel.housekeeping.manage'] },
         { id: 'emp-waiter', userId: WAITER, role: 'WAITER', permissions: ['restaurant.dinein.manage'] },
-    ].map((e) => ({ businessProfileId: BIZ, status: 'ACTIVE', ...e }));
+    ].map((e) => ({ businessProfileId: BIZ, status: 'ACTIVE', roleAssignments: [], ...e }));
     const profiles = [{ id: BIZ, userId: OWNER }];
     const tasks = taskRows.map((t, i) => ({
         businessProfileId: BIZ, roomId: room.id, taskType: 'CHECKOUT_CLEAN', status: 'PENDING', priority: 5,
@@ -43,6 +43,7 @@ function hotel(taskRows) {
     }));
     const is = (a, b) => (a instanceof Date && b instanceof Date ? a.getTime() === b.getTime() : a === b);
     const matches = (row, where = {}) => Object.entries(where).every(([k, v]) => {
+        if (k === 'room') return row.roomId === room.id && matches(room, v);
         if (k === 'OR') return v.some((w) => matches(row, w));
         if (k === 'businessProfileId_userId') return matches(row, v);
         if (v && typeof v === 'object' && !(v instanceof Date)) {
@@ -78,12 +79,79 @@ function hotel(taskRows) {
         businessEmployee: table(employees, () => ({ businessProfile: { id: BIZ } })),
         businessProfile: table(profiles),
     };
-    return { prisma, tasks, ops: new HotelOpsService(prisma) };
+    // Keep the real claim, completion and permission checks. This fixture has one room,
+    // no concurrent writers and no custom role assignments.
+    const forWrites = {
+        ...prisma,
+        async $queryRaw(parts, ...args) {
+            const sql = parts.join('?');
+            if (sql.includes('FROM "BusinessProfile"')) return profiles.filter(p => p.id === args[0]);
+            if (sql.includes('FROM "BusinessEmployee"')) return employees.filter(e => e.businessProfileId === args[0] && e.userId === args[1] && e.status === 'ACTIVE');
+            if (sql.includes('FROM "EmployeeRoleAssignment"')) return [];
+            if (sql.includes('FROM "HotelRoom"') && !sql.includes('JOIN')) {
+                return room.businessProfileId === args[0] && room.id === args[1] ? [room] : [];
+            }
+            if (sql.includes('FROM "HotelRoom"') || sql.includes('FROM "HotelHousekeepingTask"')) {
+                const t = tasks.find(t => t.businessProfileId === args[0] && t.id === args[1]);
+                return t ? [{ id: room.id, updatedAt: t.updatedAt || t.createdAt }] : [];
+            }
+            throw new Error('Unexpected housekeeping lock');
+        },
+    };
+    return { prisma, forWrites, tasks, ops: new HotelOpsService(prisma) };
 }
 
 const roomsOf = (h, userId) => staff.myRooms(h.prisma, { userId, businessProfileId: BIZ });
 const EFUAS = { employeeId: 'emp-efua', userId: EFUA };
 const cleaned = (o = {}) => ({ id: 'back', status: 'COMPLETED', completedAt: new Date(), ...EFUAS, ...o });
+
+describe('outlet changes while housekeeping waits', () => {
+    test.each(['finishTask', 'completeTask'])('%s refuses to finish work after a room moves', async method => {
+        const h = hotel([{ id: 'live', ...EFUAS, status: 'IN_PROGRESS' }]);
+        await expect(staff[method](h.forWrites, {
+            taskId: 'live', businessProfileId: BIZ, userId: EFUA, authority: { locationId: 'previous' },
+        })).rejects.toMatchObject({ statusCode: 409, code: 'HOUSEKEEPING_CHANGED' });
+        expect(h.tasks[0]).toMatchObject({ status: 'IN_PROGRESS', completedAt: null });
+    });
+
+    test('a last checklist tick cannot release a room at a different outlet', async () => {
+        const h = hotel([{ id: 'live', ...EFUAS, status: 'IN_PROGRESS', checklistItems: [{ task: 'Beds', done: false }] }]);
+        await expect(new HotelOpsService(h.forWrites).updateChecklist('live', 0, true, BIZ, EFUA, { locationId: 'previous' }))
+            .rejects.toMatchObject({ statusCode: 409, code: 'HOUSEKEEPING_CHANGED' });
+        expect(h.tasks[0]).toMatchObject({ status: 'IN_PROGRESS', checklistItems: [{ done: false }] });
+    });
+
+    test('only a committed report wakes the business, without broadcasting the room or guest', async () => {
+        const { forWrites: tx } = hotel([]);
+        const create = jest.fn(async ({ data }) => ({
+            ...data, id: 'repair', status: 'PENDING', room: { id: data.roomId, roomNumber: '204' },
+        }));
+        tx.hotelHousekeepingTask.create = create;
+        let rejectCommit = false;
+        const db = { $transaction: async work => {
+            const result = await work(tx);
+            if (rejectCommit) throw new Error('Rolled back');
+            return result;
+        } };
+        const emit = jest.fn();
+        const io = { to: jest.fn(() => ({ emit })) };
+        const report = (userId, locationId) => staff.reportProblem(db, {
+            businessProfileId: BIZ, userId, roomId: 'room-204', note: 'Tap leaking', io, authority: { locationId },
+        });
+        await expect(report(EFUA, 'previous')).rejects.toMatchObject({ code: 'HOUSEKEEPING_CHANGED' });
+        await expect(report(WAITER, null)).rejects.toMatchObject({ code: 'WORK_ACCESS_CHANGED' });
+        expect(create).not.toHaveBeenCalled();
+        rejectCommit = true;
+        await expect(report(EFUA, null)).rejects.toThrow('Rolled back');
+        expect(io.to).not.toHaveBeenCalled();
+        rejectCommit = false;
+        await expect(report(EFUA, null)).resolves.toMatchObject({
+            id: 'repair', room: { id: 'room-204' }, taskType: 'MAINTENANCE', status: 'PENDING', mine: false,
+        });
+        expect(io.to).toHaveBeenCalledWith(`business:${BIZ}`);
+        expect(emit.mock.calls).toEqual([['hotel:room_problem', { refresh: true }]]);
+    });
+});
 
 test('a busy hotel keeps every inspection reachable and limits only inspected history', async () => {
     const completedAt = new Date('2026-12-01T13:00:00Z');
@@ -115,13 +183,20 @@ test('a busy hotel keeps every inspection reachable and limits only inspected hi
 });
 
 describe('a clean that failed its inspection', () => {
+    test('a worker who can no longer manage rooms cannot claim a clean', async () => {
+        const h = hotel([{ id: 'open' }]);
+        await expect(staff.takeTask(h.forWrites, { taskId: 'open', userId: WAITER, businessProfileId: BIZ }))
+            .rejects.toMatchObject({ statusCode: 403, code: 'WORK_ACCESS_CHANGED' });
+        expect(h.tasks[0]).toMatchObject({ employeeId: null, userId: null, status: 'PENDING' });
+    });
+
     test('unassigned work is claimable once and the inspection note is private until claimed', async () => {
         const h = hotel([cleaned({ employeeId: null, userId: null })]);
         await h.ops.inspectHousekeeping('back', { passed: false, inspectorId: YAW, notes: REASON }, BIZ);
         expect((await roomsOf(h, EFUA)).open[0]).toMatchObject({ id: 'back', inspectionReason: null });
-        const taken = await staff.takeTask(h.prisma, { taskId: 'back', userId: EFUA, businessProfileId: BIZ });
+        const taken = await staff.takeTask(h.forWrites, { taskId: 'back', userId: EFUA, businessProfileId: BIZ });
         expect(taken).toMatchObject({ needsRework: true, inspectionReason: REASON });
-        await expect(staff.takeTask(h.prisma, { taskId: 'back', userId: YAW, businessProfileId: BIZ })).rejects.toMatchObject({ code: 'TASK_TAKEN' });
+        await expect(staff.takeTask(h.forWrites, { taskId: 'back', userId: YAW, businessProfileId: BIZ })).rejects.toMatchObject({ code: 'TASK_TAKEN' });
         expect((await roomsOf(h, YAW)).open).toHaveLength(0);
     });
 
@@ -156,8 +231,8 @@ describe('a clean that failed its inspection', () => {
         await h.ops.inspectHousekeeping('back', { passed: false, inspectorId: YAW, notes: REASON }, BIZ);
         for (const other of [YAW, OWNER]) {
             expect(await roomsOf(h, other)).toEqual({ mine: [], open: [], doneToday: [] });
-            await expect(staff.takeTask(h.prisma, { taskId: 'back', userId: other, businessProfileId: BIZ })).rejects.toMatchObject({ code: 'TASK_TAKEN' });
-            await expect(staff.finishTask(h.prisma, { taskId: 'back', userId: other, businessProfileId: BIZ })).rejects.toMatchObject({ code: 'NOT_YOUR_TASK' });
+            await expect(staff.takeTask(h.forWrites, { taskId: 'back', userId: other, businessProfileId: BIZ })).rejects.toMatchObject({ code: 'TASK_TAKEN' });
+            await expect(staff.finishTask(h.forWrites, { taskId: 'back', userId: other, businessProfileId: BIZ })).rejects.toMatchObject({ code: 'NOT_YOUR_TASK' });
         }
         expect((await roomsOf(h, EFUA)).mine).toHaveLength(1);
     });
@@ -179,7 +254,7 @@ describe('a clean that failed its inspection', () => {
     test('done again, then passed, stops asking and drops the old reason', async () => {
         const h = hotel([cleaned()]);
         await h.ops.inspectHousekeeping('back', { passed: false, notes: REASON }, BIZ);
-        const done = await staff.finishTask(h.prisma, { taskId: 'back', userId: EFUA, businessProfileId: BIZ });
+        const done = await staff.finishTask(h.forWrites, { taskId: 'back', userId: EFUA, businessProfileId: BIZ });
         expect(done).toMatchObject({ status: 'COMPLETED', needsRework: false, inspectionReason: null });
 
         await h.ops.inspectHousekeeping('back', { passed: true }, BIZ); // the old note stays on the row
