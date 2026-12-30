@@ -72,7 +72,7 @@ describeOrSkip('BusinessOrder — lifecycle', () => {
         const customer = await seedUser(prisma);
         const order = await prisma.businessOrder.create({ data: {
             businessProfileId: biz.id, customerId: customer.id, status: 'PAID',
-            title: 'For collection', amountUsdc: 0, currency: 'GHS', amountGhs: 50,
+            title: 'For collection', amountUsdc: null, currency: 'GHS', amountGhs: 50,
             fulfilment, orderRef: `ORD-TEST-${Date.now()}-desk`, deliveryNotes: 'Original note',
         } });
         const actor = jest.spyOn(require('../services/businessActor'), 'actorProfile').mockResolvedValue(biz);

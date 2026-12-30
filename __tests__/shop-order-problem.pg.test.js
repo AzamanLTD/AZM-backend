@@ -34,6 +34,7 @@ run('something is wrong with an order (PostgreSQL)', () => {
     });
 
     const ask = (order, body = {}, who = ama) => world.call(who, 'post', `/me/shop-orders/${order.id}/problem`, { what: 'DAMAGED', wants: 'EXCHANGE', ...body });
+    const withdraw = (order, problem, who = ama) => world.call(who, 'delete', `/me/shop-orders/${order.id}/problem?problemId=${problem.id}`);
     const answer = (problem, body, who = keeper) => world.call(who, 'post', `/business-os/shop/problems/${problem.id}/answer`, body);
     const goods = (problem, body, who = packer) => world.call(who, 'post', `/business-os/shop/problems/${problem.id}/goods`, body);
     /** Paid, with the request open on it. */
@@ -141,6 +142,50 @@ run('something is wrong with an order (PostgreSQL)', () => {
         expect((await goods(next, { back: [{ itemId: item, quantity: 2 }] })).body.code).toBe('QUANTITY_INVALID');
         expect((await goods(next, { back: [{ itemId: item, quantity: 1 }] })).status).toBe(200);
         expect(await world.stock(bag)).toBe(10);
+    });
+
+    test('two withdrawals race once and a delayed retry leaves a new request untouched', async () => {
+        const { order, problem } = await paidAndAsked([[bag, 1]]);
+        const both = await Promise.all([withdraw(order, problem), withdraw(order, problem)]);
+        expect(both.map(r => r.status)).toEqual([200, 200]);
+        expect(both.map(r => r.body.already).sort()).toEqual([false, true]);
+        const next = (await ask(order, { what: 'WRONG_ITEM' })).body.order.problems.find(p => p.status === 'OPEN');
+        expect(next.id).not.toBe(problem.id);
+        const retry = await withdraw(order, problem);
+        expect(retry.status).toBe(200);
+        expect(retry.body).toMatchObject({ success: true, already: true });
+        expect(retry.body.order.problems).toEqual(expect.arrayContaining([
+            expect.objectContaining({ id: problem.id, status: 'WITHDRAWN' }),
+            expect.objectContaining({ id: next.id, status: 'OPEN' }),
+        ]));
+        expect((await withdraw(order, next)).body.already).toBe(false);
+    });
+
+    test('an answered request cannot be taken back in place of its replacement', async () => {
+        const { order, problem } = await paidAndAsked([[bag, 1]]);
+        expect((await answer(problem, { answer: 'REFUSED', note: 'Check the other bag' })).status).toBe(200);
+        expect((await ask(order)).body.already).toBe(false);
+        const late = await withdraw(order, problem);
+        expect(late.status).toBe(409);
+        expect(late.body.code).toBe('ALREADY_ANSWERED');
+        expect(await world.db.shopOrderProblem.count({ where: { orderId: order.id, status: 'OPEN' } })).toBe(1);
+    });
+
+    test('withdrawal rejects an ambiguous or malformed id instead of falling back to the open request', async () => {
+        const { order, problem } = await paidAndAsked([[bag, 1]]);
+        const id = problem.id;
+        for (const query of ['problemId', 'problemId=', 'problemId=bad', 'problemId=%20' + id,
+            `problemId=${id}&problemId=${id}`, `problemId[]=${id}`, `problemId=${id}&problemId[]=${id}`, `reportId=${id}`]) {
+            const res = await world.call(ama, 'delete', `/me/shop-orders/${order.id}/problem?${query}`);
+            expect(res.status).toBe(400);
+            expect(res.body.code).toBe('PROBLEM_ID_INVALID');
+        }
+        expect((await withdraw(order, problem, await world.user())).status).toBe(404);
+        const another = await paidAndAsked([[cap, 1]]);
+        const wrong = await withdraw(order, another.problem);
+        expect(wrong.status).toBe(404);
+        expect(wrong.body.code).toBe('REQUEST_NOT_FOUND');
+        expect(await world.db.shopOrderProblem.count({ where: { id: { in: [id, another.problem.id] }, status: 'OPEN' } })).toBe(2);
     });
 
     test('the customer takes it back; then there is nothing to answer', async () => {

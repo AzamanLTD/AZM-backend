@@ -35,7 +35,7 @@
 //        steps, fulfilment and (while open) the pickup code and QR
 //   POST   /shop-orders/:orderId/cancel {reason?}   nobody accepted it, nothing paid
 //   POST   /shop-orders/:orderId/problem {what, wants, note?, lines?}
-//   DELETE /shop-orders/:orderId/problem        take it back
+//   DELETE /shop-orders/:orderId/problem?problemId=...   take back the reviewed report
 //   POST   /shop-orders/:orderId/pickup-code   a new code; unlocks a handover
 //        locked after five wrong codes
 // =============================================================================
@@ -237,7 +237,18 @@ customer.post('/shop-orders/:orderId/problem', handle(async (req, res) => {
     await asked(req, res, await problems.ask(req.app, { userId: req.user.id, orderId: req.params.orderId, input: req.body || {} }));
 }));
 customer.delete('/shop-orders/:orderId/problem', handle(async (req, res) => {
-    await asked(req, res, await problems.withdraw(req.app, { userId: req.user.id, orderId: req.params.orderId }));
+    // Inspect the original query so duplicate, nested or truncated parameters
+    // cannot fall through to the unguarded request made by older clients.
+    const start = req.originalUrl.indexOf('?');
+    let problemId;
+    if (start >= 0) {
+        const query = new URLSearchParams(req.originalUrl.slice(start + 1));
+        if (query.size !== 1 || !query.has('problemId')) {
+            throw new service.ShopFulfilmentError(400, 'PROBLEM_ID_INVALID', 'Choose one request to take back.');
+        }
+        problemId = query.get('problemId');
+    }
+    await asked(req, res, await problems.withdraw(req.app, { userId: req.user.id, orderId: req.params.orderId, problemId }));
 }));
 // A new pickup code: the old one stops working, and a handover locked after
 // five wrong codes opens again.

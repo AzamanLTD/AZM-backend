@@ -105,6 +105,10 @@ function guardOf(method, path, segment, args) {
     if (method === 'post' && path === '/restaurant/kitchen/release') {
         return /^,\s*requirePermission\(('restaurant\.kitchen\.manage'),\s*\{\s*outlet:\s*'body:locationId',\s*useAssignedRights:\s*true,?\s*\}\),/.exec(args);
     }
+    if ((method === 'patch' && path === '/hotel/housekeeping/:id/checklist') ||
+        (method === 'post' && path === '/hotel/housekeeping/:id/complete')) {
+        return /^,\s*requirePermission\(('hotel\.housekeeping\.manage'),\s*\{\s*outlet:\s*housekeepingTaskOutlet,\s*useAssignedRights:\s*true,\s*strictAssignments:\s*true,?\s*\}\),/.exec(args);
+    }
     if (method === 'post' && path === '/hotel/housekeeping/:id/assign') {
         return /^,\s*requirePermission\(('hotel\.housekeeping\.manage'),\s*\{\s*outlet:\s*housekeepingTaskOutlet,\s*useAssignedRights:\s*true,?\s*\}\),/.exec(args);
     }
@@ -285,6 +289,24 @@ describe('r26/P1 — route-coverage inventory (businessOSRoutes.js)', () => {
         for (const options of ['', ", { outlet: 'business', useAssignedRights: false }", ", { outlet: 'body:locationId', useAssignedRights: true }"]) {
             const changed = `router.${method}('${path}', requirePermission('${right}'${options}), wrap(handler));`;
             expect(classify(read(changed)).valid).toBe(false);
+        }
+    });
+
+    test.each([
+        ['patch', '/hotel/housekeeping/:id/checklist'],
+        ['post', '/hotel/housekeeping/:id/complete'],
+    ])('%s %s requires the task outlet and current housekeeping assignment', (method, path) => {
+        const route = guard => buildInventory("router." + method + "('" + path + "', " + guard + ", wrap(handler));")[0];
+        const expected = "requirePermission('hotel.housekeeping.manage', { outlet: housekeepingTaskOutlet, useAssignedRights: true, strictAssignments: true })";
+        expect(classify(route(expected))).toEqual({ kind: 'GUARDED', valid: true });
+        for (const guard of [
+            expected.replace('housekeepingTaskOutlet', "'body:locationId'"),
+            expected.replace('hotel.housekeeping.manage', 'retail.view'),
+            expected.replace('useAssignedRights: true', 'useAssignedRights: false'),
+            expected.replace('strictAssignments: true', 'strictAssignments: false'),
+            "requirePermission('hotel.housekeeping.manage')",
+        ]) {
+            expect(classify(route(guard)).valid).toBe(false);
         }
     });
 

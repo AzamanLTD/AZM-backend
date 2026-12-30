@@ -105,14 +105,24 @@ async function ask(app, { userId, orderId, input = {} }) {
     return { already: Boolean(done.already) };
 }
 
-/** The customer no longer needs an answer. */
-async function withdraw(app, { userId, orderId }) {
+/** Older clients omit the report ID. A supplied ID must never select a later request. */
+async function withdraw(app, { userId, orderId, problemId }) {
+    if (problemId !== undefined && (typeof problemId !== 'string' ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(problemId))) {
+        fail(400, 'PROBLEM_ID_INVALID', 'Choose one request to take back.');
+    }
     const prisma = app.get('prisma');
     return prisma.$transaction(async (tx) => {
         const order = await lockOrder(tx, orderId);
         if (!order || order.customerId !== userId || isTillOrder(order)) fail(404, 'ORDER_NOT_FOUND', 'Order not found.');
-        const { count } = await tx.shopOrderProblem.updateMany({ where: { orderId: order.id, status: 'OPEN' }, data: { status: 'WITHDRAWN' } });
-        return { already: count === 0 };
+        const where = { orderId: order.id, businessProfileId: order.businessProfileId, customerId: userId };
+        if (problemId !== undefined) where.id = problemId;
+        const { count } = await tx.shopOrderProblem.updateMany({ where: { ...where, status: 'OPEN' }, data: { status: 'WITHDRAWN' } });
+        if (count || problemId === undefined) return { already: count === 0 };
+        const report = await tx.shopOrderProblem.findFirst({ where, select: { status: true } });
+        if (!report) fail(404, 'REQUEST_NOT_FOUND', 'This request was not found.');
+        if (report.status !== 'WITHDRAWN') fail(409, 'ALREADY_ANSWERED', 'The shop already answered this request.');
+        return { already: true };
     }, payments.TX);
 }
 
