@@ -27,7 +27,8 @@ function kitchen(overrides = {}) {
         $queryRaw: jest.fn(async parts => {
             const sql = parts.join('?');
             if (sql.includes('FROM "DineInTab"') && sql.includes('FOR UPDATE OF t, k')) return [{ id: 'k' }];
-            if (sql.includes('FROM "KitchenOrder"')) return [{ id: 'k' }];
+            if (sql.includes('FROM "KitchenOrder"')) return [ticket];
+            if (sql.includes('FROM "BusinessLocation"')) return [{ id: 'north' }];
             if (sql.includes('FROM "BusinessProfile"')) return [{ userId: 7, isSuspended: false }];
             if (sql.includes('FROM "BusinessEmployee"')) return [{ id: 'chef' }];
             if (sql.includes('FROM "EmployeeRoleAssignment"')) return [];
@@ -185,5 +186,62 @@ test('when only one dish is ready, a racing note still conflicts with the review
         where: { id: 'k', businessProfileId: 'eat', status: 'PREPARING', updatedAt: reviewed, needsInstructionReview: false },
         data: { updatedAt: new Date(+reviewed + 1) },
     });
+    expect(announce).not.toHaveBeenCalled();
+});
+
+const workerReview = {
+    locationId: 'north',
+    authority: { actor: { id: 11 }, context: { businessProfileId: 'eat' }, method: 'PATCH', right: 'restaurant.kitchen.manage' },
+};
+
+test('a revoked worker cannot use a READY retry to reconcile a linked order', async () => {
+    const { db, service } = kitchen({ status: 'READY', businessOrderId: 'sale' });
+    const reconcile = jest.spyOn(service, '_orderIsCooked').mockResolvedValue();
+    await expect(service.updateOrderStatus('k', 'READY', 'eat', workerReview))
+        .rejects.toMatchObject({ statusCode: 403, code: 'WORK_ACCESS_CHANGED' });
+    expect(db.kitchenOrder.updateMany).not.toHaveBeenCalled();
+    expect(reconcile).not.toHaveBeenCalled();
+    expect(announce).not.toHaveBeenCalled();
+});
+
+test('a moved ticket cannot be bumped, even by a worker who can cook at both branches', async () => {
+    const { db, service } = kitchen();
+    db.$queryRaw.mockResolvedValueOnce([{ locationId: 'south' }]);
+    await expect(service.bumpOrderStatus('k', 'eat', { ...workerReview, authority }))
+        .rejects.toMatchObject(stale);
+    expect(db.kitchenOrder.updateMany).not.toHaveBeenCalled();
+    expect(announce).not.toHaveBeenCalled();
+});
+
+test('a dish serialization retry checks the worker again before the next write', async () => {
+    const { db, service } = kitchen();
+    db.businessEmployee.findUnique.mockResolvedValueOnce({
+        id: 'chef', businessProfileId: 'eat', status: 'ACTIVE', permissions: ['restaurant.kitchen.manage'], roleAssignments: [],
+    });
+    db.kitchenOrderItem.update.mockRejectedValueOnce({ code: 'P2034' });
+    await expect(service.updateItemStatus('k', 'dish', 'READY', 'eat', workerReview))
+        .rejects.toMatchObject({ statusCode: 403, code: 'WORK_ACCESS_CHANGED' });
+    expect(db.businessEmployee.findUnique).toHaveBeenCalledTimes(2);
+    expect(db.kitchenOrderItem.update).toHaveBeenCalledTimes(1);
+    expect(db.kitchenOrder.update).not.toHaveBeenCalled();
+    expect(announce).not.toHaveBeenCalled();
+});
+
+test('serving cannot combine a kitchen right stored on the employee with an unrelated outlet grant', async () => {
+    const { db, service } = kitchen({ status: 'READY' });
+    db.businessEmployee.findUnique.mockResolvedValue({
+        id: 'chef', businessProfileId: 'eat', status: 'ACTIVE', permissions: ['restaurant.kitchen.manage'],
+        roleAssignments: [{
+            businessProfileId: 'eat', locationId: 'north',
+            role: { businessProfileId: 'eat', permissions: ['restaurant.dinein.manage'] },
+        }],
+    });
+    await expect(service.updateOrderStatus('k', 'SERVED', 'eat', {
+        authority: {
+            ...workerReview.authority, method: 'POST', requireStored: true,
+            right: ['restaurant.dinein.manage', 'restaurant.kitchen.manage'],
+        },
+    })).rejects.toMatchObject({ statusCode: 403, code: 'WORK_ACCESS_CHANGED' });
+    expect(db.kitchenOrder.updateMany).not.toHaveBeenCalled();
     expect(announce).not.toHaveBeenCalled();
 });

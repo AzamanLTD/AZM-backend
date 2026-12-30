@@ -346,6 +346,36 @@ run('the waiter\'s floor (real PostgreSQL)', () => {
         expect(notices()).toHaveLength(1);
     }, 15000);
 
+    test('serving a whole ticket checks the waiter grant before advancing any dish', async () => {
+        const r = await seedRestaurant();
+        const businessProfileId = r.profile.id;
+        asUser(r.waiter);
+        const { tabId } = (await api.open({ tableId: r.t4.id, customerAzamanId: r.customer.azamanId })).body.table;
+        expect((await api.add(tabId, { productId: r.jollof.id, quantity: 1 })).status).toBe(201);
+        expect((await api.confirm(tabId)).status).toBe(200);
+        const [ticket] = await ticketsOf(tabId);
+        asUser(r.chef);
+        expect((await api.bump(ticket.id)).status).toBe(200);
+        expect((await api.bump(ticket.id)).status).toBe(200);
+        const [ready] = await ticketsOf(tabId);
+        expect(ready).toMatchObject({ status: 'READY', items: [{ status: 'NEW' }] });
+
+        const waiter = await db.businessEmployee.findFirstOrThrow({ where: { businessProfileId, userId: r.waiter.id } });
+        const role = await db.businessRole.create({ data: {
+            businessProfileId, key: 'KDS_TIMING_TEST', label: 'Read the pass', permissions: ['restaurant.kitchen.view'],
+        } });
+        const grant = await db.employeeRoleAssignment.create({ data: {
+            businessProfileId, employeeId: waiter.id, roleId: role.id,
+        } });
+        asUser(r.waiter);
+        const denied = await api.served(tabId, { authority: { actor: { id: r.owner.id } } });
+        expect(denied).toMatchObject({ status: 403, body: { code: 'WORK_ACCESS_CHANGED' } });
+        expect(await ticketsOf(tabId)).toEqual([ready]);
+        await db.employeeRoleAssignment.update({ where: { id: grant.id }, data: { grants: ['restaurant.floor.serve'] } });
+        expect((await api.served(tabId)).status).toBe(200);
+        expect((await ticketsOf(tabId))[0]).toMatchObject({ status: 'SERVED', items: [{ status: 'SERVED' }] });
+    });
+
     test('a held course loses its previous kitchen estimate when sent again', async () => {
         const r = await seedRestaurant();
         asUser(r.waiter);

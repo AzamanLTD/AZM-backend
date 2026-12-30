@@ -418,7 +418,7 @@ async function declineTicket(prisma, { businessProfileId, tabId, orderId, actorI
 // Mark dishes served. `items` names [{ orderId, itemId }]; none serves every
 // dish of the table that is ready on the pass. Only READY dishes move; a dish
 // already SERVED is left as it is (a second tap changes nothing).
-async function serve(prisma, { businessProfileId, tabId, items, actorId }) {
+async function serve(prisma, { businessProfileId, tabId, items, actorId, authority }) {
     await tabOfBusiness(prisma, businessProfileId, tabId);
     const ops = new RestaurantOpsService(prisma);
     const tickets = await prisma.kitchenOrder.findMany({
@@ -456,7 +456,14 @@ async function serve(prisma, { businessProfileId, tabId, items, actorId }) {
         // time, so walk it forward.
         const FLOW = ['NEW', 'PREPARING', 'READY', 'SERVED'];
         for (let idx = FLOW.indexOf(item.status) + 1; idx < FLOW.length; idx += 1) {
-            await ops.updateItemStatus(w.orderId, w.itemId, FLOW[idx], businessProfileId);
+            await ops.updateItemStatus(w.orderId, w.itemId, FLOW[idx], businessProfileId, {
+                dineInTabId: tabId,
+                authority: {
+                    actor: { ...authority?.actor, id: actorId }, context: authority?.context,
+                    method: 'POST', requireStored: true,
+                    right: ['restaurant.floor.serve', 'restaurant.dinein.manage'],
+                },
+            });
         }
         served.push(w);
     }

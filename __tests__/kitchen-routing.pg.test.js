@@ -207,6 +207,68 @@ run('kitchen routing, hold and pass (real PostgreSQL)', () => {
         return Object.fromEntries(read.body.tab.items.map((i) => [i.name, i.kitchenState]));
     };
 
+    test.each(['status', 'bump', 'item-status', 'assign-chef', 'served'])(
+        'a queued %s cannot use kitchen rights withdrawn after the first successful action',
+        async action => {
+            const r = await seedRestaurant();
+            const businessProfileId = r.profile.id;
+            const locationId = r.location.id;
+            const right = 'restaurant.kitchen.manage';
+            const chef = await db.businessEmployee.findFirstOrThrow({ where: { businessProfileId, userId: r.chef.id } });
+            const role = await db.businessRole.create({ data: {
+                businessProfileId, key: 'KDS_CONTINUITY', label: 'Kitchen', permissions: [right],
+            } });
+            const grant = await db.employeeRoleAssignment.create({ data: {
+                businessProfileId, locationId, employeeId: chef.id, roleId: role.id,
+            } });
+            const ticket = await db.kitchenOrder.create({ data: {
+                businessProfileId, locationId, ticketNumber: 501, allergyAlerts: [],
+                items: { create: [{ name: 'Soup', quantity: 1, modifiers: [] }] },
+            } });
+            const read = () => db.kitchenOrder.findUniqueOrThrow({ where: { id: ticket.id }, include: { items: true } });
+            asUser(r.chef);
+            expect((await api.bump(ticket.id)).status).toBe(200);
+            if (action === 'served') expect((await api.bump(ticket.id)).status).toBe(200);
+            const before = await read();
+            const events = io.sent.length;
+            const send = () => {
+                const path = '/api/business-os/restaurant/kds/' + ticket.id + '/' + action;
+                const method = ['status', 'item-status'].includes(action) ? 'patch' : 'post';
+                return request(app)[method](path).send({
+                    locationId, expectedStatus: before.status, expectedUpdatedAt: before.updatedAt.toISOString(),
+                    itemId: before.items[0].id, employeeId: chef.id, status: action === 'item-status' ? 'PREPARING' : 'READY',
+                    authority: { actor: { id: r.owner.id } },
+                });
+            };
+            let pending;
+            await db.$transaction(async tx => {
+                await tx.$queryRaw`SELECT id FROM "KitchenOrder" WHERE id = ${ticket.id} FOR UPDATE`;
+                pending = Promise.resolve(send());
+                const deadline = Date.now() + 6000;
+                for (;;) {
+                    const [state] = await tx.$queryRaw`
+                        SELECT EXISTS (
+                            SELECT 1 FROM pg_locks
+                            WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                        ) AS blocked`;
+                    if (state.blocked) break;
+                    if (Date.now() > deadline) throw new Error('The kitchen action did not wait for the ticket');
+                    await new Promise(resolve => setTimeout(resolve, 15));
+                }
+                await tx.employeeRoleAssignment.update({ where: { id: grant.id }, data: { revokes: [right] } });
+            }, { timeout: 10000 });
+            // A serializable chef handoff refuses a competing edit without
+            // replaying it. A dish retries and checks the new grant again.
+            const denied = action === 'assign-chef'
+                ? { status: 409, body: { code: 'TICKET_CHANGED' } }
+                : { status: 403, body: { code: 'WORK_ACCESS_CHANGED' } };
+            expect(await pending).toMatchObject(denied);
+            expect((await send()).status).toBe(403);
+            expect(await read()).toEqual(before);
+            expect(io.sent).toHaveLength(events);
+        }, 15000,
+    );
+
     test('the actual ticket outlet governs every cooking action and the assigned chef', async () => {
         const r = await seedRestaurant();
         const bp = r.profile.id;

@@ -264,6 +264,7 @@ exports.serve = handle('serve', async (req, res, prisma) => {
         tabId: req.params.tabId,
         items: req.body?.items,
         actorId: req.user.id,
+        authority: { actor: req.user, context: req.businessContext },
     });
     res.json({ success: true, ...out });
 });

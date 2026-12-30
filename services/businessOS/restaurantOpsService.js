@@ -11,7 +11,7 @@ const { notOver, shownStatus } = require('../tableState');
 const { personName } = require('../names/personName');
 const { employeeRights } = require('../access/effectiveRights');
 const { scopeOf } = require('../access/outletScope');
-const { lockWorkAuthority } = require('../access/lockWorkAuthority');
+const { lockWorkAuthority, lockAssignedRoles } = require('../access/lockWorkAuthority');
 
 // Serializable-conflict retry policy (shared with the feedback aggregate
 // recompute pattern): concurrent KDS item mutations must converge on ONE
@@ -95,6 +95,27 @@ function checkTicketReview(order, review) {
     if (review?.expectedUpdatedAt !== undefined && order.updatedAt.toISOString() !== review.expectedUpdatedAt) {
         throw changedTicket();
     }
+}
+
+// All staff routes supply a server-built authority. A ticket may have moved
+// while the request waited, and a timed grant can expire between two dishes.
+// Lock the ticket first, then verify the actual branch and worker in this write.
+async function lockKitchenAction(tx, key, review) {
+    if (review?.authority === undefined) return;
+    const { id, businessProfileId } = key;
+    const [ticket] = await tx.$queryRaw`
+        SELECT "locationId", "dineInTabId" FROM "KitchenOrder"
+        WHERE id = ${id} AND "businessProfileId" = ${businessProfileId} FOR UPDATE`;
+    if (!ticket || (key.locationId !== undefined && key.locationId !== ticket.locationId) ||
+        (review.dineInTabId !== undefined && review.dineInTabId !== ticket.dineInTabId)) throw changedTicket();
+    const { locationId } = ticket;
+    if (locationId) {
+        const [active] = await tx.$queryRaw`
+            SELECT id FROM "BusinessLocation" WHERE id = ${locationId}
+            AND "businessProfileId" = ${businessProfileId} AND "isActive" = true FOR SHARE`;
+        if (!active) throw changedTicket();
+    }
+    await lockWorkAuthority(tx, { ...review.authority, businessProfileId, locationId });
 }
 
 
@@ -782,44 +803,39 @@ class RestaurantOpsService {
                 : 'This ticket is queued while the kitchen is on hold. Release it first.', 409);
         }
 
-        // Idempotent re-submit of the current status: converge, don't error.
-        if (order.status === status) {
-            const same = await this.prisma.kitchenOrder.findUnique({
-                where: { ...key, status }, include: { businessOrder: { select: KDS_ORDER_SELECT } },
-            });
-            if (!same) throw changedTicket();
-            if (status === 'READY') await this._orderIsCooked(same);
-            return same;
-        }
-        checkTicketReview(order, review);
-
+        const replay = order.status === status;
+        if (!replay) checkTicketReview(order, review);
         const currentIdx = FLOW.indexOf(order.status);
         const nextIdx = FLOW.indexOf(status);
-        if (currentIdx === -1 || nextIdx !== currentIdx + 1) {
+        if (!replay && (currentIdx === -1 || nextIdx !== currentIdx + 1)) {
             throw new Error(`Invalid status transition ${order.status} → ${status}.`);
         }
 
-        const updates = { status };
-        if (status === 'PREPARING' && !order.startedAt) updates.startedAt = new Date();
-        if (status === 'READY') updates.readyAt = new Date();
-        if (status === 'SERVED') updates.servedAt = new Date();
-
-        // Conditional on the status read above, so two staff bumping at once
-        // move the ticket one step, not two.
-        const moved = await this.prisma.kitchenOrder.updateMany({
-            where: { ...key, status: order.status, updatedAt: order.updatedAt, employeeId: order.employeeId, needsInstructionReview: false },
-            data: updates,
+        const updated = await this.prisma.$transaction(async tx => {
+            // A READY replay can still reconcile a linked order. Check access
+            // even when this ticket needs no further status change.
+            await lockKitchenAction(tx, key, review);
+            if (!replay) {
+                const updates = { status };
+                if (status === 'PREPARING' && !order.startedAt) updates.startedAt = new Date();
+                if (status === 'READY') updates.readyAt = new Date();
+                if (status === 'SERVED') updates.servedAt = new Date();
+                const moved = await tx.kitchenOrder.updateMany({
+                    where: { ...key, status: order.status, updatedAt: order.updatedAt, employeeId: order.employeeId, needsInstructionReview: false },
+                    data: updates,
+                });
+                if (moved.count !== 1) throw changedTicket();
+            }
+            const saved = await tx.kitchenOrder.findUnique({
+                where: { ...key, status, needsInstructionReview: false },
+                include: { businessOrder: { select: replay ? KDS_ORDER_SELECT : KDS_ORDER_SELECT_WITH_PHONE } },
+            });
+            if (!saved) throw changedTicket();
+            return saved;
         });
-        if (moved.count === 0) {
-            throw ticketFail('TICKET_CHANGED', 'Someone else has just moved this ticket. Refresh and try again.', 409);
-        }
-        const updated = await this.prisma.kitchenOrder.findUnique({
-            where: key,
-            include: { businessOrder: { select: KDS_ORDER_SELECT_WITH_PHONE } },
-        });
-        if (!updated) throw changedTicket();
-        await routing().announce(this.prisma, [orderId]);
-        if (status === 'READY') await this._orderIsCooked(order);
+        if (!replay) await routing().announce(this.prisma, [orderId]);
+        if (status === 'READY') await this._orderIsCooked(updated);
+        if (replay) return updated;
 
         if (status === 'READY') {
             const messagingChannelsService = require('../messagingChannels');
@@ -911,6 +927,7 @@ class RestaurantOpsService {
         for (let attempt = 0; attempt < SERIALIZABLE_RETRY_LIMIT; attempt += 1) {
             try {
                 const saved = await this.prisma.$transaction(async (tx) => {
+                    await lockKitchenAction(tx, key, review);
                     // Retry the decision, not just the write. A waiter may
                     // have held the ticket or withdrawn a line since the
                     // first read, or another station may be further along.
@@ -998,6 +1015,16 @@ class RestaurantOpsService {
         let updated;
         try {
             updated = await this.prisma.$transaction(async (tx) => {
+                await lockKitchenAction(tx, key, review);
+                if (review?.authority !== undefined) {
+                    // A manager and the receiving cook may lose different
+                    // grants. Hold the recipient's role through the handoff.
+                    const [recipient] = await tx.$queryRaw`
+                        SELECT id FROM "BusinessEmployee" WHERE id = ${employeeId}
+                        AND "businessProfileId" = ${businessProfileId} AND status = 'ACTIVE' FOR UPDATE`;
+                    if (!recipient) throw new Error('Employee not found.');
+                    await lockAssignedRoles(tx, employeeId);
+                }
                 const employee = await tx.businessEmployee.findFirst({
                     where: { id: employeeId, businessProfileId, status: 'ACTIVE' },
                     select: {
@@ -1019,7 +1046,7 @@ class RestaurantOpsService {
                     throw ticketFail('TICKET_NOT_IN_KITCHEN', 'Confirm or release this ticket before assigning a chef.', 409);
                 }
                 if (employee.roleAssignments?.length) {
-                    const rights = employeeRights(employee);
+                    const rights = employeeRights(employee, new Date(), { strictAssignments: true });
                     if (rights.source !== 'assignments' || !scopeOf(rights).can('restaurant.kitchen.manage', order.locationId)) {
                         throw ticketFail('CHEF_NOT_AT_OUTLET', 'Choose a chef who works at this kitchen.', 403);
                     }

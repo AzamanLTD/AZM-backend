@@ -46,6 +46,7 @@ function prismaStub(status = 'PREPARING') {
         return { ...t, businessOrder: inc.businessOrder ? project(ORDER, inc.businessOrder) : undefined, items: inc.items ? t.items : undefined };
     };
     return {
+        $transaction(work) { return work(this); },
         kitchenOrder: {
             findMany: jest.fn(async (args) => [read(args)]),
             findFirst: jest.fn(async () => ({ id: 'k1', status })),

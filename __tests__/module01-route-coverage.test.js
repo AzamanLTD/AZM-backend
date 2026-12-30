@@ -97,7 +97,10 @@ const ticketWrites = new Set([
 
 function guardOf(method, path, segment, args) {
     if (method === 'get' && path === '/restaurant/kds') {
-        return /^,\s*requirePermission\((\[\s*'restaurant\.kitchen\.view',\s*'restaurant\.dinein\.manage'\s*\]),\s*\{\s*outlet:\s*'query:locationId',\s*useAssignedRights:\s*true,?\s*\}\),/.exec(args);
+        return /^,\s*requirePermission\((\[\s*'restaurant\.kitchen\.view',\s*'restaurant\.dinein\.manage'\s*\]),\s*\{\s*outlet:\s*'query:locationId',\s*useAssignedRights:\s*true,\s*strictAssignments:\s*true,?\s*\}\),/.exec(args);
+    }
+    if (method === 'patch' && path === '/restaurant/kds/:id/estimate') {
+        return /^,\s*requirePermission\(('restaurant\.kitchen\.manage'),\s*\{\s*outlet:\s*'body:locationId',\s*useAssignedRights:\s*true,\s*strictAssignments:\s*true,?\s*\}\),/.exec(args);
     }
     if (method === 'post' && path === '/restaurant/kitchen/hold') {
         return /^,\s*requirePermission\(('restaurant\.kitchen\.manage'),\s*\{\s*outlet:\s*'body:locationId',\s*useAssignedRights:\s*true,\s*missingOutletNotFound:\s*true,?\s*\}\),/.exec(args);
@@ -113,7 +116,7 @@ function guardOf(method, path, segment, args) {
         return /^,\s*requirePermission\(('hotel\.housekeeping\.manage'),\s*\{\s*outlet:\s*housekeepingTaskOutlet,\s*useAssignedRights:\s*true,?\s*\}\),/.exec(args);
     }
     if (ticketWrites.has(method + ' ' + path)) {
-        return /^,\s*requirePermission\(('restaurant\.kitchen\.manage'),\s*\{\s*outlet:\s*kitchenTicketOutlet,\s*useAssignedRights:\s*true,?\s*\}\),/.exec(args);
+        return /^,\s*requirePermission\(('restaurant\.kitchen\.manage'),\s*\{\s*outlet:\s*kitchenTicketOutlet,\s*useAssignedRights:\s*true,\s*strictAssignments:\s*true,?\s*\}\),/.exec(args);
     }
     // Store-wide stock must use the assigned business grant. Neither
     // a generic permission nor a neighboring guard proves its scope.
@@ -319,12 +322,13 @@ describe('r26/P1 — route-coverage inventory (businessOSRoutes.js)', () => {
         expect(snippet).toContain("outlet: 'body:locationId'");
         expect(snippet).toContain('useAssignedRights: true');
         for (const changed of [snippet.replace('body:locationId', 'business'),
+            snippet.replace('strictAssignments: true', 'strictAssignments: false'),
             snippet.replace('useAssignedRights: true', 'useAssignedRights: false')]) {
             expect(classify(estimate(changed)).valid).toBe(false);
         }
     });
 
-    test('the board and all four cooking actions check their own assigned branch rights', () => {
+    test('the board and cooking actions check their own active branch rights', () => {
         const src = fs.readFileSync(ROUTES_FILE, 'utf8');
         for (const entry of ['get /restaurant/kds', ...ticketWrites]) {
             const [method, path] = entry.split(' ');
@@ -339,6 +343,7 @@ describe('r26/P1 — route-coverage inventory (businessOSRoutes.js)', () => {
             for (const changed of [
                 snippet.replace(board ? "'query:locationId'" : 'kitchenTicketOutlet', "'body:locationId'"),
                 snippet.replace('useAssignedRights: true', 'useAssignedRights: false'),
+                snippet.replace('strictAssignments: true', 'strictAssignments: false'),
                 snippet.replace(board ? 'restaurant.kitchen.view' : 'restaurant.kitchen.manage', 'settings.manage'),
                 snippet.replace(/,\s*\{[^}]+\}/, ''),
             ]) {
