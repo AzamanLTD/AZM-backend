@@ -10,6 +10,12 @@ function denied() {
     });
 }
 
+async function lockAssignedRoles(tx, employeeId) {
+    await tx.$queryRaw`
+        SELECT a.id FROM "EmployeeRoleAssignment" a JOIN "BusinessRole" r ON r.id = a."roleId"
+        WHERE a."employeeId" = ${employeeId} ORDER BY r.id, a.id FOR SHARE OF a, r`;
+}
+
 // Call after locking the reviewed task, inside the same transaction as the
 // change. A queued worker action may outlive its outlet assignment or shift.
 // Actor and context come from the route's permission check, never the body.
@@ -38,9 +44,7 @@ async function lockWorkAuthority(tx, {
         SELECT id FROM "BusinessEmployee"
         WHERE "businessProfileId" = ${businessProfileId} AND "userId" = ${userId} AND status = 'ACTIVE' FOR UPDATE`;
     if (!person) denied();
-    await tx.$queryRaw`
-        SELECT a.id FROM "EmployeeRoleAssignment" a JOIN "BusinessRole" r ON r.id = a."roleId"
-        WHERE a."employeeId" = ${person.id} ORDER BY r.id, a.id FOR SHARE OF a, r`;
+    await lockAssignedRoles(tx, person.id);
     const employee = await tx.businessEmployee.findUnique({
         where: { businessProfileId_userId: { businessProfileId, userId } },
         select: {
@@ -50,10 +54,10 @@ async function lockWorkAuthority(tx, {
     });
     if (!employee || employee.id !== person.id || employee.status !== 'ACTIVE' ||
         employee.businessProfileId !== businessProfileId) denied();
-    if (requireStored) {
-        const permissions = normalizePermissions(employee.permissions || []);
-        if (!permissions.includes('*') && !permissions.includes(right)) denied();
-    }
+    // A route can allow several roles to serve. The same permission must
+    // pass both the stored grant and the current outlet check.
+    const candidates = Array.isArray(right) ? right : [right];
+    const permissions = requireStored ? normalizePermissions(employee.permissions || []) : null;
     const assignments = employee.roleAssignments;
     if (!Array.isArray(assignments) || assignments.some(a => !a.role || a.businessProfileId !== businessProfileId ||
         (a.role.businessProfileId !== null && a.role.businessProfileId !== businessProfileId))) denied();
@@ -61,7 +65,9 @@ async function lockWorkAuthority(tx, {
     // wider legacy permission when the last assignment ceases to apply.
     const rights = employeeRights(employee);
     if (assignments.length && rights.source !== 'assignments') denied();
-    if (!scopeOf(rights).can(right, locationId)) denied();
+    const scope = scopeOf(rights);
+    if (!candidates.some(key => (!requireStored || permissions.includes('*') || permissions.includes(key)) &&
+        scope.can(key, locationId))) denied();
 }
 
-module.exports = { lockWorkAuthority };
+module.exports = { lockWorkAuthority, lockAssignedRoles };

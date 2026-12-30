@@ -1393,13 +1393,14 @@ function kitchenReview(req) {
     return {
         locationId: authorized === undefined ? locationId : authorized,
         expectedEmployeeId, expectedUpdatedAt, expectedStatus,
+        authority: { actor: req.user, context: req.businessContext, method: req.method, right: 'restaurant.kitchen.manage' },
     };
 }
 
 // The board: kitchen staff, and waiters (who confirm PENDING tickets and take
 // READY ones from the pass).
 router.get('/restaurant/kds', requirePermission(['restaurant.kitchen.view', 'restaurant.dinein.manage'], {
-    outlet: 'query:locationId', useAssignedRights: true,
+    outlet: 'query:locationId', useAssignedRights: true, strictAssignments: true,
 }), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
@@ -1428,7 +1429,7 @@ router.post('/restaurant/kds', requirePermission('restaurant.kitchen.manage'), w
 }));
 
 router.patch('/restaurant/kds/:id/estimate', requirePermission('restaurant.kitchen.manage', {
-    outlet: 'body:locationId', useAssignedRights: true,
+    outlet: 'body:locationId', useAssignedRights: true, strictAssignments: true,
 }), wrap(async (req, res) => {
     const order = await getServices(req).restaurantOpsService.reviseEstimate(
         req.params.id, await getBusinessProfileId(req), req.body,
@@ -1438,7 +1439,7 @@ router.patch('/restaurant/kds/:id/estimate', requirePermission('restaurant.kitch
 }));
 
 router.patch('/restaurant/kds/:id/instructions', requirePermission('restaurant.kitchen.manage', {
-    outlet: kitchenTicketOutlet, useAssignedRights: true,
+    outlet: kitchenTicketOutlet, useAssignedRights: true, strictAssignments: true,
 }), wrap(async (req, res) => {
     const review = kitchenReview(req);
     const order = await getServices(req).restaurantOpsService.reviseInstructions(
@@ -1450,7 +1451,7 @@ router.patch('/restaurant/kds/:id/instructions', requirePermission('restaurant.k
 }));
 
 router.patch('/restaurant/kds/:id/instructions/acknowledge', requirePermission('restaurant.kitchen.manage', {
-    outlet: kitchenTicketOutlet, useAssignedRights: true,
+    outlet: kitchenTicketOutlet, useAssignedRights: true, strictAssignments: true,
 }), wrap(async (req, res) => {
     const review = kitchenReview(req);
     const order = await getServices(req).restaurantOpsService.acknowledgeInstructions(
@@ -1462,7 +1463,7 @@ router.patch('/restaurant/kds/:id/instructions/acknowledge', requirePermission('
 }));
 
 router.patch('/restaurant/kds/:id/status', requirePermission('restaurant.kitchen.manage', {
-    outlet: kitchenTicketOutlet, useAssignedRights: true,
+    outlet: kitchenTicketOutlet, useAssignedRights: true, strictAssignments: true,
 }), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
@@ -1474,7 +1475,7 @@ router.patch('/restaurant/kds/:id/status', requirePermission('restaurant.kitchen
 // r32: the pre-read is tenant-scoped — a foreign order id is answered
 // "not found" without ever leaking its state.
 router.post('/restaurant/kds/:id/bump', requirePermission('restaurant.kitchen.manage', {
-    outlet: kitchenTicketOutlet, useAssignedRights: true,
+    outlet: kitchenTicketOutlet, useAssignedRights: true, strictAssignments: true,
 }), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
@@ -1485,7 +1486,7 @@ router.post('/restaurant/kds/:id/bump', requirePermission('restaurant.kitchen.ma
 // r32: canonical item identifier is `itemId` (a KitchenOrderItem row id) —
 // the contract the live Business Portal already speaks.
 router.patch('/restaurant/kds/:id/item-status', requirePermission('restaurant.kitchen.manage', {
-    outlet: kitchenTicketOutlet, useAssignedRights: true,
+    outlet: kitchenTicketOutlet, useAssignedRights: true, strictAssignments: true,
 }), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
@@ -1496,7 +1497,7 @@ router.patch('/restaurant/kds/:id/item-status', requirePermission('restaurant.ki
 // r32: canonical chef identifier is `employeeId` (a BusinessEmployee id) —
 // matching the KitchenOrder.employeeId column and the service contract.
 router.post('/restaurant/kds/:id/assign-chef', requirePermission('restaurant.kitchen.manage', {
-    outlet: kitchenTicketOutlet, useAssignedRights: true,
+    outlet: kitchenTicketOutlet, useAssignedRights: true, strictAssignments: true,
 }), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
@@ -1594,7 +1595,12 @@ router.post('/restaurant/kds/:id/served', requirePermission(['restaurant.dinein.
     if (current.status !== 'READY' && current.status !== 'SERVED') {
         return res.status(409).json({ success: false, code: 'NOT_READY', message: 'Only a ticket on the pass (ready) can be served.' });
     }
-    await svc.restaurantOpsService.updateOrderStatus(req.params.id, 'SERVED', bpId);
+    await svc.restaurantOpsService.updateOrderStatus(req.params.id, 'SERVED', bpId, {
+        authority: {
+            actor: req.user, context: req.businessContext, method: 'POST', requireStored: true,
+            right: ['restaurant.dinein.manage', 'restaurant.kitchen.manage'],
+        },
+    });
     const [order] = await kitchenRouting.loadTickets(getPrisma(req), [req.params.id]);
     res.json({ success: true, order });
 }));
