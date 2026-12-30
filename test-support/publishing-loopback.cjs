@@ -238,6 +238,16 @@ async function check(db) {
 
     // Stories
     const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+    // Publication strips embedded metadata and re-encodes the PNG. Verify
+    // both the exact normalised bytes and the underlying pixels.
+    const sharp = req('sharp');
+    const cleanPng = await sharp(PNG).png().toBuffer();
+    const refusedDelete = async (user, id) => {
+        const denial = ok(await call(user, 'DELETE', `/api/stories/${id}`), 403);
+        assert.equal(denial.success, false);
+        assert.equal(denial.code, 'NOT_YOUR_STORY');
+        assert.match(denial.message, /your own story/i);
+    };
     const upload = (fields, bytes = PNG, type = 'image/png', name = 'story.png') => {
         const form = new FormData();
         for (const [k, v] of Object.entries(fields)) form.append(k, v);
@@ -264,11 +274,17 @@ async function check(db) {
         const item = await feedItem(3, story.id);
         assert.equal(item.caption, 'Fresh today');
         assert.equal(item.seen, false);
-        assert.equal((await onShop(3, story.id)).caption, 'Fresh today');
+        const shopItem = await onShop(3, story.id);
+        assert.equal(shopItem.caption, 'Fresh today');
+        assert.equal(shopItem.mediaUrl, item.mediaUrl);
+        assert.equal(shopItem.expiresAt, story.expiresAt);
+        assert.equal(item.expiresAt, story.expiresAt);
         const picture = await fetch(item.mediaUrl);
         assert.match(picture.headers.get('cache-control'), /no-store/);
         assert.equal(picture.status, 200);
-        assert.ok(Buffer.from(await picture.arrayBuffer()).equals(PNG));
+        const served = Buffer.from(await picture.arrayBuffer());
+        assert.ok(served.equals(cleanPng));
+        assert.deepEqual(await sharp(served).raw().toBuffer(), await sharp(PNG).raw().toBuffer());
     });
     await step('story: an unrelated user does not get it in the feed', async () => {
         assert.equal(await feedItem(4, story.id), undefined);
@@ -280,15 +296,17 @@ async function check(db) {
     });
     await step('story: the customer and another owner cannot remove it', async () => {
         for (const user of [3, 4]) {
-            assert.match(ok(await call(user, 'DELETE', `/api/stories/${story.id}`), 400).message, /Not authorized/);
+            await refusedDelete(user, story.id);
         }
         assert.ok(await feedItem(3, story.id));
     });
     await step('story: owner removes it and it is gone for the customer', async () => {
-        ok(await call(1, 'DELETE', `/api/stories/${story.id}`));
+        assert.deepEqual(ok(await call(1, 'DELETE', `/api/stories/${story.id}`)), { success: true, alreadyGone: false });
         assert.equal(await feedItem(3, story.id), undefined);
         assert.equal(await onShop(3, story.id), undefined);
-        ok(await call(1, 'DELETE', `/api/stories/${story.id}`), 400);
+        assert.deepEqual(ok(await call(1, 'DELETE', `/api/stories/${story.id}`)), { success: true, alreadyGone: true });
+        assert.equal(await feedItem(3, story.id), undefined);
+        assert.equal(await onShop(3, story.id), undefined);
     });
 
     // Storefront
@@ -307,6 +325,13 @@ async function check(db) {
                 tiles: tiles.map((t) => (t.widgetType === 'hero_header' ? { ...t, props: { ...t.props, subtitle: text } } : t)),
             },
         };
+    };
+    const welcome = { version: 1, template: 'curtain', palette: 'logo', motion: 'reveal' };
+    const changeWelcome = async (draft, value) => {
+        ok(await call(2, 'PUT', '/api/storefront/me/experience', {
+            expectedUpdatedAt: draft.updatedAt, welcome: value, welcomePlacement: 'left',
+        }));
+        return ok(await call(1, 'GET', draftUrl)).data;
     };
     let first;
     let saved;
@@ -335,21 +360,35 @@ async function check(db) {
         assert.equal(stale.code, 'STOREFRONT_DRAFT_STALE');
         ok(await render(3), 404);
     });
+    await step('storefront: the merchant welcome stays private until publication', async () => {
+        saved = await changeWelcome(saved, welcome);
+        assert.deepEqual(saved.layoutJson.experience.welcome, welcome);
+        ok(await render(3), 404);
+    });
     await step('storefront: owner publishes; customer and signed-out visitor read it', async () => {
         ok(await call(1, 'POST', publishUrl, { expectedUpdatedAt: saved.updatedAt }));
-        for (const user of [3, null]) assert.equal(subtitle(ok(await render(user)).data), 'Version one');
+        for (const user of [3, null]) {
+            const live = ok(await render(user)).data;
+            assert.equal(subtitle(live), 'Version one');
+            assert.deepEqual(live.experience.welcome, welcome);
+            assert.equal(live.experience.welcomePlacement, 'left');
+        }
         const history = ok(await call(2, 'GET', '/api/storefront/me/history')).data;
         assert.equal(history[0].publishedBy, 1);
     });
     await step('storefront: a second edit stays private until published, then replaces the first', async () => {
         const reopened = ok(await call(2, 'GET', draftUrl)).data;
         assert.equal(subtitle({ layout: reopened.layoutJson }), 'Version one');
-        const next = ok(await call(2, 'PUT', draftUrl, edit(reopened, 'Version two'))).data;
+        const edited = ok(await call(2, 'PUT', draftUrl, edit(reopened, 'Version two'))).data;
+        const next = await changeWelcome(edited, null);
+        assert.deepEqual(ok(await render(3)).data.experience.welcome, welcome);
         assert.equal(subtitle(ok(await render(3)).data), 'Version one');
         ok(await call(2, 'POST', '/api/storefront/me/publish', { expectedUpdatedAt: next.updatedAt }));
         const history = ok(await call(2, 'GET', '/api/storefront/me/history')).data;
         assert.deepEqual(history.map(v => v.publishedBy), [2, 1]);
-        assert.equal(subtitle(ok(await render(3)).data), 'Version two');
+        const publicPage = ok(await render(3)).data;
+        assert.equal(subtitle(publicPage), 'Version two');
+        assert.equal(publicPage.experience?.welcome, undefined);
         assert.equal(subtitle({ layout: ok(await call(1, 'GET', '/api/storefront/me/published')).data.layoutJson }), 'Version two');
     });
     await step('storefront: a theme that needs a stake is refused and the live page stays', async () => {
@@ -369,7 +408,9 @@ async function check(db) {
         const next = ok(await call(4, 'PUT', draftUrl, edit(draft, 'Other shop'))).data;
         ok(await call(4, 'POST', publishUrl, { expectedUpdatedAt: next.updatedAt }));
         assert.equal(subtitle(ok(await render(3, OTHER)).data), 'Other shop');
-        assert.equal(subtitle(ok(await render(3)).data), 'Version two');
+        const publicPage = ok(await render(3)).data;
+        assert.equal(subtitle(publicPage), 'Version two');
+        assert.equal(publicPage.experience?.welcome, undefined);
     });
 
     // Story refusals. Each must leave no story and no file behind.
@@ -398,14 +439,14 @@ async function check(db) {
         assert.equal(made.businessProfileId, SHOP);
         assert.equal((await onShop(3, made.id)).caption, 'From the manager');
         assert.equal((await feedItem(3, made.id)).caption, 'From the manager');
-        ok(await call(4, 'DELETE', `/api/stories/${made.id}`), 400);
+        await refusedDelete(4, made.id);
         ok(await call(1, 'DELETE', `/api/stories/${made.id}`));
         assert.equal(await onShop(3, made.id), undefined);
         assert.equal((await fetch(made.mediaUrl)).status, 404);
     });
     await step('story: a shop owner cannot remove a staff member’s personal story', async () => {
         const made = ok(await call(2, 'POST', '/api/stories', upload({ caption: 'Personal' })), 201).story;
-        ok(await call(1, 'DELETE', `/api/stories/${made.id}`), 400);
+        await refusedDelete(1, made.id);
         assert.equal((await fetch(made.mediaUrl)).status, 200);
         ok(await call(2, 'DELETE', `/api/stories/${made.id}`));
     });

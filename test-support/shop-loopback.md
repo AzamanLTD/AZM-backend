@@ -68,3 +68,5 @@ powershell.exe -NoProfile -File test-support/work-handoffs.ps1 -Portal ../releas
 ~~~
 
 Use `-Cases shop` for Shop alone. The default run covers floor, shop, stay and mobility, including separate fresh fixtures for mobile inspection, overnight station hours the public menu after a dish sells out and returns, and Studio publishing with mobile readback. Use `-Cases inspection`, `-Cases overnight`, `-Cases menu` or `-Cases studio` to isolate those journeys. Studio manages its own server and does not record traces. The optional `-Trace` switch requires the local Jaeger setup in tools/trace-summary. The labs use test identities. Never share their ports with another test run.
+
+The stock and switch runs also read the same store-wide availability route used by the mobile app. The first run looks up the new item by barcode and checks stock, reservations and incoming quantities. The switch run looks up the same barcode at both shops and returns to the first. The shop and count must agree with the selected workplace on every read. The fixture allows this read through the existing business router, which still enforces store-wide stock permission.
