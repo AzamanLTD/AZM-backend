@@ -400,6 +400,13 @@ class ShiftService {
                 if (open) throw swapRefusal(409, 'ALREADY_ON_SHIFT', 'Already clocked in. End the open shift first.');
             }
             if (!(await startShift(tx, shift, { businessProfileId: context.businessProfileId, now }))) {
+                // The initial read may have preceded a committed deletion.
+                // Check only after a failed conditional write, within this business.
+                const remaining = await tx.shift.findFirst({
+                    where: { id: shiftId, businessProfileId: context.businessProfileId },
+                    select: { id: true },
+                });
+                if (!remaining) throw swapRefusal(404, 'SHIFT_NOT_FOUND', 'Shift not found.');
                 throw swapRefusal(409, 'SHIFT_CHANGED', 'Check for a changed schedule or a shift already resolved or clocked in.');
             }
 

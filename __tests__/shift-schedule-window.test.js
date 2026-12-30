@@ -125,12 +125,27 @@ test.each(['clockIn', 'markNoShow'])('a changed plan stops %s before attendance 
     const startTime = new Date(Date.now() - 7200000);
     const endTime = new Date(Date.now() - 3600000);
     db.shift.findFirst.mockResolvedValueOnce({ ...base, startTime, endTime, employee: { userId: 2, status: 'ACTIVE' } });
+    if (action === 'clockIn') db.shift.findFirst.mockResolvedValueOnce({ id: base.id });
     db.shift.updateMany = jest.fn().mockResolvedValue({ count: 0 });
     db.businessEmployee.update = jest.fn();
     await expect(owner(() => service[action](base.id)))
         .rejects.toMatchObject({ statusCode: 409, code: 'SHIFT_CHANGED' });
     expect(db.shift.updateMany.mock.calls[0][0].where).toEqual({
         id: base.id, businessProfileId, employeeId, startTime, endTime, status: 'SCHEDULED',
+    });
+    expect(db.businessEmployee.update).not.toHaveBeenCalled();
+});
+
+test('a deletion between the initial read and the clock-in write reports a missing shift', async () => {
+    const { db, service } = fixture();
+    db.shift.findFirst.mockResolvedValueOnce({ ...base, employee: { userId: 2, status: 'ACTIVE' } });
+    db.shift.updateMany = jest.fn().mockResolvedValue({ count: 0 });
+    db.businessEmployee.update = jest.fn();
+    await expect(owner(() => service.clockIn(base.id))).rejects.toMatchObject({
+        statusCode: 404, code: 'SHIFT_NOT_FOUND', message: 'Shift not found.',
+    });
+    expect(db.shift.findFirst).toHaveBeenLastCalledWith({
+        where: { id: base.id, businessProfileId }, select: { id: true },
     });
     expect(db.businessEmployee.update).not.toHaveBeenCalled();
 });
