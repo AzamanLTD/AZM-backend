@@ -76,6 +76,7 @@ async function codesFor(prisma, user) {
 function readShown(raw) {
     const text = typeof raw === 'string' ? raw.trim() : '';
     if (/^\d{3}\s?\d{3}$/.test(text)) return { kind: 'code', value: text.replace(/\s/g, '') };
+    if (/^\d{4}$/.test(text)) return { kind: 'nearby', value: text };
     if (text.startsWith(QR_PREFIX) && /^[\w-]{32}$/.test(text.slice(QR_PREFIX.length))) return { kind: 'token', value: text.slice(QR_PREFIX.length) };
     const number = (text.toLowerCase().startsWith(ID_PREFIX) ? text.slice(ID_PREFIX.length) : text).toUpperCase();
     if (/^AZM-?\d{9}$/.test(number)) return { kind: 'number', value: number.replace(/^AZM-?/, 'AZM-') };

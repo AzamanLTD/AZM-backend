@@ -660,7 +660,7 @@ class PosOrderService {
                     } });
                     // The receipt is the customer's who is on the basket at this moment.
                     // One the customer was let go of, or an unknown one, sells as to anybody.
-                    const keeper = liveBasketId ? await require('../till/liveBasket').settle(tx, { basketId: liveBasketId, businessProfileId, cashierId: actorId, orderId: order.id }) : null;
+                    const keeper = liveBasketId ? await require('../till/liveBasket').settle(tx, { basketId: liveBasketId, locationId: branchId, businessProfileId, cashierId: actorId, orderId: order.id }) : null;
                     const receipt = tx.tillReceipt ? await require('../till/receipts').writeReceipt(tx, { orderId: order.id, keeper }) : null;
                     return { order, ticket, receipt, duplicate: false, lines: computed.items, taxLines: taxResult.lines, computedSubtotal: computed.subtotal, computedTax, computedGrand, change: cashChange };
                 }, { isolationLevel: 'Serializable' });
@@ -987,4 +987,5 @@ module.exports = {
     applyPosErrorResponse,
     isPosOrderError,
     tillOpenedByOwner,
+    tillDoor,
 };
