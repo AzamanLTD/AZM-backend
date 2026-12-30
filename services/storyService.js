@@ -239,7 +239,7 @@ class StoryService {
                 id: i.id, mediaUrl: i.mediaUrl, mediaType: storyMediaType(i.mediaUrl), caption: i.caption,
                 linkedBizId: i.businessProfileId,
                 ...(i.eventStartsAt && { eventStartsAt: i.eventStartsAt, eventEndsAt: i.eventEndsAt, eventLocation: i.eventLocation }),
-                boosted: i.boostAzmSpent > 0, seen: i.views.length > 0, createdAt: i.createdAt,
+                boosted: i.boostAzmSpent > 0, seen: i.views.length > 0, createdAt: i.createdAt, expiresAt: i.expiresAt,
                 // Said by the server, so an app shows a reply field only where
                 // POST /api/stories/:id/reply exists and would take one.
                 canReply: i.userId !== viewerId && !i.businessProfileId,
