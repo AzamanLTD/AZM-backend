@@ -53,6 +53,127 @@ run('supplier statements in PostgreSQL', () => {
     const pay = ref => ({ ...invoice(), kind: 'PAYMENT', reference: ref, amountGhs: '10.05', expectedOutstandingGhs: '12.35' });
     const write = data => call('post').send(data);
 
+    test('a reviewed invoice or payment requires both valid totals or neither', async () => {
+        const first = invoice();
+        for (const partial of [
+            { expectedBilledGhs: '0.00' }, { expectedPaidGhs: '0.00' },
+            { expectedBilledGhs: '0.00', expectedPaidGhs: null },
+            { expectedBilledGhs: '1.00', expectedPaidGhs: 1 },
+            { expectedBilledGhs: '0.001', expectedPaidGhs: '0.001' },
+            { expectedBilledGhs: '1.00', expectedPaidGhs: '0.99' },
+            { expectedBilledGhs: '999999999999999999999999.99', expectedPaidGhs: '999999999999999999999999.98' },
+        ]) {
+            const result = await write({ ...first, ...partial }).expect(400);
+            expect(result.body.code).toBe('INVALID_STATEMENT_ENTRY');
+        }
+        expect((await call('get').expect(200)).body.statement.entries).toEqual([]);
+        await write({ ...first, expectedBilledGhs: '0', expectedPaidGhs: '0.0' }).expect(200);
+        await write(pay('legacy')).expect(200);
+    });
+
+    test('equal new invoice and payment invalidate a review but preserve the original receipt', async () => {
+        const first = { ...invoice(), expectedBilledGhs: '0.00', expectedPaidGhs: '0.00' };
+        const saved = (await write(first).expect(200)).body.entry;
+        const stale = { ...pay('late'), expectedBilledGhs: '12.35', expectedPaidGhs: '0.00' };
+        await write({ ...stale, requestId: randomUUID(), reference: 'paid' }).expect(200);
+        await write({ ...invoice(), reference: 'Bill B', amountGhs: '10.05', expectedOutstandingGhs: '2.30' }).expect(200);
+        expect((await write(stale).expect(409)).body.code).toBe('BALANCE_CHANGED');
+        expect((await write(first).expect(200)).body.entry).toEqual(saved);
+        const current = (await call('get').expect(200)).body.statement;
+        expect(current).toMatchObject({ outstandingGhs: '12.35', billedGhs: '22.40', paidGhs: '10.05' });
+        expect(current.entries).toHaveLength(3);
+        await write({ ...stale, expectedBilledGhs: '22.40', expectedPaidGhs: '10.05' }).expect(200);
+    });
+
+    // The second owner is also employed at the first business. Requests use
+    // its explicit header so no rights from the owned business can transfer.
+    const employ = () => db.businessEmployee.create({ data: {
+        businessProfileId: shops[0].shop.id, userId: shops[1].user.id, permissions: ['retail.manage'],
+    } });
+
+    test.each(['older page', 'new payment', 'lost receipt'])(
+        'a revocation after middleware denies the %s before accessing the statement',
+        async scenario => {
+            const employee = await employ();
+            const other = new PrismaClient({ datasourceUrl: process.env.TEST_DATABASE_URL });
+            const first = invoice();
+            const overlay = (source, methods) => new Proxy({}, {
+                get: (_target, key) => Object.hasOwn(methods, key) ? methods[key] : source[key],
+            });
+            let revoked = false;
+            try {
+                const saved = (await call('post', 0, 1).send(first).expect(200)).body.entry;
+                // Commit on a separate connection precisely as the statement
+                // obtains its supplier lock, after the route accepted the job.
+                app.set('prisma', overlay(db, {
+                    $transaction: (work, options) => db.$transaction(tx => work(overlay(tx, {
+                        $queryRaw: async (...args) => {
+                            const result = await tx.$queryRaw(...args);
+                            if (!revoked && String(args[0]).includes('FROM "Supplier"')) {
+                                await other.businessEmployee.update({
+                                    where: { id: employee.id }, data: scenario === 'lost receipt'
+                                        ? { status: 'SUSPENDED' } : { permissions: ['retail.view'] },
+                                });
+                                revoked = true;
+                            }
+                            return result;
+                        },
+                    })), options),
+                }));
+                const action = scenario === 'older page'
+                    ? call('get', 0, 1).query({ cursor: saved.id })
+                    : call('post', 0, 1).send(scenario === 'lost receipt' ? first : pay('late'));
+                const response = await action.expect(403);
+                expect(revoked).toBe(true);
+                expect(response.body.code).toBe('SUPPLIER_ACCESS');
+                expect(response.body).not.toHaveProperty('entry');
+                expect(response.body).not.toHaveProperty('statement');
+                expect(await db.supplierStatementEntry.count({ where: { supplierId: shops[0].supplier.id } })).toBe(1);
+            } finally {
+                app.set('prisma', db);
+                await other.$disconnect();
+                await db.businessEmployee.delete({ where: { id: employee.id } });
+            }
+        },
+    );
+
+    test('business-wide active rights cover supplier history while outlet grants and suspended shops do not', async () => {
+        const employee = await employ();
+        const businessProfileId = employee.businessProfileId;
+        const role = await db.businessRole.create({ data: {
+            businessProfileId, key: 'BOOKS', label: 'Supplier accounts', permissions: ['retail.manage'],
+        } });
+        try {
+            const outlet = await db.businessLocation.create({ data: {
+                businessProfileId, label: 'Shop floor', address: 'Accra', latitude: 5.56, longitude: -0.18,
+            } });
+            const grant = await db.employeeRoleAssignment.create({ data: {
+                businessProfileId, employeeId: employee.id, roleId: role.id, locationId: outlet.id,
+            } });
+            const change = data => db.employeeRoleAssignment.update({ where: { id: grant.id }, data });
+            const denied = async () => {
+                await call('get', 0, 1).expect(403);
+                await call('post', 0, 1).send(invoice()).expect(403);
+            };
+            await denied();
+            await change({ locationId: null, revokes: ['retail.manage'] });
+            await denied();
+            await change({ revokes: [], expiresAt: new Date(Date.now() - 1000) });
+            await denied();
+            await change({ expiresAt: null });
+            await call('post', 0, 1).send(invoice()).expect(200);
+            expect((await call('get', 0, 1).expect(200)).body.statement.outstandingGhs).toBe('12.35');
+            await db.businessProfile.update({ where: { id: businessProfileId }, data: { isSuspended: true } });
+            await denied();
+            await call('get').expect(403);
+            await write(pay('payment')).expect(403);
+        } finally {
+            await db.businessProfile.update({ where: { id: businessProfileId }, data: { isSuspended: false } });
+            await db.businessEmployee.delete({ where: { id: employee.id } });
+            await db.businessRole.delete({ where: { id: role.id } });
+        }
+    });
+
     test('both reads and writes require a selected workplace, membership and its own supplier', async () => {
         for (const method of ['get', 'post']) {
             await call(method, null).expect(403);
