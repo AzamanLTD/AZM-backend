@@ -432,7 +432,7 @@ class TransitOpsService {
     // A vehicle's seat map, saved from the fleet page. Same checks as the
     // trip seat-map save (transitSeatLayout): a valid grid, and never
     // removing, blanking or blocking a seat that has an active booking.
-    async saveSeatMap(vehicleId, { layout, rows, cols } = {}, businessProfileId) {
+    async saveSeatMap(vehicleId, { layout, rows, cols, expectedUpdatedAt } = {}, businessProfileId) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
         const vehicle = await this.prisma.transitVehicle.findFirst({
             where: { id: vehicleId, businessProfileId },
@@ -440,7 +440,7 @@ class TransitOpsService {
         });
         if (!vehicle) throw _status(new Error('Vehicle not found.'), 404);
         const { saveVehicleSeatMap } = require('../transitSeatLayout');
-        const { seatMap } = await _withStatus(() => saveVehicleSeatMap(this.prisma, { vehicleId, layout, rows, cols }));
+        const { seatMap } = await _withStatus(() => saveVehicleSeatMap(this.prisma, { vehicleId, layout, rows, cols, expectedUpdatedAt }));
         return seatMap;
     }
 

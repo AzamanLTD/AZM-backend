@@ -20,7 +20,7 @@ const prismaWith = (booked = [], { employeeStatus = 'ACTIVE' } = {}) => {
         },
         transitBookingSeat: { findMany: jest.fn(async () => booked), count: jest.fn(async () => booked.length) },
         transitVehicle: { update: jest.fn(async ({ data }) => ({ id: 'v1', ...data })) },
-        transitSeatMap: { upsert: jest.fn(async ({ create }) => create) },
+        transitSeatMap: { findUnique: jest.fn(async () => null), upsert: jest.fn(async ({ create }) => create) },
         businessProfile: { findUnique: jest.fn(async () => ({ userId: 1 })) },
         businessEmployee: { findUnique: jest.fn(async () => (employeeStatus ? { status: employeeStatus } : null)) },
         $executeRaw: jest.fn(async () => 1),
@@ -89,6 +89,61 @@ describe('seat map save', () => {
         expect(r.status).toHaveBeenCalledWith(403);
         expect(prisma.transitSeatMap.upsert).not.toHaveBeenCalled();
     });
+});
+
+describe('reviewed seat map', () => {
+    const save = async (prisma, review) => {
+        const r = res();
+        await ctrl.saveSeatMap({
+            prisma, params: { tripId: 't1' }, user: { id: 1 },
+            body: { layout: cells, rows: 1, cols: 2, tierFares: { VIP: 8 }, ...review },
+        }, r);
+        return r;
+    };
+    const conflict = (prisma, r) => {
+        expect(r.status).toHaveBeenCalledWith(409);
+        expect(r.json).toHaveBeenCalledWith(expect.objectContaining({ success: false, code: 'SEAT_MAP_CHANGED' }));
+        expect(prisma.transitSeatMap.upsert).not.toHaveBeenCalled();
+        expect(prisma.transitVehicle.update).not.toHaveBeenCalled();
+        expect(prisma.transitTrip.update).not.toHaveBeenCalled();
+    };
+    test('a trip without a map still identifies the reviewed vehicle and accepts its first drawing', async () => {
+        const prisma = prismaWith();
+        prisma.transitTrip.findUnique.mockResolvedValueOnce({ ...trip, vehicle: { capacity: 4, seatMap: null } });
+        const read = res();
+        await ctrl.getSeatMap({ prisma, params: { tripId: 't1' }, user: { id: 1 } }, read);
+        expect(read.json).toHaveBeenCalledWith(expect.objectContaining({ vehicleId: 'v1', seatMap: null }));
+        const r = await save(prisma, { expectedVehicleId: 'v1', expectedUpdatedAt: null });
+        expect(r.json.mock.calls[0][0].seatMap).toMatchObject({ vehicleId: 'v1', updatedAt: expect.any(Date) });
+        const locks = prisma.$executeRaw.mock.calls;
+        expect(locks.map(([sql]) => sql[0].split('"')[1])).toEqual(['TransitTrip', 'TransitSeatMap', 'TransitVehicle']);
+        expect(prisma.$executeRaw.mock.invocationCallOrder[2]).toBeLessThan(prisma.transitSeatMap.findUnique.mock.invocationCallOrder[0]);
+    });
+    test.each([null, '2026-12-01T00:00:00.000Z'])('a newer drawing refuses the previous review %p', async (expectedUpdatedAt) => {
+        const prisma = prismaWith();
+        prisma.transitSeatMap.findUnique.mockResolvedValue({ updatedAt: new Date('2026-12-01T00:00:00.001Z') });
+        conflict(prisma, await save(prisma, { expectedUpdatedAt }));
+    });
+    test('a disappeared map cannot be re-created from an old drawing', async () => {
+        const prisma = prismaWith();
+        conflict(prisma, await save(prisma, { expectedUpdatedAt: '2026-12-01T00:00:00.000Z' }));
+    });
+    test('the reviewed vehicle must still match before and after waiting for locks', async () => {
+        const before = prismaWith();
+        conflict(before, await save(before, { expectedVehicleId: 'v2', expectedUpdatedAt: null }));
+        const during = prismaWith();
+        during.transitTrip.findUnique.mockResolvedValueOnce(trip).mockResolvedValueOnce({ ...trip, vehicleId: 'v2' });
+        conflict(during, await save(during, { expectedVehicleId: 'v1', expectedUpdatedAt: null }));
+    });
+    test.each([{ expectedUpdatedAt: false }, { expectedUpdatedAt: '' }, { expectedUpdatedAt: 0 },
+        { expectedUpdatedAt: '2026-02-30T00:00:00.000Z' }, { expectedVehicleId: null }, { expectedVehicleId: ' ' }])(
+        'invalid expectations do not silently become a blind save %p', async (review) => {
+            const prisma = prismaWith();
+            const r = await save(prisma, review);
+            expect(r.status).toHaveBeenCalledWith(400);
+            expect(r.json).toHaveBeenCalledWith(expect.objectContaining({ code: 'SEAT_MAP_INVALID' }));
+            expect(prisma.$transaction).not.toHaveBeenCalled();
+        });
 });
 
 describe('seat map read', () => {

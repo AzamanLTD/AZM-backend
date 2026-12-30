@@ -885,7 +885,7 @@ exports.setSeatMap = async (req, res) => {
         const profile = await require('../services/businessActor').actorProfile(prisma, req, ['transit.fleet.manage']);
         if (!profile) return res.status(404).json({ success: false, message: 'Business profile not found.' });
 
-        const { vehicleId, layout, rows, cols } = req.body;
+        const { vehicleId, layout, rows, cols, expectedUpdatedAt } = req.body;
         if (!vehicleId || !layout || !rows || !cols) {
             return res.status(400).json({ success: false, message: 'vehicleId, layout, rows, cols are required.' });
         }
@@ -896,10 +896,10 @@ exports.setSeatMap = async (req, res) => {
 
         // Same save as PUT /api/marketplace-seat-map/:tripId.
         const { saveVehicleSeatMap } = require('../services/transitSeatLayout');
-        const { seatMap } = await saveVehicleSeatMap(prisma, { vehicleId, layout, rows, cols });
+        const { seatMap } = await saveVehicleSeatMap(prisma, { vehicleId, layout, rows, cols, expectedUpdatedAt });
         return res.status(200).json({ success: true, seatMap });
     } catch (err) {
-        if (err && (err.code === 'SEAT_MAP_INVALID' || err.code === 'SEAT_MAP_BOOKED_SEATS')) {
+        if (err && ['SEAT_MAP_INVALID', 'SEAT_MAP_BOOKED_SEATS', 'SEAT_MAP_CHANGED'].includes(err.code)) {
             return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message, ...(err.detail || {}) });
         }
         return res.status(500).json({ success: false, message: err.message });
