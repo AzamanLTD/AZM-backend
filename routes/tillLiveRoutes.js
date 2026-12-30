@@ -36,6 +36,7 @@ const { applyPosErrorResponse, isPosOrderError } = require('../services/business
 const { newShoppingCode, codesFor } = require('../services/till/shoppingCode');
 const live = require('../services/till/liveBasket');
 const receipts = require('../services/till/receipts');
+const tillAccess = require('../services/businessOS/tillAccess');
 
 const prismaOf = (req) => req.app.get('prisma');
 const handle = (fn) => async (req, res) => {
@@ -51,18 +52,19 @@ const handle = (fn) => async (req, res) => {
 
 // ── The till ─────────────────────────────────────────────────────────────────
 const till = express.Router();
-till.use(protect, protectActive, requirePermission('orders.manage'));
+till.use(protect, protectActive);
 const atTill = (req) => ({ basketId: req.params.basketId, businessProfileId: req.businessProfileId, cashierId: req.user.id });
 
-till.post('/', handle(async (req) => ({
-    basket: await live.connect(req.app, { businessProfileId: req.businessProfileId, cashierId: req.user.id, authority: { role: req.user.role, context: req.businessContext }, code: req.body?.code, locationId: req.body?.locationId ?? null }),
+till.post('/', requirePermission('orders.manage', tillAccess.sale), handle(async (req) => ({
+    basket: await live.connect(req.app, { businessProfileId: req.businessProfileId, cashierId: req.user.id, authority: { role: req.user.role, context: req.businessContext }, code: req.body?.code, locationId: tillAccess.branchId(req.body?.locationId) }),
 })));
+till.use('/:basketId', requirePermission('orders.manage', tillAccess.basket));
 till.get('/:basketId', handle(async (req) => ({ basket: await live.show(prismaOf(req), atTill(req)) })));
 till.put('/:basketId', handle(async (req) => live.change(prismaOf(req), { ...atTill(req), items: req.body?.items, change: req.body?.change })));
 till.post('/:basketId/let-go', handle(async (req) => ({ basket: await live.letGo(prismaOf(req), atTill(req)) })));
 
 const sales = express.Router();
-sales.get('/pos/orders/:orderId/receipt', protect, protectActive, requirePermission(['orders.view', 'orders.manage']), handle(async (req) => (
+sales.get('/pos/orders/:orderId/receipt', protect, protectActive, requirePermission(['orders.view', 'orders.manage'], tillAccess.receipt), handle(async (req) => (
     { receipt: await receipts.linkForSale(prismaOf(req), { businessProfileId: req.businessProfileId, orderId: req.params.orderId }) }
 )));
 

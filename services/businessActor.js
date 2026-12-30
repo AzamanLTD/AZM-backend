@@ -137,7 +137,11 @@ const resolveBusinessActor = async (prisma, who, { anyOf = [], forStaffProfile =
         const { withStayEventAccess } = require('./access/stayEventAccess');
         permissions = await withStayEventAccess(prisma, { userId: user.id, businessProfileId: business.id, permissions });
     }
-    if (!isOwner && (!permissions || permissions.length === 0)) return null;
+    // An outlet cashier may have no business-wide permissions at all.
+    // Let them read their staff profile without authorising any other route.
+    const canUseTill = forStaffProfile && !isOwner && business.category === 'RETAIL'
+        ? await require('./businessOS/tillAccess').canUseTill(prisma, user.id, business.id) : undefined;
+    if (!isOwner && !canUseTill && (!permissions || permissions.length === 0)) return null;
     if (anyOf.length && !has(permissions, anyOf)) return null;
     return {
         businessProfileId: business.id,
@@ -145,6 +149,7 @@ const resolveBusinessActor = async (prisma, who, { anyOf = [], forStaffProfile =
         actorUserId: user.id,
         isOwner,
         permissions,
+        ...(canUseTill !== undefined ? { canUseTill } : {}),
     };
 };
 

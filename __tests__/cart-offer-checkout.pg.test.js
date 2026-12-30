@@ -83,6 +83,48 @@ run('reviewed cart prices at checkout (PostgreSQL)', () => {
         expect((await db.cartOffer.findUnique({ where: { id: offer.id } })).consumedAt).toBeNull();
     });
 
+    test('a private cart price survives courier reassignment and separate fee reapproval', async () => {
+        const service = require('../services/shopFulfilmentService');
+        const { owner, biz, buy } = await cart();
+        const house = { kind: 'IN_HOUSE' };
+        const rider = { kind: 'COURIER', name: 'Local courier' };
+        await service.writeStoreOptions(db, biz.id, { delivery: true, deliveryPlan: { inHouse: true, couriers: [rider.name] } });
+        const address = await service.createAddress(db, buyer.id, { line1: 'Market Road' });
+        const delivery = { fulfilment: 'DELIVERY', addressId: address.id };
+        const { status, order } = await buy(delivery);
+        expect(status).toBe(201);
+        expect(order).not.toHaveProperty('shopCourier');
+        const scope = { orderId: order.id, businessProfileId: biz.id, actorId: owner.id };
+        await service.moveStage(db, { ...scope, stage: 'ACCEPTED' });
+        expect(await service.staffOrder(db, scope)).toMatchObject({
+            courier: null, dispatchRequired: true, canHandOver: true, canOfferDeliveryFee: false,
+        });
+        const deliver = () => service.handOver(db, { ...scope, code: service.pickupCodeFor(order.id), collected: true });
+        await expect(deliver()).rejects.toMatchObject({ code: 'DISPATCH_REQUIRED' });
+        const approve = async (courier, version, amountGhs) => {
+            await service.deliveryFee(db, { ...scope, userId: owner.id, input: { courier, amountGhs, version } });
+            await service.deliveryFee(db, { orderId: order.id, userId: buyer.id, deciding: true,
+                input: { courier, amountGhs, version: version + 1, decision: 'ACCEPTED' } });
+        };
+        await service.chooseCourier(db, { ...scope, courier: house, previous: null });
+        await approve(house, 0, '6.00');
+        await service.chooseCourier(db, { ...scope, courier: rider, previous: house, expectedDeliveryFeeVersion: 1 });
+        const dispatch = expectedDeliveryFeeVersion => service.moveStage(db, {
+            ...scope, stage: 'OUT_FOR_DELIVERY', expectedCourier: rider, expectedDeliveryFeeVersion,
+        });
+        await expect(dispatch(1)).rejects.toMatchObject({ code: 'DELIVERY_REVIEW' });
+        await approve(rider, 1, '8.50');
+        await dispatch(2);
+        const replay = await buy(delivery);
+        expect(replay.status).toBe(200);
+        expect(replay.order).not.toHaveProperty('shopCourier');
+        expect(Number(replay.order.amountGhs)).toBe(450);
+        const mine = await service.customerOrder(db, { userId: buyer.id, orderId: order.id });
+        expect(mine).not.toHaveProperty('dispatchRequired');
+        expect(mine.deliveryFee).toMatchObject({ amountGhs: '8.50', status: 'ACCEPTED' });
+        expect((await deliver()).stage).toBe('HANDED_OVER');
+    });
+
     test('an accepted price replaces other offers and retries never change it', async () => {
         const { read, buy, request, tee, bag, promotion } = await cart();
         await promotion(10);

@@ -45,7 +45,8 @@ async function putBack(tx, { order, sale, actor, ip }) {
         const product = products.get(line.productId);
         if (taken && !taken.includes(line.productId)) continue;
         const size = chosenSize(product, line.variants);
-        const known = taken && product && product.stockQty !== null && (!sizesOf(product) || (size !== null && Object.hasOwn(sizesOf(product).left, size)));
+        const originalShelf = !product?.locationId || product.locationId === order.locationId;
+        const known = taken && product && originalShelf && product.stockQty !== null && (!sizesOf(product) || (size !== null && Object.hasOwn(sizesOf(product).left, size)));
         // An older sale does not say what it took, and a size may be gone since.
         if (known) moves.push({ productId: product.id, name: line.name, size, units: line.quantity });
         else if (product && product.stockQty !== null) byHand.push({ productId: product.id, name: line.name, units: line.quantity });
@@ -58,7 +59,7 @@ async function putBack(tx, { order, sale, actor, ip }) {
 }
 
 /** Returns { already, order: { id, orderRef, status, undone: { at, reason } }, giveBackGhs, putBack, countByHand }. */
-async function undoTillSale(prisma, { businessProfileId, orderId, reason: raw, actor, ip = null, app = null }) {
+async function undoTillSale(prisma, { businessProfileId, orderId, reason: raw, actor, ip = null, app = null, checkBranch }) {
     const reason = typeof raw === 'string' ? raw.trim() : '';
     if (!reason) fail(400, 'REASON_REQUIRED', 'Say why this sale is undone.');
     if (reason.length > MAX_REASON) fail(400, 'REASON_TOO_LONG', `Keep the reason to ${MAX_REASON} letters.`);
@@ -67,8 +68,9 @@ async function undoTillSale(prisma, { businessProfileId, orderId, reason: raw, a
         if (!locked || locked.businessProfileId !== businessProfileId || !isTillOrder(locked)) fail(404, 'SALE_NOT_FOUND', 'Sale not found.');
         const order = await tx.businessOrder.findUnique({
             where: { id: locked.id },
-            select: { id: true, businessProfileId: true, orderRef: true, status: true, currency: true, amountGhs: true, cancelledAt: true, cancelReason: true, cancelNote: true },
+            select: { id: true, businessProfileId: true, locationId: true, orderRef: true, status: true, currency: true, amountGhs: true, cancelledAt: true, cancelReason: true, cancelNote: true },
         });
+        await checkBranch?.(tx, order.locationId, true);
         const answer = (undone, more = {}) => ({
             order: { id: order.id, orderRef: order.orderRef, status: 'CANCELLED', undone }, giveBackGhs: order.amountGhs.toFixed(2), putBack: [], countByHand: [], ...more,
         });

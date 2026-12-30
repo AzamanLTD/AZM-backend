@@ -128,9 +128,12 @@ function guardOf(method, path, segment, args) {
         return /^,\s*requirePermission\(('retail\.manage'),\s*\{\s*outlet:\s*'business',\s*useAssignedRights:\s*true,\s*strictAssignments:\s*true,?\s*\}\),/.exec(args);
     }
     const transfer = path === '/retail/stock-transfers' || path === '/retail/stock-transfers/:id/actions';
+    if (method === 'post' && path === '/pos/cash-sale') {
+        return /^,\s*requirePermission\(('orders\.manage'),\s*tillAccess\.sale\),/.exec(args);
+    }
     const lookup = method === 'get' && path === '/retail/products/lookup';
     return lookup
-        ? /^,\s*requirePermission\((\['orders\.view', 'retail\.view', 'retail\.manage'\]),\s*\{\s*outlet:\s*'query:locationId',\s*useAssignedRights:\s*true,?\s*\}\),/.exec(
+        ? /^,\s*requirePermission\((\['orders\.view', 'orders\.manage', 'retail\.view', 'retail\.manage'\]),\s*\{\s*outlet:\s*'query:locationId',\s*useAssignedRights:\s*true,\s*strictAssignments:\s*true,?\s*\}\),/.exec(
             args,
         )
         : transfer
@@ -232,10 +235,18 @@ describe('r26/P1 — route-coverage inventory (businessOSRoutes.js)', () => {
         expect(classify(read(source.replace("kind !== 'ROOM' && kind !== 'STOCK'", "kind !== 'ROOM'"))).valid).toBe(false);
     });
 
+    test('the legacy cash sale must use the same branch check as the main till', () => {
+        const src = fs.readFileSync(ROUTES_FILE, 'utf8');
+        const sale = text => buildInventory(text).find(r => r.method === 'POST' && r.path === '/pos/cash-sale');
+        expect(classify(sale(src)).valid).toBe(true);
+        expect(classify(sale(src.replaceAll(', tillAccess.sale', ''))).valid).toBe(false);
+    });
+
     test('barcode reads are gated by the requested outlet and its assigned rights', () => {
         const src = fs.readFileSync(ROUTES_FILE, 'utf8');
         const lookup = text => buildInventory(text).find(r => r.method === 'GET' && r.path === '/retail/products/lookup');
-        expect(lookup(src).permission).toEqual(['orders.view', 'retail.view', 'retail.manage']);
+        expect(lookup(src).permission).toEqual(['orders.view', 'orders.manage', 'retail.view', 'retail.manage']);
+        expect(classify(lookup(src.replaceAll('strictAssignments: true', 'strictAssignments: false'))).valid).toBe(false);
         expect(classify(lookup(src.replaceAll("'query:locationId'", "'business'"))).valid).toBe(false);
     });
 

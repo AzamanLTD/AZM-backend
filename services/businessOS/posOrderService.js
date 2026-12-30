@@ -454,7 +454,10 @@ const ticketAnswer = ({ id, ticketNumber, status }) => ({ id, ticketNumber, stat
 const receiptAnswer = ({ token, customerId }) => ({ url: require('../till/receipts').linkOf(token), kept: customerId !== null });
 
 class PosOrderService {
-    constructor(prisma) { this.prisma = prisma; }
+    constructor(prisma, checkBranch) {
+        this.prisma = prisma;
+        this.checkBranch = checkBranch;
+    }
 
     /**
      * Whether the till can record a sale right now, and in what. This is what
@@ -582,6 +585,7 @@ class PosOrderService {
                     // Cedi prices, read at transaction time. Throws — and so
                     // rolls back with nothing written — if any line has none.
                     const branchId = locationId || await this._onlyBranch(tx, businessProfileId);
+                    await this.checkBranch?.(tx, branchId, true);
                     const computed = await this._priceItems(tx, businessProfileId, normalizedItems, branchId);
                     const taxResult = await this._computeTax(tx, businessProfileId, computed.subtotal);
                     // A cedi sale settles to the pesewa. The subtotal is exact
@@ -809,6 +813,7 @@ class PosOrderService {
             orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
         });
         if (!existing) return null;
+        await this.checkBranch?.(client, existing.locationId);
         if (fingerprint && client.businessLedgerEntry?.findFirst) {
             // The sale's own row, never a reversal of it: a reversal shares the
             // source but carries no fingerprint, and reading it instead would

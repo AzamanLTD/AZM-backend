@@ -85,6 +85,38 @@ run('the till on the customer\'s phone (PostgreSQL)', () => {
         expect(await db.businessOrder.count({ where: { businessProfileId: shop.biz.id, items: { some: { productId: tee.id } } } })).toBe(0);
     });
 
+    test('a code basket, its updates and its receipt belong to the original outlet', async () => {
+        const { biz, places: [first, second] } = await world.shop({ pay: false, branches: 2 });
+        const clerk = await world.staff(biz, []);
+        const item = await world.product(biz, { name: 'Tea', price: '5.00', stockQty: 2 });
+        const employee = await db.businessEmployee.findUnique({
+            where: { businessProfileId_userId: { businessProfileId: biz.id, userId: clerk.id } },
+        });
+        const role = await db.businessRole.create({ data: {
+            businessProfileId: biz.id, key: unique(), label: 'Cashier', permissions: ['orders.manage'],
+        } });
+        const assign = locationId => db.employeeRoleAssignment.create({ data: {
+            businessProfileId: biz.id, employeeId: employee.id, roleId: role.id, locationId,
+        } });
+        const original = await assign(first.id);
+        const shown = (await code()).code;
+        expect((await connect(shown, clerk, { locationId: second.id })).status).toBe(403);
+        const { basket } = (await connect(shown, clerk, { locationId: first.id }).expect(200)).body;
+        await ring(basket, 1, [[item, 1]], clerk).expect(200);
+        await assign(second.id);
+        const sale = locationId => sell([[item, 1]], { locationId, liveBasketId: basket.id }, clerk);
+        const wrong = await sale(second.id);
+        expect(wrong.body.code).toBe('WRONG_BRANCH');
+        expect(await world.stock(item)).toBe(2);
+        const { order } = (await sale(first.id).expect(201)).body;
+        const receipt = () => world.call(clerk, 'get', '/business-os/pos/orders/' + order.id + '/receipt');
+        await receipt().expect(200);
+        await db.employeeRoleAssignment.delete({ where: { id: original.id } });
+        await receipt().expect(403);
+        await ring(basket, 2, [[item, 2]], clerk).expect(403);
+        expect(await world.stock(item)).toBe(1);
+    });
+
     test('what is taken off is said to be taken off, and comes back when it is rung up again', async () => {
         const basket = await joined();
         await ring(basket, 1, [[rice, 3], [tee, 1, { Size: 'M' }]]);
