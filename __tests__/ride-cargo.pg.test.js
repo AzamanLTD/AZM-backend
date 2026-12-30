@@ -71,6 +71,69 @@ run('parcels (PostgreSQL)', () => {
         expect((await w.get(other.owner, `/transit/cargo?waybill=${parcel.waybillNumber}`)).body.parcels).toEqual([]);
     });
 
+    test('intake, list and renewal never cache private waybills or codes', async () => {
+        const made = await add();
+        const { parcel } = made.body;
+        const list = await w.get(owner, '/transit/cargo');
+        const renewed = await w.post(owner, `/transit/cargo/${parcel.id}/code`, version(parcel));
+        expect(renewed.body.handoverCode).toMatch(/^\d{6}$/);
+        for (const answer of [made, list, renewed]) {
+            expect(answer.headers['cache-control']).toBe('private, no-store');
+        }
+        expect(JSON.stringify(list.body)).not.toMatch(/handoverSealed|handoverCode/);
+    });
+
+    test('a pricing change checks the operator and the exact reviewed version under the parcel lock', async () => {
+        const { parcel } = (await add()).body;
+        const path = `/transit/cargo/${parcel.id}`;
+        const manager = await w.staff(biz, ['transit.cargo.manage']);
+        const inUse = (await set(parcel.id, 'LOADED')).body.parcel;
+        expect(await code(await w.patch(manager, path, { ...version(parcel), priceGhs: '30' })))
+            .toEqual([409, 'PARCEL_CHANGED']);
+        expect((await w.patch(other.owner, path, { ...version(inUse), priceGhs: '40' })).status).toBe(404);
+        expect((await w.patch(manager, path, { expectedTripId: inUse.transitTripId, priceGhs: '30' })).status).toBe(400);
+        const changed = await w.patch(manager, path, { ...version(inUse), priceGhs: '29.50' });
+        expect(changed.body.parcel).toMatchObject({ id: parcel.id, priceGhs: '29.50', status: 'LOADED' });
+    });
+
+    test('competing price changes cannot overwrite a newer desk decision', async () => {
+        const { parcel } = (await add()).body;
+        const path = `/transit/cargo/${parcel.id}`;
+        const manager = await w.staff(biz, ['transit.cargo.manage']);
+        const results = await Promise.all([
+            w.patch(owner, path, { ...version(parcel), priceGhs: '24.50' }),
+            w.patch(manager, path, { ...version(parcel), priceGhs: '26.50' }),
+        ]);
+        expect(results.map(r => r.status).sort()).toEqual([200, 409]);
+        const saved = results.find(r => r.status === 200).body.parcel;
+        expect(results.find(r => r.status === 409).body.code).toBe('PARCEL_CHANGED');
+        expect(+new Date(saved.updatedAt)).toBeGreaterThan(+new Date(parcel.updatedAt));
+        expect((await w.get(owner, path)).body.parcel).toMatchObject({
+            priceGhs: saved.priceGhs, updatedAt: saved.updatedAt,
+        });
+        expect(await w.db.cargoParcelEvent.count({ where: { parcelId: parcel.id, step: 'PRICE_CHANGED' } })).toBe(1);
+    });
+
+    test.each(['DELIVERED', 'RETURNED'])('a %s legacy record can receive exactly one missing price, including zero', async status => {
+        const { id } = await inTransit();
+        const path = `/transit/cargo/${id}`;
+        const closed = (await set(id, status, { reason: 'Collected by sender' })).body.parcel;
+        expect(closed.status).toBe(status);
+        expect(await code(await w.patch(owner, path, { priceGhs: '15' }))).toEqual([409, 'PARCEL_PRICE_CLOSED']);
+        await w.db.cargoParcel.update({ where: { id }, data: { priceGhs: null } });
+        const legacy = (await w.get(owner, path)).body.parcel;
+        const free = (await w.patch(owner, path, { ...version(legacy), priceGhs: '0' })).body.parcel;
+        expect(free).toMatchObject({ priceGhs: '0.00', status });
+        const replay = await w.patch(owner, path, { ...version(free), priceGhs: '0.00' });
+        expect(replay.body.parcel.updatedAt).toBe(free.updatedAt);
+        expect(await code(await w.patch(owner, path, { ...version(free), priceGhs: '15' }))).toEqual([409, 'PARCEL_PRICE_CLOSED']);
+        const record = (await w.get(owner, path)).body;
+        expect(record.history.filter(h => h.step.startsWith('PRICE_'))).toMatchObject([
+            { step: 'PRICE_RECORDED', status, note: 'GHS 0.00', tripId: trip.id, by: owner.username },
+        ]);
+        if (status === 'DELIVERED') expect(record.parcel.handoverReview.method).toBe('WITHOUT_CODE');
+    });
+
     test('steps go in order, each with one row, and a repeat changes nothing', async () => {
         const { parcel } = (await add()).body;
         const skipped = await set(parcel.id, 'IN_TRANSIT');
@@ -233,6 +296,30 @@ run('parcels (PostgreSQL)', () => {
         const mine = (await w.get(receiver, `/api/marketplace/transit/parcels/${parcel.id}`)).body.parcel;
         expect(mine).toMatchObject({ status: 'PENDING', handoverCode, trip: { id: next.id } });
         expect(mine.steps.at(-1)).toEqual({ step: 'TRANSFER', text: expect.any(String), at: expect.any(String) });
+    });
+
+    test('a desk price change is private to cargo managers and does not hide the original transfer receipt', async () => {
+        const { transfer, parcel, receiver } = await connection();
+        const viewer = await w.staff(biz, ['transit.cargo.view']);
+        const manager = await w.staff(biz, ['transit.cargo.manage', 'transit.cargo.view']);
+        const moved = (await transfer()).body.parcel;
+        const path = `/transit/cargo/${parcel.id}`;
+        w.notices.length = 0;
+        const changed = await w.patch(manager, path, { ...version(moved), priceGhs: '31.50' });
+        expect(changed.body.parcel.priceGhs).toBe('31.50');
+        const managerRecord = (await w.get(manager, path)).body;
+        expect(managerRecord.history.at(-1)).toMatchObject({
+            step: 'PRICE_CHANGED', by: manager.username, tripId: moved.transitTripId,
+            note: 'GHS 25.00 to GHS 31.50', at: changed.body.parcel.updatedAt,
+        });
+        const view = (await w.get(viewer, path)).body;
+        expect(view.history.at(-1).step).toBe('TRANSFER');
+        expect(JSON.stringify(view.history)).not.toMatch(/PRICE_|GHS/);
+        const mine = (await w.get(receiver, `/api/marketplace/transit/parcels/${parcel.id}`)).body.parcel;
+        expect(mine.steps.at(-1).step).toBe('TRANSFER');
+        expect(JSON.stringify(mine)).not.toMatch(/PRICE_|priceGhs|GHS 31/);
+        expect((await transfer()).body.changed).toBe(false);
+        expect(w.notices).toHaveLength(0);
     });
 
     test.each(['first transfer', 'lost receipt'])(
@@ -422,6 +509,40 @@ run('parcels (PostgreSQL)', () => {
         await add({ receiverPhone: number });
         expect(w.toldTo(claimed)).toEqual([]);
         expect((await w.get(claimed, '/api/marketplace/transit/parcels')).body.parcels).toEqual([]);
+    });
+
+    test('a contact note or two verified matches never grants a collection code', async () => {
+        const number = phone();
+        const first = await account(number);
+        const note = await add({ receiverPhone: 'Ask ' + number });
+        expect(note.status).toBe(200);
+        const second = await account(number);
+        const duplicate = await add({ receiverPhone: number });
+        expect(duplicate.status).toBe(200);
+        for (const person of [first, second]) {
+            expect(w.toldTo(person)).toEqual([]);
+            expect((await w.get(person, '/api/marketplace/transit/parcels')).body.parcels).toEqual([]);
+        }
+    });
+
+    test('verification withdrawn just before intake does not bind the old receiver', async () => {
+        const cargo = require('../services/businessOS/cargoService');
+        const receiverPhone = phone();
+        const original = await account(receiverPhone);
+        const db = {
+            transitTrip: w.db.transitTrip, user: w.db.user,
+            async $transaction(work) {
+                await w.db.user.update({ where: { id: original.id }, data: { phoneVerified: false } });
+                return w.db.$transaction(work);
+            },
+        };
+        const { parcel } = await cargo.addParcel(db, {
+            businessProfileId: biz.id, actor: owner,
+            body: { transitTripId: trip.id, senderName: 'Efua', receiverName: 'Kojo', receiverPhone,
+                description: 'Books', weightKg: 2, priceGhs: '25' },
+        });
+        expect(parcel.receiverUserId).toBeNull();
+        expect((await w.get(original, '/api/marketplace/transit/parcels/' + parcel.id)).status).toBe(404);
     });
 
     test('the present portal page keeps working: add, step by step, and the photo of the handover', async () => {

@@ -5,6 +5,7 @@
 const { OPEN_STATUSES, canRequestParcel: open } = require('../transitSearchService');
 const { normalizeE164, hashPhone } = require('../identity/phoneHash');
 const { tellBusiness, tellPerson } = require('../tellBusiness');
+const { holdDeskAccess } = require('./cargoAccess');
 const fail = (statusCode, code, message) => { throw Object.assign(new Error(message), { statusCode, code }); };
 const invalid = () => fail(400, 'INVALID_PARCEL_REQUEST', 'Check the parcel details and recipient phone.');
 const closed = () => fail(409, 'PARCEL_REQUEST_CLOSED', 'This request is no longer open. Refresh the list.');
@@ -27,8 +28,11 @@ function view(row) {
         origin, destination, departureAt, ...(row.declinedAt && { declineReason: row.declineReason }),
         status: row.declinedAt ? 'DECLINED' : row.acceptedAt ? 'ACCEPTED' : row.cancelledAt ? 'CANCELLED' : open(transitTrip) ? 'REQUESTED' : 'EXPIRED' };
 }
+function holdTrip(tx, id) {
+    return tx.$queryRawUnsafe('SELECT "id" FROM "TransitTrip" WHERE "id" = $1 FOR UPDATE', id);
+}
 async function lockTrip(tx, id) {
-    await tx.$queryRawUnsafe('SELECT "id" FROM "TransitTrip" WHERE "id" = $1 FOR UPDATE', id);
+    await holdTrip(tx, id);
     return tx.transitTrip.findUnique({ where: { id }, select: tripFields });
 }
 // Send only after commit. Retries return the original record without a second
@@ -117,8 +121,9 @@ async function waiting(db, businessProfileId, tripId, cursor) {
 }
 // Decisions are final. A retry can acknowledge the same decision without
 // broadcasting it twice or overwriting the original member of staff.
-async function decline(db, { businessProfileId, actorId, id, reason, app }) {
-    if (!businessProfileId || !actorId) fail(403, 'BUSINESS_REQUIRED', 'Select a business.');
+async function decline(db, input) {
+    const { businessProfileId, actor, id, reason, app } = input;
+    if (!businessProfileId || !actor?.id) fail(403, 'BUSINESS_REQUIRED', 'Select a business.');
     if (!['SIZE', 'WEIGHT', 'CONTENTS', 'CAPACITY', 'OTHER'].includes(reason)) {
         fail(400, 'INVALID_DECLINE_REASON', 'Choose why the parcel cannot travel.');
     }
@@ -127,11 +132,12 @@ async function decline(db, { businessProfileId, actorId, id, reason, app }) {
         const prior = await tx.parcelRequest.findFirst({ where: scope, select: { transitTripId: true } });
         if (!prior) fail(404, 'REQUEST_NOT_FOUND', 'Parcel request unavailable.');
         const trip = await lockTrip(tx, prior.transitTripId);
+        await holdDeskAccess(tx, input);
         const row = await tx.parcelRequest.findFirst({ where: scope, include });
         if (!row || !trip || row.transitTripId !== prior.transitTripId) closed();
         if (row.declinedAt && row.declineReason === reason) return { row, changed: false };
         if (row.acceptedAt || row.cancelledAt || row.declinedAt || !open(trip)) closed();
-        const data = { declinedAt: new Date(), declineReason: reason, declinedById: actorId };
+        const data = { declinedAt: new Date(), declineReason: reason, declinedById: actor.id };
         const result = await tx.parcelRequest.updateMany({
             where: { id, transitTripId: row.transitTripId, acceptedAt: null, cancelledAt: null, declinedAt: null }, data,
         });
@@ -154,7 +160,13 @@ async function decline(db, { businessProfileId, actorId, id, reason, app }) {
 
 async function cancel(db, userId, id, app) {
     const result = await db.$transaction(async tx => {
+        // A second tap must see the first withdrawal. Read under the same
+        // departure lock as acceptance and decline before deciding.
+        const prior = await ownedRequest(tx, userId, id);
+        if (prior.cancelledAt) return { row: prior, changed: false };
+        await holdTrip(tx, prior.transitTripId);
         const row = await ownedRequest(tx, userId, id);
+        if (row.transitTripId !== prior.transitTripId) closed();
         if (row.cancelledAt) return { row, changed: false };
         if (row.declinedAt || row.acceptedAt || !open(row.transitTrip)) closed();
         const cancelledAt = new Date();

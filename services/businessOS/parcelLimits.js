@@ -1,5 +1,7 @@
 'use strict';
 
+const { holdDeskAccess } = require('./cargoAccess');
+
 const sizes = ['SMALL', 'MEDIUM', 'LARGE'];
 const fail = (statusCode, code, message) => { throw Object.assign(new Error(message), { statusCode, code }); };
 function validate(value) {
@@ -28,13 +30,14 @@ async function profile(tx, id, write) {
     return rows[0];
 }
 
-async function settings(db, id, body) {
+async function settings(db, id, body, { actor, context } = {}) {
     const update = body !== undefined;
     const limits = update && validate(body);
     return db.$transaction(async tx => {
         const { businessMeta, category } = await profile(tx, id, update);
         if (category !== 'LOGISTICS') fail(403, 'OPERATOR_REQUIRED', 'Choose a Ride operator.');
         if (!update) return read(businessMeta);
+        await holdDeskAccess(tx, { businessProfileId: id, actor, context });
         await tx.businessProfile.update({ where: { id }, data: {
             businessMeta: { ...businessMeta, parcelLimits: limits },
         } });

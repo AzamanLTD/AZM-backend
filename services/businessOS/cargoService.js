@@ -26,7 +26,8 @@ const { seal, read } = require('../externalPaymentStore');
 const { parseCediAmount, isSent } = require('../cediAmount');
 const { tellPerson } = require('../tellBusiness');
 const { NOT_LEFT, TRIP_OVER, refusal, saidTime } = require('./rideTrips');
-const { normalizePermissions } = require('../../config/permissionTemplates');
+const { holdDeskAccess } = require('./cargoAccess');
+const { OPEN_STATUSES } = require('../transitSearchService');
 
 const NEXT = Object.freeze({
     PENDING: ['LOADED', 'RETURNED', 'LOST'],
@@ -37,6 +38,9 @@ const NEXT = Object.freeze({
     RETURNED: [],
 });
 const CLOSED = ['DELIVERED', 'RETURNED'];
+// Pricing is a desk decision. It never advances the parcel or becomes the
+// last custody step for a retry, a customer or the receiving station.
+const custodyEvents = { step: { notIn: ['PRICE_RECORDED', 'PRICE_CHANGED'] } };
 // The service writes these exact notes on delivery. Customer history can
 // describe the method without publishing an operator note or the proof URL.
 const HANDOVER_NOTES = Object.freeze({
@@ -91,28 +95,6 @@ async function held(tx, { businessProfileId, parcelId }) {
 
 const changedParcel = () => refusal(409, 'PARCEL_CHANGED', 'The waybill has changed. Open the parcel again before continuing.');
 
-// The route authenticated the caller, but waiting for the parcel can outlast
-// their shift or permission. Hold the current authority through the write.
-async function holdDeskAccess(tx, { businessProfileId, actor, context }) {
-    const denied = () => refusal(403, 'CARGO_ACCESS_CHANGED', 'Your cargo access has changed. Reopen your workplace.');
-    if (!actor?.id || (context && context.businessProfileId !== businessProfileId)) throw denied();
-    const [business] = await tx.$queryRaw`
-        SELECT "userId", "isTesting", "isSuspended" FROM "BusinessProfile" WHERE id = ${businessProfileId} FOR SHARE`;
-    if (!business || business.isSuspended) throw denied();
-    if (context?.isAdminImpersonation) {
-        const { authorizeAdminImpersonation } = require('../../middleware/requirePermission');
-        const decision = await authorizeAdminImpersonation(tx, actor, 'PATCH', { isTestingBusiness: business.isTesting });
-        if (actor.role !== 'ADMIN' || !decision.ok) throw denied();
-    } else if (business.userId !== actor.id) {
-        if (context?.isBusinessOwner) throw denied();
-        const [employee] = await tx.$queryRaw`
-            SELECT permissions FROM "BusinessEmployee" WHERE "businessProfileId" = ${businessProfileId}
-            AND "userId" = ${actor.id} AND status = 'ACTIVE' FOR SHARE`;
-        const permissions = normalizePermissions(employee?.permissions || []);
-        if (!permissions.includes('*') && !permissions.includes('transit.cargo.manage')) throw denied();
-    }
-}
-
 async function heldForDesk(tx, input) {
     const parcel = await held(tx, input);
     await holdDeskAccess(tx, input);
@@ -142,12 +124,24 @@ async function deliveryReplay(tx, parcel, actor, method) {
     return { parcel, changed: false };
 }
 
-async function accountOf(db, phone) {
-    const phoneHash = phone ? hashPhone(phone) : null;
-    if (!phoneHash) return null;
-    const people = await db.user.findMany({ where: { phoneHash, phoneVerified: true, isDeleted: false }, select: { id: true }, take: 2 });
-    // Two accounts on one number: nobody can say whose parcel it is.
-    return people.length === 1 ? people[0].id : null;
+// Only a complete phone number can grant access to a waybill. In particular,
+// do not let general contact discovery strip letters out of a desk note.
+const contactHash = phone => phone && /^\+?[0-9 ().-]{9,30}$/.test(phone) ? hashPhone(phone) : null;
+
+async function holdContacts(tx, senderPhone, receiverPhone) {
+    const sender = contactHash(senderPhone);
+    const receiver = contactHash(receiverPhone);
+    // Follow the request flow's user-before-trip lock order. A concurrent
+    // change of verified number cannot strand a code on the former account.
+    const people = await tx.$queryRaw`
+        SELECT id, "phoneHash" FROM "User"
+        WHERE "phoneHash" IN (${sender}, ${receiver}) AND "phoneVerified" AND NOT "isDeleted"
+        ORDER BY id FOR SHARE`;
+    const account = hash => {
+        const matches = people.filter(p => p.phoneHash === hash);
+        return matches.length === 1 ? matches[0].id : null;
+    };
+    return { senderUserId: account(sender), receiverUserId: account(receiver) };
 }
 
 const text = (value, what, limit, required) => {
@@ -161,23 +155,21 @@ const cediPrice = (value) => {
 };
 
 /** Takes a parcel in. Returns { parcel, handoverCode }: the code is shown this once. */
-async function addParcel(prisma, { businessProfileId, body, actor }) {
+async function addParcel(prisma, input) {
+    const { businessProfileId, body, actor } = input;
     // Cedi first: priceUsdc is the figure of older pages, stored only when it
     // is sent and never converted.
     const priceGhs = isSent(body.priceGhs) ? cediPrice(body.priceGhs) : null;
     const priceUsdc = isSent(body.priceUsdc) ? parseFloat(body.priceUsdc) : null;
     if (priceUsdc !== null && !Number.isFinite(priceUsdc)) throw refusal(400, 'PRICE_INVALID', 'priceUsdc must be a number');
     if (priceGhs === null && priceUsdc === null) throw refusal(400, 'CEDI_AMOUNT_INVALID', 'The parcel price is required, in cedis.');
-    const trip = await prisma.transitTrip.findFirst({ where: { id: String(body.transitTripId || ''), businessProfileId }, select: { id: true, status: true } });
-    if (!trip) throw refusal(404, 'TRIP_NOT_FOUND', 'Trip not found');
-    if (hasLeft(trip)) throw refusal(409, 'TRIP_CLOSED', 'This trip has left or was cancelled. Choose another one.');
     const weightKg = Number(body.weightKg);
     if (!Number.isFinite(weightKg) || weightKg <= 0 || weightKg > 5000) throw refusal(400, 'WEIGHT_INVALID', 'Type the weight in kilos.');
     const senderPhone = text(body.senderPhone, 'the sender\'s phone', 30, false);
     const receiverPhone = text(body.receiverPhone, 'the receiver\'s phone', 30, true);
     const code = newCode();
-    const data = {
-        transitTripId: trip.id, businessProfileId,
+    const intake = {
+        transitTripId: String(body.transitTripId || ''), businessProfileId,
         senderName: text(body.senderName, 'the sender\'s name', 120, true), senderPhone,
         receiverName: text(body.receiverName, 'the receiver\'s name', 120, true), receiverPhone,
         receiverAddress: text(body.receiverAddress, 'the address', 300, false),
@@ -186,12 +178,21 @@ async function addParcel(prisma, { businessProfileId, body, actor }) {
         weightKg, priceUsdc, priceGhs,
         fragile: body.fragile === true || body.fragile === 'true',
         handoverSealed: seal({ code }),
-        senderUserId: await accountOf(prisma, senderPhone),
-        receiverUserId: await accountOf(prisma, receiverPhone),
     };
     for (let tries = 0; ; tries += 1) {
         try {
             const parcel = await prisma.$transaction(async (tx) => {
+                const contacts = await holdContacts(tx, senderPhone, receiverPhone);
+                const data = { ...intake, ...contacts };
+                // Serialize every intake with departure, including counter
+                // walk-ins which have no request to claim. The desk may
+                // have lost its permission while waiting for the trip.
+                const [trip] = await tx.$queryRaw`
+                    SELECT "status"::text FROM "TransitTrip"
+                    WHERE id = ${data.transitTripId} AND "businessProfileId" = ${businessProfileId} FOR UPDATE`;
+                if (!trip) throw refusal(404, 'TRIP_NOT_FOUND', 'Trip not found');
+                if (!OPEN_STATUSES.includes(trip.status)) throw refusal(409, 'TRIP_CLOSED', 'This trip is no longer open. Choose another one.');
+                await holdDeskAccess(tx, input);
                 if (body.parcelRequestId === undefined) {
                     await require('./parcelLimits').enforce(tx, businessProfileId, { ...data, size: body.size });
                 }
@@ -245,7 +246,7 @@ async function setStatus(prisma, input) {
         if (parcel.status === status) {
             if (status === 'DELIVERED') return deliveryReplay(tx, parcel, actor, 'WITHOUT_CODE');
             if (body.expectedUpdatedAt !== undefined && +new Date(body.expectedUpdatedAt) !== +parcel.updatedAt) {
-                const last = await tx.cargoParcelEvent.findFirst({ where: { parcelId: parcel.id }, orderBy: { at: 'desc' } });
+                const last = await tx.cargoParcelEvent.findFirst({ where: { parcelId: parcel.id, ...custodyEvents }, orderBy: { at: 'desc' } });
                 const stepName = status === 'PENDING' ? 'UNLOADED' : status;
                 if (last?.step !== stepName || last.actorId !== actor.id || last.tripId !== parcel.transitTripId ||
                     (['RETURNED', 'LOST'].includes(status) && last.note !== reasonOf(reason))) throw changedParcel();
@@ -363,7 +364,7 @@ async function transferParcel(prisma, input) {
         if (arrival?.id !== arrivalId || terminal(to.origin) !== terminal(origin) ||
             terminal(to.destination) !== terminal(destination) || +to.departureAt !== Date.parse(departureAt)) throw stale();
         if (parcel.transitTripId === to.id && parcel.status === 'PENDING') {
-            const last = await tx.cargoParcelEvent.findFirst({ where: { parcelId: parcel.id }, orderBy: { at: 'desc' } });
+            const last = await tx.cargoParcelEvent.findFirst({ where: { parcelId: parcel.id, ...custodyEvents }, orderBy: { at: 'desc' } });
             if (last?.step === 'TRANSFER' && last.tripId === to.id && last.at >= arrival.at) return { parcel, changed: false };
         }
         if (parcel.transitTripId !== from.id || !atStation(parcel, from, arrival)) throw stale();
@@ -561,7 +562,7 @@ const ownView = (row, userId, detail = false) => {
         createdAt: row.createdAt,
     };
 };
-const OWN = { transitTrip: TRIP, events: { orderBy: { at: 'asc' } }, businessProfile: { select: { id: true, businessName: true, logoUrl: true } } };
+const OWN = { transitTrip: TRIP, events: { where: custodyEvents, orderBy: { at: 'asc' } }, businessProfile: { select: { id: true, businessName: true, logoUrl: true } } };
 const mine = (userId) => ({ OR: [{ receiverUserId: userId }, { senderUserId: userId }] });
 
 const boundary = require('./parcelBoundary');
@@ -644,9 +645,11 @@ async function reviewHandover(prisma, input) {
     });
 }
 
-async function openParcel(db, { businessProfileId, parcelId, actor }) {
+async function openParcel(db, { businessProfileId, parcelId, actor, priceHistory = false }) {
     const row = await db.cargoParcel.findFirst({
-        where: { id: String(parcelId), businessProfileId }, include: { transitTrip: TRIP, events: { orderBy: { at: 'asc' } } },
+        where: { id: String(parcelId), businessProfileId }, include: {
+            transitTrip: TRIP, events: { where: priceHistory ? {} : custodyEvents, orderBy: { at: 'asc' } },
+        },
     });
     if (!row) throw missing();
     const parcel = parcelView(row);
@@ -657,11 +660,26 @@ async function openParcel(db, { businessProfileId, parcelId, actor }) {
     return { parcel, history: row.events.map(eventView) };
 }
 
-async function setPrice(db, { businessProfileId, parcelId, priceGhs }) {
+async function setPrice(db, input) {
+    const { priceGhs } = input;
     if (!isSent(priceGhs)) throw refusal(400, 'CEDI_AMOUNT_INVALID', 'priceGhs is required.');
-    const { count } = await db.cargoParcel.updateMany({ where: { id: String(parcelId), businessProfileId }, data: { priceGhs: cediPrice(priceGhs) } });
-    if (!count) throw missing();
-    return (await openParcel(db, { businessProfileId, parcelId })).parcel;
+    const amount = cediPrice(priceGhs);
+    return db.$transaction(async tx => {
+        const parcel = await heldForDesk(tx, input);
+        checkReview(parcel, input.body || {});
+        const previous = parcel.priceGhs;
+        if (previous != null && previous.eq(amount)) return (await openParcel(tx, input)).parcel;
+        if (previous != null && CLOSED.includes(parcel.status)) {
+            throw refusal(409, 'PARCEL_PRICE_CLOSED', 'The recorded price of a delivered or returned parcel cannot change.');
+        }
+        const at = new Date(Math.max(Date.now(), +parcel.updatedAt + 1));
+        await tx.cargoParcel.update({ where: { id: parcel.id }, data: { priceGhs: amount, updatedAt: at } });
+        await note(tx, parcel, {
+            step: previous == null ? 'PRICE_RECORDED' : 'PRICE_CHANGED', actor: input.actor, at,
+            text: previous == null ? `GHS ${amount.toFixed(2)}` : `GHS ${previous.toFixed(2)} to GHS ${amount.toFixed(2)}`,
+        });
+        return (await openParcel(tx, input)).parcel;
+    });
 }
 
 module.exports = {
