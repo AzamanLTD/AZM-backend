@@ -28,7 +28,7 @@ Then run these six steps in order.
 | 3. Count again, sell two | Portal | `$env:SHOP_STEP = 'count'; node node_modules/vitest/vitest.mjs run src/test/shop-loopback.test.js` | 4 |
 | 4. Correct it, sell out | App | `flutter test --no-pub --dart-define=SHOP_LAB=true --dart-define=SHOP_STEP=correct test/work/shop_loopback_test.dart` | 0 |
 | 5. Receive a delivery | Portal | `$env:SHOP_STEP = 'deliver'; node node_modules/vitest/vitest.mjs run src/test/shop-loopback.test.js` | 12 |
-| 6. See it back on sale | App | `flutter test --no-pub --dart-define=SHOP_LAB=true --dart-define=SHOP_STEP=restocked test/work/shop_loopback_test.dart` | 12 |
+| 6. Sell one from the new delivery and retry the receipt | App | `flutter test --no-pub --dart-define=SHOP_LAB=true --dart-define=SHOP_STEP=restocked test/work/shop_loopback_test.dart` | 11 |
 
 The steps run once per server. To repeat them, stop the fixture with Ctrl+C and start it again. It also exits after twenty minutes. Close the test terminals to clear their environment settings.
 

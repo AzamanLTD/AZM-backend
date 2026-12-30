@@ -117,6 +117,27 @@ describe('scope and paging', () => {
         expect(db.calls.map((c) => c.model)).toEqual(['purchaseOrder']);
     });
 
+    test('receipt filters, counts and pages use the same physical arrivals', async () => {
+        const db = shop();
+        await list(db, { type: 'RECEIPT', productId: 'p1' });
+        const { where, select } = db.calls[0].args;
+        const filter = where.AND[0].items.some;
+        expect(filter).toMatchObject({ productId: 'p1', OR: [{ receivedQty: { gt: 0 } },
+            { receivedQty: 0, purchaseOrder: { is: { items: { none: { receivedQty: { gt: 0 } } } } } }] });
+        expect(select.items.where).toEqual(filter);
+        expect(select._count.select.items.where).toEqual(filter);
+        expect(select.items.take).toBe(50);
+    });
+
+    test('rejects invalid receipt continuation offsets before querying', async () => {
+        for (const suffix of ['-50', '2', '2500000000', '50|extra']) {
+            const db = shop();
+            const cursor = Buffer.from(`1672531200000|3|po|${suffix}`).toString('base64url');
+            await expect(list(db, { cursor })).rejects.toMatchObject({ statusCode: 400 });
+            expect(db.calls).toHaveLength(0);
+        }
+    });
+
     test('a page ends with a cursor that starts the next one after it', async () => {
         const db = shop({ sales: [order('b', 2), order('a', 1)] });
         const one = await list(db, { limit: 1 });
