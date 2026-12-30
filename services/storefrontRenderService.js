@@ -113,6 +113,14 @@ function withBrandAccent(tokenSet, brandAccentColor) {
 async function renderStorefront(prisma, businessProfileId) {
   const cacheKey = getCacheKey(businessProfileId);
   const cached = await getCached(cacheKey);
+  // Another server version can fill the shared cache with a welcome that
+  // this version does not support. Apply the same public read rules on hits.
+  if (cached?.experience && Object.hasOwn(cached.experience, 'welcome')) {
+    return {
+      ...cached,
+      experience: experienceBlueprintService.normalizeExperienceBlueprint(cached.experience, cached.business?.category),
+    };
+  }
   if (cached) return cached;
 
   const layout = await prisma.businessStorefrontLayout.findUnique({
