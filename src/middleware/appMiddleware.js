@@ -28,11 +28,12 @@ const { replyErrorGuard } = require('./replyErrorGuard');
  * @returns {{ corsOrigins: string[] }} — the resolved CORS origins (needed by
  *   the Socket.IO server which reuses the same origin list).
  */
-function configureMiddleware(app, { IS_PRODUCTION }) {
+function configureMiddleware(app, { IS_PRODUCTION, authLimiter }) {
   // ── Request Tracing ──────────────────────────────────────────────────────
   // Assigns req.id / res.locals.requestId and the X-Request-Id response
   // header. Must precede morgan so the access log carries the id.
   app.use(require('../../middleware/requestId'));
+  app.use(require('../observability/recentRequests').observe);
 
   // ── Internal errors stay out of replies ──────────────────────────────────
   // Ahead of every route, in every environment, so no handler can send a
@@ -59,6 +60,9 @@ function configureMiddleware(app, { IS_PRODUCTION }) {
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('X-XSS-Protection', '0');
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    // The API serves data and files. Individual file routes may add a sandbox.
+    res.setHeader('Content-Security-Policy', "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'");
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
     res.setHeader('X-Download-Options', 'noopen');
     res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -114,12 +118,36 @@ function configureMiddleware(app, { IS_PRODUCTION }) {
   }
 
   // ── Body Parser with size limit (M-1 fix) + raw body for HMAC ────────────
+  // Count credential attempts even if decoding fails. The same limiter at
+  // the router counts once per request. Session restores stay in their tier.
+  if (authLimiter) {
+    const { AUTH_CREDENTIAL_ROUTES } = require('../routes/index');
+    for (const [method, path] of AUTH_CREDENTIAL_ROUTES) {
+      app[method]('/api/auth' + path, authLimiter);
+    }
+  }
   const reportJson = express.json({ limit: '2kb' });
   app.use((req, res, next) => isClientReport(req) ? reportJson(req, res, next) : next());
   app.use(express.json({
     limit: '2mb',
     verify: (req, res, buf) => { req.rawBody = buf.toString('utf8'); },
   }));
+  // A parser error can contain the submitted password or token in both its
+  // message and body. Answer here, before route handlers and error reporting.
+  app.use((err, req, res, next) => {
+    switch (err.type) {
+      case 'entity.parse.failed':
+        res.locals.invalidJson = true;
+        return res.status(400).json({ success: false, code: 'INVALID_JSON', message: 'The request body must be valid JSON.' });
+      case 'entity.too.large':
+        return res.status(413).json({ success: false, code: 'BODY_TOO_LARGE', message: 'The request body is too large.' });
+      case 'charset.unsupported':
+      case 'encoding.unsupported':
+        return res.status(415).json({ success: false, code: 'UNSUPPORTED_ENCODING', message: 'The request encoding is unsupported.' });
+      default:
+        return next(err);
+    }
+  });
 
   // ── Request Logging (non-production or LOG_REQUESTS=true) ────────────────
   if (!IS_PRODUCTION || process.env.LOG_REQUESTS === 'true') {

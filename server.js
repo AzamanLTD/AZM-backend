@@ -65,15 +65,14 @@ const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 const JWT_SECRET = process.env.JWT_SECRET;
 
 // ── Health/observability holders (D-05) ──────────────────────────────────────
-// Populated later as components come online; read by GET /health. Kept at
+// Populated later as components come online and read by admin diagnostics. Kept at
 // module scope so the health handler (defined before workers start) can close
 // over them and report live state per-request.
 const APP_VERSION = require('./package.json').version;
 // kind ('cron' workers etc.) -> 'running'. Filled in as each worker .start()s.
 const workerStatus = {};
-// 'not_configured' until B-07 wires the Socket.IO Redis adapter; then
-// 'connected' / 'disconnected' driven by the ioredis client events.
-let redisStatus = 'not_configured';
+// The health routes mount before Socket.IO attaches its two Redis clients.
+let readRedisStatus = () => 'not_configured';
 
 // ── Socket helpers (extracted to src/sockets/helpers.js) ─────────────────────
 const { createPushIfOffline, createEmitBalanceUpdate } = require('./src/sockets/helpers');
@@ -115,11 +114,11 @@ const server = http.createServer(app);
 // ══════════════════════════════════════════════════════════════════════════════
 
 const { configureMiddleware } = require('./src/middleware/appMiddleware');
-const { corsOrigins } = configureMiddleware(app, { IS_PRODUCTION });
+const { corsOrigins } = configureMiddleware(app, { IS_PRODUCTION, authLimiter });
 
 // ── Health Check + Admin Susu Release (extracted to src/routes/health.js) ──────
 const { mountHealthRoutes } = require('./src/routes/health');
-mountHealthRoutes(app, { prisma, workerStatus, redisStatusRef: () => redisStatus, APP_VERSION, IS_PRODUCTION });
+mountHealthRoutes(app, { prisma, workerStatus, redisStatusRef: () => readRedisStatus(), APP_VERSION });
 
 // ══════════════════════════════════════════════════════════════════════════════
 // 4. REAL-TIME ENGINE (Socket.IO)
@@ -147,22 +146,21 @@ if (process.env.REDIS_URL) {
         const { Redis } = require('ioredis');
         // Validate through the shared layer so an Upstash REST URL, a malformed
         // URL, or a plaintext-in-production URL cannot reach ioredis here.
-        const { normalizeRedisUrl } = require('./src/lib/redisConnection');
+        const { normalizeRedisUrl, adapterStatus } = require('./src/lib/redisConnection');
         const redisUrl = normalizeRedisUrl(process.env.REDIS_URL);
         const isTLS = redisUrl.startsWith('rediss://');
         const pubClient = new Redis(redisUrl, isTLS ? { tls: {} } : {});
         const subClient = pubClient.duplicate();
-        pubClient.on('connect', () => { redisStatus = 'connected'; });
-        pubClient.on('error', (e) => {
-            redisStatus = 'disconnected';
-            logger.error({ err: e }, 'Redis adapter error');
-        });
+        const logAdapterError = (err) => logger.error({ err }, 'Redis adapter error');
+        pubClient.on('error', logAdapterError);
+        subClient.on('error', logAdapterError);
         io.adapter(createAdapter(pubClient, subClient));
+        readRedisStatus = () => adapterStatus(pubClient, subClient);
         logger.info('Socket.IO Redis adapter enabled (multi-instance mode)');
     } catch (e) {
         // Don't take the whole server down over a missing optional dep or a
         // bad URL — fall back to the in-memory adapter (single-instance only).
-        redisStatus = 'disconnected';
+        readRedisStatus = () => 'disconnected';
         logger.error({ err: e }, 'Redis adapter init failed, using in-memory adapter');
     }
 } else {
@@ -273,8 +271,8 @@ app.set('emitBalanceUpdate', emitBalanceUpdate);
 // ── Storefront Stake + Stories cron (registered via scheduler) ────────────────
 const storefrontStakeWorker = require('./workers/storefrontStakeWorker');
 const { getScheduler } = require('./src/lib/bullScheduler');
-app.set('redisStatus', () => redisStatus);
-app.set('scheduler', getScheduler()); // surfaced in /health as `scheduler` (operating mode)
+app.set('redisStatus', readRedisStatus);
+app.set('scheduler', getScheduler()); // The admin diagnostics report the operating mode.
 (async () => {
     const scheduler = getScheduler();
     // Storefront stake: daily tier check + hourly unstake queue

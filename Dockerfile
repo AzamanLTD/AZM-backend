@@ -28,6 +28,9 @@ COPY package.json ./
 COPY . .
 USER node
 EXPOSE 10000
+# The local probe supplies the HTTPS proxy header on loopback only. Reject
+# redirects and require the liveness handler itself to answer with 200.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD curl -fsS "http://127.0.0.1:${PORT:-10000}/healthz" || exit 1
+  CMD status="$(curl --noproxy '*' -fsS --max-time 4 -o /dev/null -w '%{http_code}' \
+      -H 'X-Forwarded-Proto: https' "http://127.0.0.1:${PORT:-10000}/healthz")" && [ "$status" = 200 ]
 CMD ["node", "server.js"]

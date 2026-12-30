@@ -74,7 +74,11 @@ All external services (MTN MoMo, Tatum, Kotani Pay, Email, SMS, KYC) default to 
 | `POST` | `/api/auth/login` | Login, returns access + refresh tokens |
 | `POST` | `/api/auth/refresh` | Rotate refresh token |
 | `POST` | `/api/auth/logout` | Revoke refresh token |
-| `GET` | `/health` | System health (DB, Redis, workers, version gate) |
+| `GET` | `/health` | Service status (200 or 503) |
+| `GET` | `/healthz` | Process liveness |
+| `GET` | `/readyz` | Service readiness |
+| `GET` | `/app-version` | App update policy before sign-in |
+| `GET` | `/.well-known/security.txt` | Security contact and expiry |
 | `GET` | `/api/public/stats` | Public platform stats (no auth) |
 | `GET` | `/api/ads` | P2P marketplace ads |
 | `POST` | `/api/trades/initiate` | Initiate a trade |

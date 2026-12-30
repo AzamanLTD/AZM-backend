@@ -74,6 +74,9 @@ router.get('/stats', requireEffectivePermission('reports.view'), adminController
 // This one shows Azaman's own balances, so the servers' right is not enough.
 router.get('/system-health', requireEffectivePermission('reports.view'), adminController.getSystemHealth);
 const smsDelivery = require('../services/smsDelivery');
+const recentRequests = require('../src/observability/recentRequests');
+router.get('/system-health/requests', requireEffectivePermission('system.view'), recentRequests.getRequests);
+router.get('/system-health/requests/:id/address', requireEffectivePermission('system.view'), recentRequests.getAddress);
 router.get('/system-health/sms', requireEffectivePermission('system.view'), smsDelivery.recent);
 router.post('/system-health/sms/check', requireEffectivePermission('system.view'),
     require('../middleware/rateLimitMiddleware').strictLimiter, smsDelivery.check);

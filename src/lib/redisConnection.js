@@ -253,7 +253,13 @@ function createQueueClient({ env = process.env, overrides = {}, label = 'queue' 
     return client;
 }
 
-/** Redacted status for /health. Never returns the URL or the password. */
+// A TCP connection precedes authentication. Read both clients' current states
+// so a reconnect in either direction takes the adapter out of service.
+function adapterStatus(publisher, subscriber) {
+    return publisher.status === 'ready' && subscriber.status === 'ready' ? 'connected' : 'disconnected';
+}
+
+/** Redacted status for diagnostics. Never returns the URL or the password. */
 function status() {
     const profiles = {};
     for (const [name, client] of clients.entries()) {
@@ -276,6 +282,7 @@ async function disconnectAll() {
 }
 
 module.exports = {
+    adapterStatus,
     getRedis,
     ping,
     status,
