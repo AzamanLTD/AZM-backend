@@ -42,6 +42,7 @@ run('station amount requests (PostgreSQL)', () => {
     const queue = async (person = owner) => {
         const result = await w.get(person, '/fuel/requests');
         expect(result.status).toBe(200);
+        expect(result.headers['cache-control']).toBe('no-store');
         expect(result.body.success).toBe(true);
         return result.body.requests;
     };
@@ -173,18 +174,19 @@ run('station amount requests (PostgreSQL)', () => {
         expect(await queue()).toEqual([]);
     });
 
-    async function whileBlocked(request, action, change) {
+    async function whileBlocked(request, action, change, lockStation = false) {
         let pending;
         await w.db.$transaction(async tx => {
-            await tx.$queryRaw`SELECT id FROM "FuelRequest" WHERE id = ${request.id} FOR UPDATE`;
+            if (lockStation) await tx.$queryRaw`SELECT id FROM "BusinessLocation" WHERE id = ${request.id} FOR UPDATE`;
+            else await tx.$queryRaw`SELECT id FROM "FuelRequest" WHERE id = ${request.id} FOR UPDATE`;
             pending = Promise.resolve(action());
             // Wait for the actual competing statement, without relying on HTTP timing.
             const deadline = Date.now() + 6000;
             for (;;) {
                 const [state] = await tx.$queryRaw`
                     SELECT EXISTS (
-                        SELECT 1 FROM pg_stat_activity
-                        WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                        SELECT 1 FROM pg_locks
+                        WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
                     ) AS blocked`;
                 if (state.blocked) break;
                 if (Date.now() > deadline) throw new Error('The action did not contend for the request');
@@ -194,6 +196,18 @@ run('station amount requests (PostgreSQL)', () => {
         }, { timeout: 10000 });
         return pending;
     }
+
+    test('a stock report committed while the driver waits prevents a stale request and alert', async () => {
+        const response = await whileBlocked(north, () => ask(), async tx => {
+            await tx.fuelBoardEntry.update({
+                where: { locationId_grade: { locationId: north.id, grade: 'PETROL' } },
+                data: { isAvailable: false, saidAt: new Date() },
+            });
+        }, true);
+        expect(response).toMatchObject({ status: 409, body: { code: 'GRADE_FINISHED' } });
+        expect(await count()).toBe(0);
+        expect(notifyStaff).not.toHaveBeenCalled();
+    }, 15000);
 
     test.each(['expire', 'revoke'])('an attendant cannot confirm after a change during the wait (%s)', async change => {
         const { person, assignment } = await attendant(north);

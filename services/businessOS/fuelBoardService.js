@@ -10,7 +10,8 @@
 'use strict';
 
 const { refusal } = require('./rideTrips');
-const { logBusinessAudit } = require('../../utils/businessAudit');
+const { audit } = require('../../utils/audit');
+const { holdFuelAccess } = require('../access/fuelBoardAccess');
 
 const GRADES = Object.freeze([
     Object.freeze({ id: 'PETROL', label: 'Petrol', unit: 'litre' }),
@@ -45,7 +46,8 @@ const priceOf = (value) => {
 /** One line of a board, the same for drivers and for the station. */
 const lineOf = (row, now) => {
     const grade = GRADES.find((g) => g.id === row.grade);
-    const fresh = now.getTime() - new Date(row.saidAt).getTime() <= FRESH_HOURS * HOUR_MS;
+    const age = now.getTime() - new Date(row.saidAt).getTime();
+    const fresh = age >= 0 && age <= FRESH_HOURS * HOUR_MS;
     return {
         grade: grade.id,
         label: grade.label,
@@ -74,11 +76,41 @@ async function mustSellFuel(prisma, businessProfileId) {
     const business = await prisma.businessProfile.findUnique({ where: { id: businessProfileId }, select: { category: true } });
     if (!business || business.category !== 'FUEL') throw refusal(409, 'NOT_A_FUEL_BUSINESS', 'Only a fuel station has a fuel board.');
 }
-async function stationOf(prisma, businessProfileId, locationId) {
-    await mustSellFuel(prisma, businessProfileId);
-    const station = await prisma.businessLocation.findFirst({ where: { id: locationId, businessProfileId, isActive: true }, select: { id: true, label: true } });
-    if (!station) throw refusal(404, 'STATION_NOT_FOUND', 'That station was not found.');
-    return station;
+// Serialize a station edit with amount requests and acknowledgements. Include
+// the station itself so a grade that has not yet been listed is protected.
+// Bulk prices lock stations in a stable order and require business-wide rights.
+async function editBoard(prisma, input, allStations, write) {
+    const { businessProfileId, actor, context, ipAddress } = input;
+    const locationId = allStations ? null : input.locationId;
+    if (!allStations && !locationId) throw refusal(404, 'STATION_NOT_FOUND', 'That station was not found.');
+    return prisma.$transaction(async tx => {
+        // A bulk review covers the entire set, including stations which may
+        // be reactivated. Block new station inserts at the parent as well.
+        if (allStations) await tx.$queryRaw`SELECT id FROM "BusinessProfile" WHERE id = ${businessProfileId} FOR UPDATE`;
+        const [business] = await tx.$queryRaw`
+            SELECT "userId" AS "ownerId", category::text, "isTesting", "isSuspended"
+            FROM "BusinessProfile" WHERE id = ${businessProfileId} FOR SHARE`;
+        if (business?.category !== 'FUEL') throw refusal(409, 'NOT_A_FUEL_BUSINESS', 'Only a fuel station has a fuel board.');
+        const locked = await tx.$queryRaw`
+            SELECT id, label, "isActive" FROM "BusinessLocation"
+            WHERE "businessProfileId" = ${businessProfileId}
+            AND (${allStations} OR id = ${locationId}) ORDER BY id FOR UPDATE`;
+        const stations = locked.filter(station => station.isActive);
+        if (!allStations && !stations.length) throw refusal(404, 'STATION_NOT_FOUND', 'That station was not found.');
+        await tx.$queryRaw`
+            SELECT e.id FROM "FuelBoardEntry" e JOIN "BusinessLocation" l ON e."locationId" = l.id
+            WHERE l."businessProfileId" = ${businessProfileId} AND l."isActive"
+            AND (${allStations} OR l.id = ${locationId}) ORDER BY e.id FOR UPDATE OF e`;
+        const role = await holdFuelAccess(tx, { businessProfileId, locationId, actor, context, business });
+        const record = (action, details) => audit(tx, {
+            actorId: actor.id, actorName: actor.username, action, ipAddress,
+            targetType: allStations ? 'BUSINESS' : 'BUSINESS_LOCATION',
+            targetId: locationId ?? businessProfileId,
+            metadata: { ...details, ...(!allStations && { station: stations[0].label }),
+                businessProfileId, _bizAudit: true, role },
+        }, { throwOnError: true });
+        return write(tx, record, input.now ?? new Date(), stations);
+    });
 }
 
 const PERSON = { select: { displayName: true, username: true } };
@@ -112,50 +144,49 @@ const oneStation = async (prisma, businessProfileId, locationId, now) => (
  * There is some, or it is finished; and the price when it was given (null takes
  * it off). A price alone changes only the price: it says nothing about stock.
  */
-async function sayGrade(prisma, { businessProfileId, locationId, grade, body, actor, ipAddress, now = new Date() }) {
+async function sayGrade(prisma, input) {
+    const { businessProfileId, locationId, grade, body, actor } = input;
     const id = gradeOf(grade);
     const { isAvailable, priceGhs } = body || {};
     const priceOnly = isAvailable === undefined && priceGhs !== undefined;
     if (!priceOnly && typeof isAvailable !== 'boolean') throw refusal(400, 'AVAILABLE_REQUIRED', 'Say whether the station has it.');
-    const priced = priceGhs === undefined ? {}
-        : priceGhs === null ? { priceGhs: null, pricedAt: null, pricedById: null }
-            : { priceGhs: priceOf(priceGhs), pricedAt: now, pricedById: actor.id };
-    const station = await stationOf(prisma, businessProfileId, locationId);
-    if (priceOnly) {
-        const { count } = await prisma.fuelBoardEntry.updateMany({ where: { locationId, grade: id }, data: priced });
-        if (!count) throw refusal(400, 'AVAILABLE_REQUIRED', 'Say first whether the station has it.');
-    } else {
-        const said = { isAvailable, saidAt: now, saidById: actor.id, ...priced };
-        await prisma.fuelBoardEntry.upsert({
-            where: { locationId_grade: { locationId, grade: id } },
-            create: { locationId, grade: id, ...said },
-            update: said,
+    const price = priceGhs == null ? priceGhs : priceOf(priceGhs);
+    return editBoard(prisma, input, false, async (tx, record, now) => {
+        const priced = price === undefined ? {}
+            : price === null ? { priceGhs: null, pricedAt: null, pricedById: null }
+                : { priceGhs: price, pricedAt: now, pricedById: actor.id };
+        if (priceOnly) {
+            const { count } = await tx.fuelBoardEntry.updateMany({ where: { locationId, grade: id }, data: priced });
+            if (!count) throw refusal(400, 'AVAILABLE_REQUIRED', 'Say first whether the station has it.');
+        } else {
+            const said = { isAvailable, saidAt: now, saidById: actor.id, ...priced };
+            await tx.fuelBoardEntry.upsert({
+                where: { locationId_grade: { locationId, grade: id } },
+                create: { locationId, grade: id, ...said },
+                update: said,
+            });
+        }
+        await record('FUEL_BOARD_CHANGED', {
+            grade: id, ...(priceOnly ? {} : { isAvailable }), ...(price === undefined ? {} : { priceGhs: price }),
         });
-    }
-    await logBusinessAudit(prisma, {
-        businessProfileId, actorId: actor.id, actorName: actor.username, action: 'FUEL_BOARD_CHANGED',
-        targetType: 'BUSINESS_LOCATION', targetId: locationId, ipAddress,
-        metadata: { station: station.label, grade: id, ...(priceOnly ? {} : { isAvailable }), ...(priceGhs === undefined ? {} : { priceGhs: priced.priceGhs }) },
+        return { station: await oneStation(tx, businessProfileId, locationId, now) };
     });
-    return { station: await oneStation(prisma, businessProfileId, locationId, now) };
 }
 
 /** This station does not sell it any more: the line goes, it is not "finished". */
-async function dropGrade(prisma, { businessProfileId, locationId, grade, actor, ipAddress, now = new Date() }) {
+async function dropGrade(prisma, input) {
+    const { businessProfileId, locationId, grade } = input;
     const id = gradeOf(grade);
-    const station = await stationOf(prisma, businessProfileId, locationId);
-    const gone = await prisma.fuelBoardEntry.deleteMany({ where: { locationId, grade: id } });
-    if (gone.count) {
-        await logBusinessAudit(prisma, {
-            businessProfileId, actorId: actor.id, actorName: actor.username, action: 'FUEL_BOARD_GRADE_REMOVED',
-            targetType: 'BUSINESS_LOCATION', targetId: locationId, ipAddress, metadata: { station: station.label, grade: id },
-        });
-    }
-    return { station: await oneStation(prisma, businessProfileId, locationId, now) };
+    return editBoard(prisma, input, false, async (tx, record, now) => {
+        const gone = await tx.fuelBoardEntry.deleteMany({ where: { locationId, grade: id } });
+        if (gone.count) await record('FUEL_BOARD_GRADE_REMOVED', { grade: id });
+        return { station: await oneStation(tx, businessProfileId, locationId, now) };
+    });
 }
 
 /** "Everything is still right": the same board, with the time of now. */
-async function stillRight(prisma, { businessProfileId, locationId, body, actor, now = new Date() }) {
+async function stillRight(prisma, input) {
+    const { businessProfileId, locationId, body, actor } = input;
     const expected = body?.expectedBoard;
     const changed = () => refusal(409, 'BOARD_CHANGED', 'The board changed. Check the latest prices and availability before confirming.');
     // Older clients omit the snapshot. A supplied snapshot must cover each
@@ -172,8 +203,7 @@ async function stillRight(prisma, { businessProfileId, locationId, body, actor, 
         }
     }
     try {
-        return await prisma.$transaction(async tx => {
-            await stationOf(tx, businessProfileId, locationId);
+        return await editBoard(prisma, input, false, async (tx, record, now) => {
             if (expected !== undefined) {
                 const current = await tx.fuelBoardEntry.findMany({ where: { locationId },
                     select: { grade: true, isAvailable: true, priceGhs: true } });
@@ -186,8 +216,9 @@ async function stillRight(prisma, { businessProfileId, locationId, body, actor, 
             const said = await tx.fuelBoardEntry.updateMany({ where: { locationId }, data: { saidAt: now, saidById: actor.id } });
             if (!said.count) throw refusal(409, 'BOARD_EMPTY', 'Say first which fuel this station has.');
             await tx.fuelBoardEntry.updateMany({ where: { locationId, priceGhs: { not: null } }, data: { pricedAt: now, pricedById: actor.id } });
+            await record('FUEL_BOARD_CONFIRMED', { grades: said.count });
             return { station: await oneStation(tx, businessProfileId, locationId, now) };
-        }, { isolationLevel: 'Serializable' });
+        });
     } catch (error) {
         if (error.code === 'P2034') throw changed();
         throw error;
@@ -195,7 +226,8 @@ async function stillRight(prisma, { businessProfileId, locationId, body, actor, 
 }
 
 /** One new price at every station that sells it. Whether there is any stays as it was said. */
-async function priceEverywhere(prisma, { businessProfileId, grade, body, actor, ipAddress, now = new Date() }) {
+async function priceEverywhere(prisma, input) {
+    const { businessProfileId, grade, body, actor } = input;
     const id = gradeOf(grade);
     const priceGhs = priceOf((body || {}).priceGhs);
     const expected = body.expectedStationIds;
@@ -204,38 +236,29 @@ async function priceEverywhere(prisma, { businessProfileId, grade, body, actor, 
         || new Set(expected).size !== expected.length)) {
         throw refusal(400, 'STATION_SET_INVALID', 'Choose the stations again.');
     }
-    const where = { grade: id, location: { businessProfileId, isActive: true } };
-    const data = { priceGhs, pricedAt: now, pricedById: actor.id };
     const changed = () => refusal(409, 'STATION_SET_CHANGED', 'The stations changed. Reopen the board and check the stations before saving.');
-    const write = async (db) => {
-        await mustSellFuel(db, businessProfileId);
-        // Older clients request every current seller. New clients send the
-        // exact set shown when the editor opened, including out-of-stock rows.
-        if (expected === undefined) return db.fuelBoardEntry.updateMany({ where, data });
-        const rows = await db.fuelBoardEntry.findMany({ where, select: { locationId: true } });
-        const current = new Set(rows.map((row) => row.locationId));
-        if (current.size !== expected.length || expected.some((station) => !current.has(station))) throw changed();
-        const result = await db.fuelBoardEntry.updateMany({
-            where: { ...where, locationId: { in: expected } }, data,
-        });
-        if (result.count !== expected.length) throw changed();
-        return result;
-    };
-    let count;
     try {
-        const result = expected === undefined ? await write(prisma)
-            : await prisma.$transaction(write, { isolationLevel: 'Serializable' });
-        count = result.count;
+        return await editBoard(prisma, input, true, async (tx, record, now, stations) => {
+            const where = { grade: id, locationId: { in: stations.map(s => s.id) } };
+            // Legacy clients update the current sellers. Reviewed edits must
+            // still match every seller in the original set, including sold out.
+            if (expected !== undefined) {
+                const rows = await tx.fuelBoardEntry.findMany({ where, select: { locationId: true } });
+                const current = new Set(rows.map(row => row.locationId));
+                if (current.size !== expected.length || expected.some(station => !current.has(station))) throw changed();
+            }
+            const { count } = await tx.fuelBoardEntry.updateMany({
+                where, data: { priceGhs, pricedAt: now, pricedById: actor.id },
+            });
+            if (expected !== undefined && count !== expected.length) throw changed();
+            if (!count) throw refusal(409, 'NOBODY_SELLS_IT', 'None of your stations has said it sells this yet.');
+            await record('FUEL_PRICE_CHANGED_EVERYWHERE', { grade: id, priceGhs, stations: count });
+            return { changed: count, ...(await listStations(tx, { businessProfileId, now })) };
+        });
     } catch (err) {
         if (err.code === 'P2034') throw changed();
         throw err;
     }
-    if (!count) throw refusal(409, 'NOBODY_SELLS_IT', 'None of your stations has said it sells this yet.');
-    await logBusinessAudit(prisma, {
-        businessProfileId, actorId: actor.id, actorName: actor.username, action: 'FUEL_PRICE_CHANGED_EVERYWHERE',
-        targetType: 'BUSINESS', targetId: businessProfileId, ipAddress, metadata: { grade: id, priceGhs, stations: count },
-    });
-    return { changed: count, ...(await listStations(prisma, { businessProfileId, now })) };
 }
 
 module.exports = { gradeOf, GRADES, FRESH_HOURS, MAX_PRICE_GHS, publicBoards, listStations, sayGrade, dropGrade, stillRight, priceEverywhere };

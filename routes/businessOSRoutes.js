@@ -2022,16 +2022,14 @@ router.get('/feedback/by/:employeeId', requirePermission('feedback.view'), wrap(
 
 // ── TRANSIT: CARGO MANAGEMENT ─────────────────────────────────────────────────
 
-// DELETE /api/business-os/transit/cargo/:id — remove cargo parcel
-router.delete('/transit/cargo/:id', requirePermission('transit.cargo.manage'), wrap(async (req, res) => {
-    const prisma = getPrisma(req);
-    const bpId = await getBusinessProfileId(req);
-    const result = await prisma.cargoParcel.deleteMany({
-        where: { id: req.params.id, businessProfileId: bpId, status: 'PENDING' },
+// A pending parcel is already in custody, including after a station transfer.
+// Never cascade-delete its waybill history or orphan an accepted request.
+router.delete('/transit/cargo/:id', requirePermission('transit.cargo.manage'), (req, res) => {
+    res.status(410).json({
+        success: false, code: 'PARCEL_DELETE_RETIRED',
+        message: 'Waybills are kept. If you returned the parcel, record the return with a reason.',
     });
-    if (!result.count) return res.status(404).json({ success: false, message: 'Parcel not found or already loaded' });
-    res.json({ success: true });
-}));
+});
 
 // POST /api/business-os/transit/irops/reassign — vehicle breakdown reassignment
 router.post('/transit/irops/reassign', requirePermission('transit.trips.manage'), wrap(async (req, res) => {

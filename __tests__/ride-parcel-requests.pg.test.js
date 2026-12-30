@@ -59,6 +59,78 @@ run('Ride parcel requests through intake (PostgreSQL)', () => {
     const decline = (request, actor = owner, reason = 'SIZE') =>
         w.post(actor, desk + '/' + request.id + '/decline', { reason });
 
+    test.each(['DEPARTED', 'CANCELLED', 'UNKNOWN'])('a walk-in cannot board after the trip becomes %s during intake', async status => {
+        const cargo = require('../services/businessOS/cargoService');
+        const request = await submit();
+        // Finish the crew's competing write at the boundary between preparing
+        // the desk form and opening the waybill transaction, without a timer.
+        const db = {
+            transitTrip: w.db.transitTrip, user: w.db.user,
+            async $transaction(work) {
+                await w.db.transitTrip.update({ where: { id: trip.id }, data: { status } });
+                return w.db.$transaction(work);
+            },
+        };
+        await expect(cargo.addParcel(db, {
+            actor: owner, businessProfileId: biz.id, body: { ...request, priceGhs: '12.50' },
+        })).rejects.toMatchObject({ statusCode: 409, code: 'TRIP_CLOSED' });
+        expect(await w.db.cargoParcel.count({ where: { transitTripId: trip.id } })).toBe(0);
+        expect((await w.db.transitTrip.findUnique({ where: { id: trip.id } })).availableSeats).toBe(trip.availableSeats);
+    });
+
+    test('a closed staff shift cannot take custody, decline, edit a price or change parcel limits', async () => {
+        const cargo = require('../services/businessOS/cargoService');
+        const requests = require('../services/businessOS/parcelRequests');
+        const limits = require('../services/businessOS/parcelLimits');
+        const actor = await w.staff(biz, ['transit.cargo.manage']);
+        const input = { actor, businessProfileId: biz.id, context: { businessProfileId: biz.id, isEmployee: true } };
+        const request = await submit();
+        const form = { ...request, priceGhs: '12.50' };
+        const { parcel } = (await w.post(owner, '/transit/cargo', form)).body;
+        const current = await limits.settings(w.db, biz.id);
+        await w.db.businessEmployee.update({ where: { id: actor.employee.id }, data: { status: 'SUSPENDED' } });
+        const denial = { statusCode: 403, code: 'CARGO_ACCESS_CHANGED' };
+        await expect(cargo.addParcel(w.db, { ...input, body: form })).rejects.toMatchObject(denial);
+        await expect(cargo.addParcel(w.db, { ...input, body: { ...form, parcelRequestId: request.id } })).rejects.toMatchObject(denial);
+        await expect(requests.decline(w.db, { ...input, id: request.id, reason: 'CAPACITY' })).rejects.toMatchObject(denial);
+        await expect(cargo.setPrice(w.db, { ...input, parcelId: parcel.id, priceGhs: '30' })).rejects.toMatchObject(denial);
+        await expect(limits.settings(w.db, biz.id, { ...current, maxWeightKg: 1 }, input)).rejects.toMatchObject(denial);
+        expect(await limits.settings(w.db, biz.id)).toEqual(current);
+        expect((await w.get(owner, desk)).body.requests).toEqual([request]);
+        expect((await w.get(owner, '/transit/cargo')).body.parcels).toMatchObject([{ id: parcel.id, priceGhs: '12.50' }]);
+        expect((await intake(request)).body.success).toBe(true);
+    });
+
+    test('simultaneous withdrawals both return the saved cancellation and staff hear once', async () => {
+        const request = await submit();
+        w.notices.length = 0;
+        const path = mine + '/' + request.id;
+        const answers = await Promise.all([w.delete(sender, path), w.delete(sender, path)]);
+        for (const result of answers) {
+            expect(result.status).toBe(200);
+            expect(result.body.request).toEqual({ ...request, status: 'CANCELLED' });
+        }
+        expect(w.toldTo(owner)).toHaveLength(1);
+        expect((await w.get(owner, desk)).body.requests).toEqual([]);
+    });
+
+    test('a pending waybill stays linked to its request until and after a recorded return', async () => {
+        const request = await submit();
+        const { parcel } = (await intake(request)).body;
+        const path = '/transit/cargo/' + parcel.id;
+        const viewer = await w.staff(biz, ['transit.cargo.view']);
+        expect((await w.delete(viewer, path)).status).toBe(403);
+        const retired = await w.delete(owner, path);
+        expect(retired.status).toBe(410);
+        expect(retired.body).toMatchObject({ success: false, code: 'PARCEL_DELETE_RETIRED' });
+        expect((await w.delete(owner, '/transit/cargo/unknown')).body).toEqual(retired.body);
+        expect((await w.get(owner, path)).body.history.map(entry => entry.step)).toEqual(['CREATED']);
+        const result = await w.patch(owner, path + '/status', { status: 'RETURNED', reason: 'Sender collected at the desk' });
+        expect(result.body.parcel.status).toBe('RETURNED');
+        expect((await w.get(owner, path)).body.history.map(entry => entry.step)).toEqual(['CREATED', 'RETURNED']);
+        expect((await w.db.parcelRequest.findUnique({ where: { id: request.id } })).parcelId).toBe(parcel.id);
+    });
+
     test('only the sender can open the exact request with its current decision', async () => {
         const request = await submit();
         const path = mine + '/' + request.id;

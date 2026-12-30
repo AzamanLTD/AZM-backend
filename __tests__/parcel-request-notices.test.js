@@ -29,7 +29,10 @@ function fixture() {
             status: 'SCHEDULED', businessProfile: { category: 'LOGISTICS', isVerified: true }, vehicle: { isActive: true } },
     };
     const write = jest.fn().mockResolvedValue({ count: 1 });
-    const tx = { parcelRequest: { findFirst: async () => row, updateMany: write } };
+    const tx = {
+        $queryRawUnsafe: jest.fn().mockResolvedValue([{ id: row.transitTripId }]),
+        parcelRequest: { findFirst: jest.fn().mockResolvedValue(row), updateMany: write },
+    };
     const create = jest.fn().mockResolvedValue({ id: 'notice' });
     const db = {
         $transaction: async fn => fn(tx),
@@ -65,6 +68,11 @@ test('a rolled back cancellation never announces a change', async () => {
 test('failed push cannot undo or repeat a confirmed cancellation', async () => {
     const f = fixture();
     await expect(cancel(f.db, 2, 'request', f.app)).resolves.toMatchObject({ status: 'CANCELLED' });
+    expect(f.tx.$queryRawUnsafe).toHaveBeenCalledWith(expect.stringContaining('FOR UPDATE'), 'trip');
+    const [firstRead, secondRead] = f.tx.parcelRequest.findFirst.mock.invocationCallOrder;
+    expect(firstRead).toBeLessThan(f.tx.$queryRawUnsafe.mock.invocationCallOrder[0]);
+    expect(secondRead).toBeGreaterThan(f.tx.$queryRawUnsafe.mock.invocationCallOrder[0]);
+    expect(secondRead).toBeLessThan(f.write.mock.invocationCallOrder[0]);
     expect(f.write).toHaveBeenCalledTimes(1);
     expect(f.create).toHaveBeenCalledTimes(1);
     expect(f.sendNotification).toHaveBeenCalledTimes(1);

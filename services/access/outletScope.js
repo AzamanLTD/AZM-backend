@@ -34,7 +34,7 @@ const hasKey = (keys, key) => keys.includes('*') || keys.includes(key);
  *   limits: object,
  * }>}
  */
-async function resolveOutletScope(prisma, { userId, businessProfileId, isOwner = false, now = new Date() }) {
+async function resolveOutletScope(prisma, { userId, businessProfileId, isOwner = false, now = new Date(), strictAssignments = false }) {
     if (isOwner) return scopeOf(null);
 
     const employee = await prisma.businessEmployee.findUnique({
@@ -46,14 +46,15 @@ async function resolveOutletScope(prisma, { userId, businessProfileId, isOwner =
     });
     if (employee) {
         if (employee.status === 'SUSPENDED' || employee.status === 'TERMINATED') return scopeOf({ expanded: { business: [], outlets: {} }, outletIds: null, limits: {} });
-        return scopeOf(employeeRights(employee, now));
+        return scopeOf(employeeRights(employee, now, { strictAssignments }));
     }
 
     const collab = await prisma.businessCollaborator.findUnique({
         where: { businessProfileId_userId: { businessProfileId, userId } },
         include: { role: true },
     });
-    if (collab && collab.status === 'ACTIVE' && !collab.revokedAt && collab.role && !collab.role.archivedAt && inForce(collab, now)) {
+    if (collab && collab.status === 'ACTIVE' && !collab.revokedAt && collab.role && !collab.role.archivedAt &&
+        (!strictAssignments || !collab.role.businessProfileId || collab.role.businessProfileId === businessProfileId) && inForce(collab, now)) {
         return scopeOf(collaboratorRights(collab));
     }
     return scopeOf({ expanded: { business: [], outlets: {} }, outletIds: null, limits: {} });

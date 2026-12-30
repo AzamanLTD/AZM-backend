@@ -6,8 +6,7 @@ const { randomInt } = require('node:crypto');
 const { refusal } = require('./rideTrips');
 const { gradeOf, publicBoards } = require('./fuelBoardService');
 const notices = require('../fuelRequestNotices');
-const { resolveOutletScope } = require('../access/outletScope');
-const { RIGHT } = require('../access/fuelBoardAccess');
+const { holdFuelAccess } = require('../access/fuelBoardAccess');
 
 const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
 const reference = () => Array.from({ length: 6 }, () => alphabet[randomInt(alphabet.length)]).join('');
@@ -68,6 +67,16 @@ async function create(db, app, userId, body) {
                 previous.grade !== grade || previous.amountGhs.toFixed(2) !== amountGhs) throw changed();
             return { request: view(previous) };
         }
+        // An earlier request is replayable even if the station has since
+        // closed. For a new request, wait for edits before reading stock,
+        // including a first report when this grade has no existing row.
+        const [locked] = await tx.$queryRaw`
+            SELECT l.id FROM "BusinessProfile" b JOIN "BusinessLocation" l ON l."businessProfileId" = b.id
+            WHERE b.id = ${businessProfileId} AND l.id = ${locationId} FOR SHARE OF b, l`;
+        if (!locked) throw refusal(404, 'STATION_UNAVAILABLE', 'This station is unavailable.');
+        await tx.$queryRaw`
+            SELECT id FROM "FuelBoardEntry"
+            WHERE "locationId" = ${locationId} AND grade = ${grade} FOR SHARE`;
         const now = new Date();
         if (await tx.fuelRequest.findFirst({ where: { userId, ...pending(now) } })) {
             throw refusal(409, 'REQUEST_PENDING', 'Check your current request before sending another.');
@@ -130,7 +139,7 @@ async function acknowledge(db, { businessProfileId, actor, locationId }, req) {
         // Lock the reviewed outlet and request before reading stock. The
         // station FK also protects a grade that has no board entry yet.
         const [locked] = await tx.$queryRaw`
-            SELECT b."userId" AS "ownerId", r.grade FROM "BusinessProfile" b
+            SELECT b."userId" AS "ownerId", b."isTesting", b."isSuspended", r.grade FROM "BusinessProfile" b
             JOIN "BusinessLocation" l ON l."businessProfileId" = b.id
             JOIN "FuelRequest" r ON r."locationId" = l.id
             WHERE b.id = ${businessProfileId} AND l.id = ${locationId}
@@ -142,14 +151,9 @@ async function acknowledge(db, { businessProfileId, actor, locationId }, req) {
             WHERE "locationId" = ${locationId} AND grade = ${locked.grade} FOR SHARE`;
         // The attendant's grant or the station may have changed while the
         // request waited for the previous shift's write to finish.
-        if (locked.ownerId !== actor.id && !req.businessContext?.isAdminImpersonation) {
-            const scope = await resolveOutletScope(tx, { userId: actor.id, businessProfileId });
-            if (!scope.can(RIGHT, locationId)) {
-                throw refusal(403, 'OUTLET_FORBIDDEN', 'You no longer have access to this station.');
-            }
-        }
         const row = await tx.fuelRequest.findFirst({ where: match, include });
         if (!row) throw absent();
+        await holdFuelAccess(tx, { businessProfileId, locationId, actor, context: req.businessContext, business: locked });
         if (row.acknowledgedAt && row.acknowledgedBy === actor.id) return { request: view(row) };
         const now = new Date();
         if (row.acknowledgedAt || row.cancelledAt || row.expiresAt <= now) throw changed();

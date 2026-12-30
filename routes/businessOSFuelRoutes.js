@@ -17,12 +17,17 @@ const board = require('../services/businessOS/fuelBoardService');
 const { RIGHT } = require('../services/access/fuelBoardAccess');
 
 module.exports = function register(router, requirePermission, getBusinessProfileId, getPrisma) {
+    router.use('/fuel', (_req, res, next) => {
+        res.set('Cache-Control', 'no-store');
+        next();
+    });
     const route = (act) => async (req, res) => {
         try {
             const out = await act(getPrisma(req), {
                 businessProfileId: await getBusinessProfileId(req),
                 locationId: req.params.locationId, grade: req.params.grade, body: req.body || {},
-                actor: { id: req.user.id, username: req.user.username }, ipAddress: req.ip,
+                actor: { id: req.user.id, username: req.user.username, role: req.user.role },
+                context: req.businessContext, ipAddress: req.ip,
             }, req);
             return res.json({ success: true, ...out });
         } catch (err) {
@@ -31,9 +36,10 @@ module.exports = function register(router, requirePermission, getBusinessProfile
             return res.status(500).json({ success: false, message: 'That did not work. Try again.' });
         }
     };
-    const here = requirePermission(RIGHT, { outlet: 'param:locationId', useAssignedRights: true });
+    const rights = { useAssignedRights: true, strictAssignments: true };
+    const here = requirePermission(RIGHT, { ...rights, outlet: 'param:locationId' });
     const accessible = requirePermission(RIGHT, {
-        useAssignedRights: true,
+        ...rights,
         outlet: (req, scope) => {
             req.fuelStations = scope.outletsFor(RIGHT);
             // A worker with no Fuel rights still has an assignment. Let the
@@ -51,5 +57,5 @@ module.exports = function register(router, requirePermission, getBusinessProfile
     router.put('/fuel/stations/:locationId/grades/:grade', here, route(board.sayGrade));
     router.delete('/fuel/stations/:locationId/grades/:grade', here, route(board.dropGrade));
     router.post('/fuel/stations/:locationId/still-right', here, route(board.stillRight));
-    router.put('/fuel/grades/:grade/price', requirePermission(RIGHT, { outlet: 'business', useAssignedRights: true }), route(board.priceEverywhere));
+    router.put('/fuel/grades/:grade/price', requirePermission(RIGHT, { ...rights, outlet: 'business' }), route(board.priceEverywhere));
 };
