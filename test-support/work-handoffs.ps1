@@ -3,7 +3,7 @@
 param(
     [Parameter(Mandatory)][string]$Portal,
     [Parameter(Mandatory)][string]$App,
-    [ValidateSet('floor','shop','stay','mobility','menu','inspection','overnight')][string[]]$Cases = @('floor','shop','stay','inspection','mobility','overnight','menu'),
+    [ValidateSet('floor','shop','stay','mobility','menu','inspection','overnight','studio')][string[]]$Cases = @('floor','shop','stay','inspection','mobility','overnight','menu','studio'),
     [ValidateRange(1,20)][int]$Rounds = 1,
     [switch]$Trace
 )
@@ -26,6 +26,14 @@ $plans = @{
 }
 for ($round = 1; $round -le $Rounds; $round++) {
     foreach ($scenario in $Cases) {
+        if ($scenario -eq 'studio') {
+            # This client owns its server and waits for its shutdown over IPC.
+            Write-Host "Round $round. Studio publication and mobile readback."
+            $runner = Join-Path $PSScriptRoot 'studio-client.cjs'
+            & $node $runner $portalPath $appPath
+            if ($LASTEXITCODE -ne 0) { throw "Studio client handoff failed in round $round." }
+            continue
+        }
         $plan = $plans[$scenario]
         $case = if ($plan.fixture) { $plan.fixture } else { $scenario }
         if ($case -eq 'mobility') {

@@ -49,6 +49,10 @@ node test-support/studio-client.cjs ../release-businessPortal ../app-review-2
 
 The portal uses its own API client to save as manager, reject a stale edit, publish two versions and restore the first. The customer and signed-out visitor see only the published subtitle. A different owner cannot restore that revision. The Flutter client reads the restored page, sees a conflicting edit, refreshes and publishes the new revision. The portal then checks both public views and the four author entries. Versions already stored by older releases remain unchanged.
 
+The default `work-handoffs.ps1` suite also runs the full Studio sequence. To run just that handoff, pass `-Cases studio` with both `-Portal` and `-App`. Each round launches its own disposable database. The Studio runner manages its own server lifecycle and does not use the optional trace recorder from the other handoffs.
+
+The fixture applies the repository's inventory reservation and size stock migrations inside the disposable database. The public product listing reads reserved quantities when an item runs low. Generating only the Prisma tables leaves this path incomplete and can break the next price query on the local socket.
+
 ## What it cannot prove
 
 It uses one database connection, so it cannot prove concurrent saves or publishes; old copies are tested one after the other. The standalone check omits the clients. Neither run covers full screens, real sign-in, cloud storage, the Redis cache, live updates, boosts, story expiry, product stories, rate limits, account deletion holds or the other middleware mounted before the routers.

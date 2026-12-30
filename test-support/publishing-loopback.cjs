@@ -97,6 +97,15 @@ const OTHER = 'other-lab';
         { cwd: root, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 },
     );
     await pg.exec(schema);
+    // The public listing counts expired holds before resolving cedi prices.
+    // Prisma's model alone omits stockReserved and the reservation triggers.
+    // Use the real rules on this disposable database, including size returns.
+    for (const folder of [
+        '20260829_retail_inventory_reservations',
+        '20261226102000_size_stock',
+    ]) {
+        await pg.exec(fs.readFileSync(path.join(root, 'prisma', 'migrations', folder, 'migration.sql'), 'utf8'));
+    }
     const socket = new PGLiteSocketServer({ db: pg, port: DB_PORT, host: HOST });
     await socket.start();
     const db = new PrismaClient({ datasourceUrl: process.env.DATABASE_URL });
