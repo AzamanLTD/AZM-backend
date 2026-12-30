@@ -67,6 +67,34 @@ describeOrSkip('BusinessOrder — lifecycle', () => {
         expect(updated.deliveredAt).toBeTruthy();
     });
 
+    test.each(['PICKUP', 'DELIVERY'])('the ordinary desk leaves %s to the code-confirmed handover', async (fulfilment) => {
+        const { biz } = await seedBusiness(prisma);
+        const customer = await seedUser(prisma);
+        const order = await prisma.businessOrder.create({ data: {
+            businessProfileId: biz.id, customerId: customer.id, status: 'PAID',
+            title: 'For collection', amountUsdc: 0, currency: 'GHS', amountGhs: 50,
+            fulfilment, orderRef: `ORD-TEST-${Date.now()}-desk`, deliveryNotes: 'Original note',
+        } });
+        const actor = jest.spyOn(require('../services/businessActor'), 'actorProfile').mockResolvedValue(biz);
+        const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
+        const notify = jest.fn();
+        try {
+            await require('../controllers/businessOrderController').markDelivered({
+                app: { get: key => key === 'prisma' ? prisma : { to: notify } },
+                user: { id: biz.userId }, params: { orderId: order.id },
+                body: { deliveryNotes: 'Changed', legacyOnly: false },
+            }, res);
+        } finally {
+            actor.mockRestore();
+        }
+        expect(res.status).toHaveBeenCalledWith(409);
+        expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ success: false, code: 'ORDER_HANDOVER_REQUIRED' }));
+        expect(notify).not.toHaveBeenCalled();
+        expect(await prisma.businessOrder.findUnique({ where: { id: order.id } })).toMatchObject({
+            status: 'PAID', deliveredAt: null, deliveryNotes: 'Original note',
+        });
+    });
+
     test('markDelivered rejects a non-owner', async () => {
         const { biz } = await seedBusiness(prisma);
         const customer = await seedUser(prisma);

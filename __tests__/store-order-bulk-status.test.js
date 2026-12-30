@@ -59,6 +59,32 @@ describe('bulk order status', () => {
         expect(rows['esc-paid'].deliveredAt).toBeUndefined();
     });
 
+    test.each(['PAID', 'DELIVERED', 'COMPLETED'])('%s leaves storefront orders to the shop desk', async (status) => {
+        const db = makeDb();
+        const before = status === 'PAID' ? 'AWAITING_PAYMENT' : 'PAID';
+        db.businessOrder.rows.push(...['PICKUP', 'DELIVERY'].map(fulfilment => ({
+            id: fulfilment, businessProfileId: 'bp-1', status: before, fulfilment, escrowId: null,
+        })));
+        const result = await call(db, { orderIds: ['PICKUP', 'DELIVERY'], status });
+        expect(result).toMatchObject({ status: 409, body: { success: false, skipped: 2 } });
+        for (const order of db.businessOrder.rows.slice(-2)) {
+            expect(order.status).toBe(before);
+            expect(order.deliveredAt).toBeUndefined();
+            expect(order.completedAt).toBeUndefined();
+        }
+    });
+
+    test('a mixed selection moves only the legacy sale', async () => {
+        const db = makeDb();
+        db.businessOrder.rows.push({
+            id: 'pickup', businessProfileId: 'bp-1', status: 'AWAITING_PAYMENT', fulfilment: 'PICKUP', escrowId: null,
+        });
+        const result = await call(db, { orderIds: ['pickup', 'direct'], status: 'PAID' });
+        expect(result.body).toMatchObject({ success: true, updated: 1, skipped: 1 });
+        expect(db.businessOrder.rows.find((r) => r.id === 'pickup').status).toBe('AWAITING_PAYMENT');
+        expect(db.businessOrder.rows.find((r) => r.id === 'direct').status).toBe('PAID');
+    });
+
     test('a direct order still moves in bulk', async () => {
         const db = makeDb();
         const out = await call(db, { orderIds: ['direct'], status: 'PAID' });

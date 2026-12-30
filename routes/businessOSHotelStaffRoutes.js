@@ -49,29 +49,68 @@ const handle = (fn) => async (req, res) => {
     }
 };
 
-router.get('/hotel/housekeeping/mine', requirePermission('hotel.housekeeping.manage'), handle(async (req, res, prisma, bpId) => {
-    const data = await staff.myRooms(prisma, { userId: req.user.id, businessProfileId: bpId, asOwner: await asOwner(req, prisma, bpId) });
+const CLEAN = 'hotel.housekeeping.manage';
+const FRONT_DESK = 'hotel.front_desk.manage';
+const assigned = { useAssignedRights: true, strictAssignments: true };
+const authority = req => ({ actor: req.user, context: req.businessContext, locationId: req.access?.outletId });
+
+router.get('/hotel/housekeeping/mine', requirePermission(CLEAN, {
+    ...assigned,
+    outlet: (req, scope) => {
+        // A business-wide front desk role cannot widen an outlet-only cleaning role.
+        req.cleaningOutlets = scope.outletsFor(CLEAN);
+        return req.cleaningOutlets ? (req.cleaningOutlets[0] || scope.outletIds?.[0]) : null;
+    },
+}), handle(async (req, res, prisma, bpId) => {
+    res.set('Cache-Control', 'no-store');
+    const data = await staff.myRooms(prisma, {
+        userId: req.user.id, businessProfileId: bpId, asOwner: await asOwner(req, prisma, bpId),
+        locationIds: req.cleaningOutlets,
+    });
     return res.json({ success: true, data });
 }));
 
-router.post('/hotel/housekeeping/:id/take', requirePermission('hotel.housekeeping.manage'), handle(async (req, res, prisma, bpId) => {
-    const task = await staff.takeTask(prisma, { taskId: req.params.id, userId: req.user.id, businessProfileId: bpId, asOwner: await asOwner(req, prisma, bpId) });
-    return res.json({ success: true, data: task });
-}));
+async function taskOutlet(req) {
+    const task = await getPrisma(req).hotelHousekeepingTask.findFirst({
+        where: { id: req.params.id, businessProfileId: req.businessProfileId },
+        select: { room: { select: { locationId: true } } },
+    });
+    return task?.room?.locationId ?? null;
+}
 
-router.post('/hotel/housekeeping/:id/done', requirePermission('hotel.housekeeping.manage'), handle(async (req, res, prisma, bpId) => {
-    const task = await staff.finishTask(prisma, {
-        taskId: req.params.id, userId: req.user.id, businessProfileId: bpId, asOwner: await asOwner(req, prisma, bpId), note: req.body?.note, photoUrl: req.body?.photoUrl, app: req.app,
+const taskAccess = requirePermission(CLEAN, { ...assigned, outlet: taskOutlet });
+router.post('/hotel/housekeeping/:id/take', taskAccess, handle(async (req, res, prisma, bpId) => {
+    const task = await staff.takeTask(prisma, {
+        taskId: req.params.id, userId: req.user.id, businessProfileId: bpId, asOwner: await asOwner(req, prisma, bpId),
+        authority: authority(req),
     });
     return res.json({ success: true, data: task });
 }));
 
-router.post('/hotel/rooms/:id/problem', requirePermission(['hotel.housekeeping.manage', 'hotel.front_desk.manage']), handle(async (req, res, prisma, bpId) => {
+router.post('/hotel/housekeeping/:id/done', taskAccess, handle(async (req, res, prisma, bpId) => {
+    const task = await staff.finishTask(prisma, {
+        taskId: req.params.id, userId: req.user.id, businessProfileId: bpId, asOwner: await asOwner(req, prisma, bpId),
+        note: req.body?.note, photoUrl: req.body?.photoUrl, app: req.app, authority: authority(req),
+    });
+    return res.json({ success: true, data: task });
+}));
+
+router.post('/hotel/rooms/:id/problem', requirePermission([CLEAN, FRONT_DESK], {
+    ...assigned,
+    outlet: async req => {
+        const room = await getPrisma(req).hotelRoom.findFirst({
+            where: { id: req.params.id, businessProfileId: req.businessProfileId }, select: { locationId: true },
+        });
+        return room?.locationId ?? null;
+    },
+}), handle(async (req, res, prisma, bpId) => {
     const task = await staff.reportProblem(prisma, {
         roomId: req.params.id,
         userId: req.user.id,
         username: req.user.username || null,
         businessProfileId: bpId,
+        authority: authority(req),
+        viaFrontDesk: req.resolvedPermissions?.includes(FRONT_DESK) === true,
         note: req.body?.note,
         photoUrl: req.body?.photoUrl,
         io: getIo(req),

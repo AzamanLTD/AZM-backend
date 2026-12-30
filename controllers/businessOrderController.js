@@ -128,6 +128,8 @@ exports.markDelivered = async (req, res) => {
         const order = await businessOrderService.markDelivered(prisma, {
             orderId,
             businessProfileId: profile.id,
+            // The general order desk cannot verify a storefront code.
+            legacyOnly: true,
             deliveryNotes
         });
 
@@ -170,7 +172,7 @@ exports.markDelivered = async (req, res) => {
         return res.status(200).json({ success: true, order });
     } catch (err) {
         const status = err && err.code === 'STORE_SUSPENDED' ? 403
-            : (err && err.code === 'ORDER_NOT_PAID' ? 409 : 400);
+            : (['ORDER_NOT_PAID', 'ORDER_HANDOVER_REQUIRED'].includes(err?.code) ? 409 : 400);
         return res.status(status).json({ success: false, code: err && err.code, message: err.message });
     }
 };

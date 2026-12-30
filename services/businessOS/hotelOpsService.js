@@ -6,7 +6,7 @@
 // =============================================================================
 
 const { EMPLOYEE_PEER_SELECT } = require('./employeeFields');
-const { withTaskRoom } = require('../housekeepingWrite');
+const { withTaskRoom, lockRoomAuthority } = require('../housekeepingWrite');
 const { employeeRights } = require('../access/effectiveRights');
 const { lockWorkAuthority } = require('../access/lockWorkAuthority');
 const { scopeOf, resolveOutletScope } = require('../access/outletScope');
@@ -283,11 +283,13 @@ class HotelOpsService {
         });
     }
 
-    async updateChecklist(taskId, itemIndex, done, businessProfileId, actorId) {
+    async updateChecklist(taskId, itemIndex, done, businessProfileId, actorId, authority) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
         const guarded = arguments.length >= 5;
-        return withTaskRoom(this.prisma, taskId, businessProfileId, tx =>
-            new HotelOpsService(tx)._updateChecklist(taskId, itemIndex, done, businessProfileId, actorId, guarded));
+        return withTaskRoom(this.prisma, taskId, businessProfileId, async (tx, room) => {
+            if (guarded) await lockRoomAuthority(tx, room, { businessProfileId, userId: actorId, authority }, { method: 'PATCH' });
+            return new HotelOpsService(tx)._updateChecklist(taskId, itemIndex, done, businessProfileId, actorId, guarded);
+        });
     }
 
     async _updateChecklist(taskId, itemIndex, done, businessProfileId, actorId, guarded) {
