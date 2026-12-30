@@ -111,6 +111,8 @@ const APP_MIGRATIONS = Object.freeze([
     { name: '20270106100000_shop_stock_transfers', created: ['StockTransferAction'] },
     // db push creates the table but cannot install the message guard.
     { name: '20270106113000_friend_encryption_consent', created: ['FriendEncryptionConsent', null, 'direct_message_private_guard'] },
+    // Prisma creates columns but cannot enforce the unread-ticket check.
+    { name: '20270106130000_kitchen_instruction_review', created: ['KitchenOrder', 'needsInstructionReview'] },
 ]);
 
 // The transaction and the lock limit are this installer's job.
@@ -128,6 +130,11 @@ async function isThere(client, [table, column, trigger]) {
           AND ($1 <> 'StockTransferAction' OR EXISTS (
             SELECT 1 FROM pg_indexes WHERE schemaname = current_schema()
             AND tablename = 'StockTransferAction' AND indexname = 'StockTransferAction_one_dispatch'
+          ))
+          AND ($1 <> 'KitchenOrder' OR $2::text IS DISTINCT FROM 'needsInstructionReview' OR EXISTS (
+            SELECT 1 FROM information_schema.table_constraints
+            WHERE table_schema = current_schema() AND table_name = 'KitchenOrder'
+            AND constraint_name = 'KitchenOrder_review_before_ready' AND constraint_type = 'CHECK'
           ))
           AND ($3::text IS NULL OR EXISTS (
             SELECT 1 FROM information_schema.triggers WHERE trigger_schema = current_schema()

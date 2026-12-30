@@ -263,6 +263,22 @@ async function emitTabPicture(db, tabId) {
     live.emitTab(picture.tab, live.EVENTS.TAB_KITCHEN_UPDATED, { tabId, lines: picture.lines });
 }
 
+// A kitchen event can outlive a worker's permissions. Once a ticket has
+// changed, only the authorized board read carries its revised instructions.
+// Keep the review flag in every update, including the pass after review.
+function kitchenEventOrder(order) {
+    const {
+        instructionChangedAt, instructionAcknowledgedAt,
+        instructionChangedById, instructionAcknowledgedById,
+        specialInstructions, ...event
+    } = order;
+    if (!order.needsInstructionReview && instructionChangedAt == null && instructionAcknowledgedAt == null
+        && instructionChangedById == null && instructionAcknowledgedById == null && specialInstructions !== undefined) {
+        event.specialInstructions = specialInstructions;
+    }
+    return event;
+}
+
 // After a commit: tell the kitchen (and the tabs concerned) about these
 // tickets. `created` lists tickets that are new. Never throws.
 async function announce(db, ticketIds, { created = [] } = {}) {
@@ -273,7 +289,7 @@ async function announce(db, ticketIds, { created = [] } = {}) {
         const createdSet = new Set(created);
         const tabs = new Set();
         for (const order of tickets) {
-            const payload = { businessProfileId: order.businessProfileId, locationId: order.locationId || null, order };
+            const payload = { businessProfileId: order.businessProfileId, locationId: order.locationId || null, order: kitchenEventOrder(order) };
             live.emitKitchen(order.businessProfileId, order.locationId,
                 createdSet.has(order.id) ? live.EVENTS.KDS_NEW_ORDER : live.EVENTS.KDS_ORDER_UPDATED, payload);
             if (order.status === 'READY') live.emitKitchen(order.businessProfileId, order.locationId, live.EVENTS.KDS_PASS_READY, payload);
@@ -424,7 +440,7 @@ async function lineTicket(tx, businessProfileId, tabId, lineId) {
     );
     const ticket = tab && await tx.kitchenOrder.findFirst({
         where: { dineInTabId: tab.id, status: { not: 'CANCELLED' }, items: { some: { dineInTabItemId: String(lineId || ''), status: { not: 'CANCELLED' } } } },
-        select: { id: true, status: true, locationId: true, courseHeldAt: true, items: { select: { dineInTabItemId: true } } },
+        select: { id: true, status: true, locationId: true, courseHeldAt: true, needsInstructionReview: true, items: { select: { dineInTabItemId: true } } },
         orderBy: { createdAt: 'desc' },
     });
     if (!ticket) throw fail('LINE_NOT_FOUND', 'This dish is not with the kitchen.', 404);
@@ -433,8 +449,12 @@ async function lineTicket(tx, businessProfileId, tabId, lineId) {
 }
 
 async function moveCourse(tx, businessProfileId, ticket, { from, status, courseHeldAt, actorId }) {
+    // A held course leaves the active line, where a cook must read the change.
+    if (ticket.needsInstructionReview) {
+        throw fail('INSTRUCTION_REVIEW_REQUIRED', 'The kitchen must acknowledge the latest instructions first.', 409);
+    }
     const moved = await tx.kitchenOrder.updateMany({
-        where: { id: ticket.id, businessProfileId, status: { in: from } },
+        where: { id: ticket.id, businessProfileId, status: { in: from }, needsInstructionReview: false },
         data: {
             status, courseHeldAt,
             // A later course starts a new prep clock. Its old estimate expires.
@@ -625,7 +645,7 @@ async function lockTabThenTicket(tx, businessProfileId, orderId) {
         const rows = await tx.$queryRawUnsafe('SELECT "status" FROM "DineInTab" WHERE "id" = $1 FOR UPDATE', head.dineInTabId);
         tabOpen = rows[0]?.status === 'OPEN';
     }
-    const locked = await tx.$queryRawUnsafe('SELECT "id", "status"::text AS "status", "dineInTabId" FROM "KitchenOrder" WHERE "id" = $1 FOR UPDATE', orderId);
+    const locked = await tx.$queryRawUnsafe('SELECT "id", "status"::text AS "status", "dineInTabId", "needsInstructionReview" FROM "KitchenOrder" WHERE "id" = $1 FOR UPDATE', orderId);
     return { ticket: locked[0], tabOpen };
 }
 
@@ -671,7 +691,7 @@ async function markItemOut(prisma, businessProfileId, orderId, itemId) {
         const liveItems = rest.filter((i) => i.status !== 'CANCELLED');
         if (liveItems.length === 0) {
             await tx.kitchenOrder.update({ where: { id: orderId }, data: { status: 'CANCELLED' } });
-        } else if (['NEW', 'PREPARING'].includes(ticket.status) && liveItems.every((i) => i.status === 'READY' || i.status === 'SERVED')) {
+        } else if (!ticket.needsInstructionReview && ['NEW', 'PREPARING'].includes(ticket.status) && liveItems.every((i) => i.status === 'READY' || i.status === 'SERVED')) {
             await tx.kitchenOrder.update({ where: { id: orderId }, data: { status: 'READY', readyAt: new Date() } });
         }
         let removed = false;

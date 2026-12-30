@@ -38,7 +38,7 @@ test('the ticket and the open tab must still match the reviewed workplace and ou
     expect(result).toMatchObject({ id: 'k', prepTimeMinutes: 31 });
     expect(kitchenOrder.updateMany).toHaveBeenCalledWith({
         where: {
-            id: 'k', businessProfileId: 'eat', locationId: 'north', updatedAt, sentAt,
+            id: 'k', businessProfileId: 'eat', locationId: 'north', updatedAt, sentAt, needsInstructionReview: false,
             status: { in: ['NEW', 'PREPARING'] },
             dineInTab: { is: { businessProfileId: 'eat', locationId: 'north', status: 'OPEN' } },
         },

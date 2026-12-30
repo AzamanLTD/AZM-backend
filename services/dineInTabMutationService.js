@@ -258,7 +258,7 @@ const takeOffBill = async (prisma, { businessProfileId, tabId, itemId, reason, m
         );
         const tickets = await tx.kitchenOrder.findMany({
             where: { items: { some: { dineInTabItemId: item.id } }, status: { not: 'CANCELLED' } },
-            select: { id: true, status: true, items: { select: { id: true, status: true, dineInTabItemId: true } } },
+            select: { id: true, status: true, needsInstructionReview: true, items: { select: { id: true, status: true, dineInTabItemId: true } } },
         });
         const cooking = tickets.some((t) => t.items.some((i) => i.dineInTabItemId === item.id && i.status !== 'CANCELLED'
             && (COOKING.includes(i.status) || COOKING.includes(t.status))));
@@ -271,7 +271,7 @@ const takeOffBill = async (prisma, { businessProfileId, tabId, itemId, reason, m
             await tx.kitchenOrderItem.updateMany({ where: { id: { in: mine } }, data: { status: 'CANCELLED' } });
             const rest = ticket.items.filter((i) => !mine.includes(i.id) && i.status !== 'CANCELLED');
             if (!rest.length) await tx.kitchenOrder.update({ where: { id: ticket.id }, data: { status: 'CANCELLED' } });
-            else if (['NEW', 'PREPARING'].includes(ticket.status) && rest.every((i) => ['READY', 'SERVED'].includes(i.status))) {
+            else if (!ticket.needsInstructionReview && ['NEW', 'PREPARING'].includes(ticket.status) && rest.every((i) => ['READY', 'SERVED'].includes(i.status))) {
                 await tx.kitchenOrder.update({ where: { id: ticket.id }, data: { status: 'READY', readyAt: new Date() } });
             }
         }

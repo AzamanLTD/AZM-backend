@@ -1397,7 +1397,7 @@ router.get('/restaurant/kds', requirePermission(['restaurant.kitchen.view', 'res
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
     const board = await svc.restaurantOpsService.getKDSBoard(bpId, req.query);
-    res.json({ success: true, board: { ...board, reviewedRelease: true } });
+    res.json({ success: true, board: { ...board, reviewedRelease: true, instructionReview: true } });
 }));
 
 // A ticket from a dine-in tab sends { dineInTabId, items?: [{ tabItemId,
@@ -1425,6 +1425,30 @@ router.patch('/restaurant/kds/:id/estimate', requirePermission('restaurant.kitch
 }), wrap(async (req, res) => {
     const order = await getServices(req).restaurantOpsService.reviseEstimate(
         req.params.id, await getBusinessProfileId(req), req.body,
+        { actor: req.user, context: req.businessContext },
+    );
+    res.json({ success: true, order });
+}));
+
+router.patch('/restaurant/kds/:id/instructions', requirePermission('restaurant.kitchen.manage', {
+    outlet: kitchenTicketOutlet, useAssignedRights: true,
+}), wrap(async (req, res) => {
+    const review = kitchenReview(req);
+    const order = await getServices(req).restaurantOpsService.reviseInstructions(
+        req.params.id, await getBusinessProfileId(req),
+        { locationId: review.locationId, expectedUpdatedAt: review.expectedUpdatedAt, note: req.body?.note },
+        { actor: req.user, context: req.businessContext },
+    );
+    res.json({ success: true, order });
+}));
+
+router.patch('/restaurant/kds/:id/instructions/acknowledge', requirePermission('restaurant.kitchen.manage', {
+    outlet: kitchenTicketOutlet, useAssignedRights: true,
+}), wrap(async (req, res) => {
+    const review = kitchenReview(req);
+    const order = await getServices(req).restaurantOpsService.acknowledgeInstructions(
+        req.params.id, await getBusinessProfileId(req),
+        { locationId: review.locationId, expectedUpdatedAt: review.expectedUpdatedAt },
         { actor: req.user, context: req.businessContext },
     );
     res.json({ success: true, order });

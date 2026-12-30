@@ -198,14 +198,62 @@ run('the waiter\'s floor (real PostgreSQL)', () => {
 
     const ticketsOf = (tabId) => db.kitchenOrder.findMany({ where: { dineInTabId: tabId }, include: { items: true }, orderBy: { createdAt: 'asc' } });
 
+    test('an amended instruction pauses cooking until a cook acknowledges the exact change', async () => {
+        const r = await seedRestaurant();
+        asUser(r.waiter);
+        const opened = await api.open({ tableId: r.t4.id, customerAzamanId: r.customer.azamanId });
+        const { tabId } = opened.body.table;
+        expect((await api.add(tabId, { productId: r.jollof.id, quantity: 1, note: 'No garnish' })).status).toBe(201);
+        expect((await api.confirm(tabId)).status).toBe(200);
+        const [ticket] = await ticketsOf(tabId);
+        const path = '/api/business-os/restaurant/kds/' + ticket.id;
+        const adjust = (snapshot, note) => request(app).patch(path + '/instructions' +
+            (note === undefined ? '/acknowledge' : '')).send({
+            locationId: r.location.id, expectedUpdatedAt: snapshot.updatedAt, note,
+        });
+        expect((await adjust(ticket, 'No pepper')).status).toBe(403);
+        asUser(r.chef);
+        expect((await api.bump(ticket.id)).status).toBe(200);
+        const [cooking] = await ticketsOf(tabId);
+        expect((await adjust(ticket, 'Older note')).status).toBe(409);
+        const results = await Promise.all([adjust(cooking, 'No pepper'), adjust(cooking, 'No pepper')]);
+        expect(results.map(x => x.status).sort()).toEqual([200, 409]);
+        const saved = results.find(x => x.status === 200).body.order;
+        expect(saved).toMatchObject({
+            id: ticket.id, needsInstructionReview: true,
+            specialInstructions: [ticket.specialInstructions, 'No pepper'].filter(Boolean).join('\n'),
+        });
+        expect((await api.bump(ticket.id)).status).toBe(409);
+        expect((await adjust(saved, 'Other change')).status).toBe(409);
+        expect((await adjust(cooking)).status).toBe(409);
+        asUser(r.waiter);
+        expect((await adjust(saved)).status).toBe(403);
+        asUser(r.chef);
+        const read = await adjust(saved);
+        expect(read.body).toMatchObject({ success: true, order: {
+            id: ticket.id, needsInstructionReview: false, specialInstructions: saved.specialInstructions,
+        } });
+        expect((await adjust(saved)).status).toBe(409);
+        const [reviewed] = await ticketsOf(tabId);
+        expect(reviewed).toMatchObject({ status: 'PREPARING', instructionChangedById: r.chef.id,
+            instructionAcknowledgedById: r.chef.id, instructionAcknowledgedAt: expect.any(Date) });
+        expect((await api.bump(ticket.id)).status).toBe(200);
+        const [ready] = await ticketsOf(tabId);
+        expect(ready.status).toBe('READY');
+        expect((await adjust(ready, 'After service')).status).toBe(409);
+    });
+
     test('only one chef estimate wins and the assigned waiter sees it until the dish is ready', async () => {
         const r = await seedRestaurant();
         asUser(r.waiter);
         const opened = await api.open({ tableId: r.t4.id, customerAzamanId: r.customer.azamanId });
         const { tabId } = opened.body.table;
-        expect((await api.add(tabId, { productId: r.jollof.id, quantity: 1 })).status).toBe(201);
+        expect((await api.add(tabId, { productId: r.jollof.id, quantity: 2, note: 'Private note' })).status).toBe(201);
         expect((await api.confirm(tabId)).status).toBe(200);
         const [ticket] = await ticketsOf(tabId);
+        await db.kitchenOrderItem.create({ data: {
+            kitchenOrderId: ticket.id, name: 'Withdrawn dish', quantity: 1, status: 'CANCELLED', modifiers: [],
+        } });
         const revise = (minutesFromNow, extra = {}) => request(app)
             .patch(`/api/business-os/restaurant/kds/${ticket.id}/estimate`)
             .send({ locationId: r.location.id, minutesFromNow, expectedUpdatedAt: ticket.updatedAt.toISOString(), ...extra });
@@ -214,6 +262,7 @@ run('the waiter\'s floor (real PostgreSQL)', () => {
         asUser(r.chef);
         expect((await revise(5, { locationId: null })).status).toBe(409);
         expect((await revise(0)).status).toBe(400);
+        const pushesBefore = sendPushNotification.mock.calls.length;
         const edits = await Promise.all([revise(10), revise(25)]);
         expect(edits.map(e => e.status).sort()).toEqual([200, 409]);
         const { order } = edits.find(e => e.status === 200).body;
@@ -222,12 +271,14 @@ run('the waiter\'s floor (real PostgreSQL)', () => {
             rooms: ['user_' + r.waiter.id], event: 'waiter_estimate_changed',
             payload: { businessProfileId: r.profile.id },
         }]);
+        expect(sendPushNotification).toHaveBeenCalledTimes(pushesBefore);
         const [updated] = await ticketsOf(tabId);
         expect(updated).toMatchObject({ status: 'NEW', sentAt: ticket.sentAt, prepTimeMinutes: order.prepTimeMinutes });
         asUser(r.waiter);
         expect((await attention()).body.estimates).toEqual([{
             tabId, tableName: 'T4', ticketId: ticket.id, ticketNumber: ticket.ticketNumber,
             readyBy: new Date(+ticket.sentAt + order.prepTimeMinutes * 60000).toISOString(),
+            dishes: [{ name: 'Jollof', quantity: 2 }],
         }]);
         expect((await api.table(tabId)).body.table.lines[0].estimatedReadyAt)
             .toBe(new Date(+ticket.sentAt + order.prepTimeMinutes * 60000).toISOString());

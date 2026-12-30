@@ -63,6 +63,12 @@ const routing = () => require('./kitchenRoutingService');
 const ticketFail = (code, message, statusCode = 400) => Object.assign(new Error(message), { code, statusCode });
 const changedTicket = () => ticketFail('TICKET_CHANGED', 'The ticket changed. Refresh before trying again.', 409);
 
+function requireInstructionsRead(ticket) {
+    if (ticket.needsInstructionReview) {
+        throw ticketFail('INSTRUCTION_REVIEW_REQUIRED', 'Read and acknowledge the latest kitchen instructions first.', 409);
+    }
+}
+
 // The route binds a write to the outlet checked by the permission middleware.
 // An unassigned ticket is not an instruction to match any outlet.
 function ticketKey(id, businessProfileId, review) {
@@ -313,9 +319,17 @@ class RestaurantOpsService {
             if (!tickets.length) continue;
             const ids = tickets.map((t) => t.id);
             const note = optionalText(specialInstructions, 'specialInstructions', 500);
-            // A note the ticket has already is the dish's own and stays.
+            // The old counter can still supply its original note on automatic
+            // creation. Once cooking starts it must use the reviewed change.
             const noted = note ? (await this.prisma.kitchenOrder.updateMany({
-                where: { id: { in: ids }, specialInstructions: null, status: { in: ['PENDING', 'HELD', 'NEW', 'PREPARING'] } },
+                where: {
+                    id: { in: ids }, businessProfileId, dineInTabId: tab.id, specialInstructions: null,
+                    needsInstructionReview: false, startedAt: null,
+                    OR: [
+                        { status: { in: ['PENDING', 'HELD'] } },
+                        { status: 'NEW', items: { none: { status: { not: 'NEW' } } } },
+                    ],
+                },
                 data: { specialInstructions: note },
             })).count : 0;
             const pending = tickets.filter((t) => t.status === 'PENDING').map((t) => t.id);
@@ -513,6 +527,80 @@ class RestaurantOpsService {
         return outcome.order;
     }
 
+    async reviseInstructions(id, businessProfileId, input, authority) {
+        const note = input?.note;
+        if (typeof note !== 'string' || !note.trim() || /[\x00-\x1f\x7f-\x9f\u2028\u2029]/u.test(note)) {
+            throw ticketFail('INVALID_INPUT', 'Enter a single line of kitchen instructions.');
+        }
+        return this._changeInstructions(id, businessProfileId, input, authority, note.trim());
+    }
+
+    async acknowledgeInstructions(id, businessProfileId, input, authority) {
+        return this._changeInstructions(id, businessProfileId, input, authority, null);
+    }
+
+    async _changeInstructions(id, businessProfileId, input, authority, note) {
+        const { locationId, expectedUpdatedAt } = input || {};
+        if (!businessProfileId || locationId === undefined) {
+            throw ticketFail('INVALID_INPUT', 'Check the kitchen and ticket.');
+        }
+        const reviewed = new Date(typeof expectedUpdatedAt === 'string' ? expectedUpdatedAt : NaN);
+        if (!Number.isFinite(+reviewed) || reviewed.toISOString() !== expectedUpdatedAt) {
+            throw ticketFail('INVALID_INPUT', 'Refresh the ticket before reviewing its instructions.');
+        }
+        const acknowledging = note === null;
+        const where = {
+            ...ticketKey(id, businessProfileId, { locationId }), updatedAt: reviewed, businessOrderId: null,
+            status: { in: ['NEW', 'PREPARING'] },
+            dineInTab: { is: { businessProfileId, locationId, status: 'OPEN', closedAt: null } },
+            items: {
+                some: { status: { in: ['NEW', 'PREPARING'] } },
+                none: { status: { in: ['READY', 'SERVED'] } },
+            },
+        };
+        const result = await this.prisma.$transaction(async tx => {
+            // Tab mutations take the tab first. Keep that order while waiting for
+            // a sale, a withdrawal or another cook, then reread the exact ticket.
+            const [held] = await tx.$queryRaw`
+                SELECT k.id FROM "DineInTab" t JOIN "KitchenOrder" k ON k."dineInTabId" = t.id
+                WHERE k.id = ${id} AND k."businessProfileId" = ${businessProfileId}
+                AND t."businessProfileId" = k."businessProfileId" AND t.status = 'OPEN'
+                AND k."locationId" IS NOT DISTINCT FROM ${locationId}
+                AND t."locationId" IS NOT DISTINCT FROM k."locationId" FOR UPDATE OF t, k`;
+            if (!held) throw changedTicket();
+            const ticket = await tx.kitchenOrder.findFirst({
+                where, select: { specialInstructions: true, needsInstructionReview: true },
+            });
+            if (!ticket) throw changedTicket();
+            await lockWorkAuthority(tx, {
+                ...authority, businessProfileId, locationId, right: 'restaurant.kitchen.manage', method: 'PATCH',
+            });
+            if (!acknowledging) requireInstructionsRead(ticket);
+            if (acknowledging && !ticket.needsInstructionReview) throw changedTicket();
+            const specialInstructions = acknowledging ? ticket.specialInstructions
+                : [ticket.specialInstructions?.trim(), note].filter(Boolean).join('\n');
+            if (!acknowledging && specialInstructions.length > 500) {
+                throw ticketFail('INVALID_INPUT', 'Keep the original instructions and changes within 500 characters.');
+            }
+            const updatedAt = new Date(Math.max(Date.now(), +reviewed + 1));
+            const { count } = await tx.kitchenOrder.updateMany({
+                where: { ...where, needsInstructionReview: acknowledging },
+                data: acknowledging ? {
+                    updatedAt, needsInstructionReview: false,
+                    instructionAcknowledgedAt: updatedAt, instructionAcknowledgedById: authority.actor.id,
+                } : {
+                    updatedAt, specialInstructions, needsInstructionReview: true,
+                    instructionChangedAt: updatedAt, instructionChangedById: authority.actor.id,
+                    instructionAcknowledgedAt: null, instructionAcknowledgedById: null,
+                },
+            });
+            if (count !== 1) throw changedTicket();
+            return { id, updatedAt, specialInstructions, needsInstructionReview: !acknowledging };
+        });
+        await routing().announce(this.prisma, [id]);
+        return result;
+    }
+
     // The board counts from sentAt, while a cook estimates time remaining.
     // Keep one clock for the board and floor, including on overdue tickets.
     async reviseEstimate(id, businessProfileId, input, authority) {
@@ -539,8 +627,9 @@ class RestaurantOpsService {
                 SELECT id FROM "KitchenOrder" WHERE id = ${id} AND "businessProfileId" = ${businessProfileId}
                 AND "locationId" IS NOT DISTINCT FROM ${locationId} FOR UPDATE`;
             if (!held) throw changed();
-            const ticket = await tx.kitchenOrder.findFirst({ where, select: { sentAt: true } });
+            const ticket = await tx.kitchenOrder.findFirst({ where, select: { sentAt: true, needsInstructionReview: true } });
             if (!ticket) throw changed();
+            requireInstructionsRead(ticket);
             await lockWorkAuthority(tx, {
                 ...authority, businessProfileId, locationId, right: 'restaurant.kitchen.manage', method: 'PATCH',
             });
@@ -551,7 +640,7 @@ class RestaurantOpsService {
                 prepTimeMinutes: Math.ceil((now - ticket.sentAt) / 60000) + minutesFromNow,
                 updatedAt: new Date(Math.max(now, +reviewed + 1)),
             };
-            const saved = await tx.kitchenOrder.updateMany({ where: { ...where, sentAt: ticket.sentAt }, data });
+            const saved = await tx.kitchenOrder.updateMany({ where: { ...where, sentAt: ticket.sentAt, needsInstructionReview: false }, data });
             if (saved.count !== 1) throw changed();
             return data;
         });
@@ -686,6 +775,7 @@ class RestaurantOpsService {
         const key = ticketKey(orderId, businessProfileId, review);
         const order = await this.prisma.kitchenOrder.findFirst({ where: key });
         if (!order) throw new Error('Kitchen order not found.');
+        requireInstructionsRead(order);
         if (order.status === 'PENDING' || order.status === 'HELD') {
             throw ticketFail('TICKET_NOT_IN_KITCHEN', order.status === 'PENDING'
                 ? 'This ticket is waiting for a waiter to confirm it.'
@@ -717,7 +807,7 @@ class RestaurantOpsService {
         // Conditional on the status read above, so two staff bumping at once
         // move the ticket one step, not two.
         const moved = await this.prisma.kitchenOrder.updateMany({
-            where: { ...key, status: order.status, updatedAt: order.updatedAt, employeeId: order.employeeId },
+            where: { ...key, status: order.status, updatedAt: order.updatedAt, employeeId: order.employeeId, needsInstructionReview: false },
             data: updates,
         });
         if (moved.count === 0) {
@@ -825,9 +915,13 @@ class RestaurantOpsService {
                     // have held the ticket or withdrawn a line since the
                     // first read, or another station may be further along.
                     const parentNow = await tx.kitchenOrder.findUnique({
-                        where: key, select: { status: true, employeeId: true, updatedAt: true },
+                        where: key, select: {
+                            status: true, employeeId: true, updatedAt: true,
+                            dineInTabId: true, needsInstructionReview: true,
+                        },
                     });
                     if (!parentNow || !FLOW.includes(parentNow.status)) throw changedTicket();
+                    requireInstructionsRead(parentNow);
                     const current = await tx.kitchenOrderItem.findFirst({
                         where: { id: itemId, kitchenOrderId: orderId }, select: { status: true },
                     });
@@ -858,8 +952,23 @@ class RestaurantOpsService {
                     // The parent may already have advanced past the derived
                     // status (e.g. a chef bumped the whole ticket): only move
                     // it FORWARD, never backwards, and skip equal states.
-                    if (updates.status
-                        && FLOW.indexOf(updates.status) > FLOW.indexOf(parentNow.status)) {
+                    const promote = updates.status && FLOW.indexOf(updates.status) > FLOW.indexOf(parentNow.status);
+                    // A line can change without moving the entire ticket. In
+                    // dine-in that still invalidates the version another cook
+                    // reviewed. Writing the parent in this transaction makes a
+                    // concurrent amendment and item change mutually exclusive.
+                    if (parentNow.dineInTabId && (current.status !== status || promote)) {
+                        await tx.kitchenOrder.update({
+                            where: {
+                                ...key, status: parentNow.status, updatedAt: parentNow.updatedAt,
+                                needsInstructionReview: false,
+                            },
+                            data: {
+                                ...(promote ? updates : {}),
+                                updatedAt: new Date(Math.max(Date.now(), +parentNow.updatedAt + 1)),
+                            },
+                        });
+                    } else if (promote) {
                         await tx.kitchenOrder.update({ where: { ...key, status: parentNow.status }, data: updates });
                     }
 
@@ -902,9 +1011,10 @@ class RestaurantOpsService {
                 }
                 const order = await tx.kitchenOrder.findFirst({
                     where: key,
-                    select: { id: true, status: true, startedAt: true, locationId: true, employeeId: true, updatedAt: true },
+                    select: { id: true, status: true, startedAt: true, locationId: true, employeeId: true, updatedAt: true, needsInstructionReview: true },
                 });
                 if (!order) throw new Error('Kitchen order not found.');
+                requireInstructionsRead(order);
                 if (order.status === 'PENDING' || order.status === 'HELD') {
                     throw ticketFail('TICKET_NOT_IN_KITCHEN', 'Confirm or release this ticket before assigning a chef.', 409);
                 }
@@ -925,7 +1035,7 @@ class RestaurantOpsService {
                 return tx.kitchenOrder.update({
                     where: {
                         ...key, status: order.status, locationId: order.locationId,
-                        employeeId: order.employeeId, updatedAt: order.updatedAt,
+                        employeeId: order.employeeId, updatedAt: order.updatedAt, needsInstructionReview: false,
                     },
                     data,
                 });
