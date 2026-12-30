@@ -417,12 +417,10 @@ async function fulfilmentForCheckout(prisma, { userId, business, fulfilment, add
     const food = business?.category === 'FOOD_BEVERAGE';
     const wanted = unsaid ? (food ? foodFulfilment({ addressId, deliveryNotes, items }) : 'PICKUP') : String(fulfilment).trim().toUpperCase();
     if (!FULFILMENTS.includes(wanted)) fail(400, 'INVALID_FULFILMENT', 'Choose pickup or delivery.');
-    const options = storeFulfilmentOptions(business);
+    requireFulfilment(business, wanted);
     if (wanted === 'PICKUP') {
-        if (!options.pickup) fail(409, 'PICKUP_UNAVAILABLE', 'This store does not offer pickup.');
         return { fulfilment: 'PICKUP', deliveryAddress: undefined };
     }
-    if (!options.delivery) fail(409, 'DELIVERY_UNAVAILABLE', 'This store does not deliver.');
     if (unsaid && isBlank(addressId) && !isBlank(deliveryNotes)) {
         // The typed text is the address. When it is too long for the address
         // line, the whole of it stays the delivery note as well.
@@ -439,14 +437,34 @@ async function fulfilmentForCheckout(prisma, { userId, business, fulfilment, add
     return { fulfilment: 'DELIVERY', deliveryAddress: addressSnapshot(address) };
 }
 
-/** What the store offers. Both, unless the store turned one off. */
+/** A restaurant can turn both off. Pausing QR orders later must not reopen either one. */
 function storeFulfilmentOptions(business) {
     const meta = business && business.businessMeta && typeof business.businessMeta === 'object' ? business.businessMeta : {};
     const own = meta.shopFulfilment && typeof meta.shopFulfilment === 'object' ? meta.shopFulfilment : {};
     const pickup = own.pickup !== false;
     const delivery = own.delivery !== false;
-    // A store cannot switch both off: then it still offers pickup.
-    return pickup || delivery ? { pickup, delivery } : { pickup: true, delivery: false };
+    // Keep the existing pickup fallback for a malformed Shop setting.
+    if (!pickup && !delivery && business?.category !== 'FOOD_BEVERAGE') return { pickup: true, delivery: false };
+    return { pickup, delivery };
+}
+
+function requireFulfilment(business, wanted) {
+    const options = storeFulfilmentOptions(business);
+    if (wanted === 'PICKUP' && !options.pickup) fail(409, 'PICKUP_UNAVAILABLE', 'This store does not offer pickup.');
+    if (wanted === 'DELIVERY' && !options.delivery) fail(409, 'DELIVERY_UNAVAILABLE', 'This store does not deliver.');
+}
+
+// Checkout can wait on a dish or stock hold after reading the settings. Take
+// the same profile lock as the settings writer, shared until this order commits.
+async function confirmFoodFulfilment(tx, business, wanted) {
+    if (business.category !== 'FOOD_BEVERAGE') return;
+    const [current] = await tx.$queryRaw`
+        SELECT "category"::text, "businessMeta", "isSuspended", "isPausedByOwner"
+        FROM "BusinessProfile" WHERE "id" = ${business.id} FOR SHARE`;
+    if (!current || current.category !== business.category || current.isSuspended || current.isPausedByOwner) {
+        fail(409, 'STORE_UNAVAILABLE', 'This restaurant is no longer taking this order.');
+    }
+    requireFulfilment(current, wanted);
 }
 
 // Only store names of delivery services. Never put credentials, addresses or
@@ -479,13 +497,13 @@ function staffOptions(business) {
 async function readStoreOptions(prisma, businessProfileId, staff = false) {
     const business = await prisma.businessProfile.findUnique({
         where: { id: String(businessProfileId) },
-        select: { id: true, isSuspended: true, businessMeta: true },
+        select: { id: true, category: true, isSuspended: true, businessMeta: true },
     });
     if (!business || business.isSuspended) fail(404, 'STORE_NOT_FOUND', 'Store not found.');
     return staff ? staffOptions(business) : storeFulfilmentOptions(business);
 }
 
-/** Staff turn pickup or delivery on or off. At least one stays on. */
+/** Only a restaurant taking table QR orders can turn off the last off-site option. */
 async function writeStoreOptions(prisma, businessProfileId, body) {
     const want = {};
     if (body && Object.hasOwn(body, 'deliveryPlan')) want.deliveryPlan = deliveryPlan(body.deliveryPlan);
@@ -497,12 +515,17 @@ async function writeStoreOptions(prisma, businessProfileId, body) {
     }
     return prisma.$transaction(async (tx) => {
         // businessMeta holds other settings too: lock, re-read, merge.
-        const [row] = await tx.$queryRaw`SELECT "businessMeta" FROM "BusinessProfile" WHERE "id" = ${businessProfileId} FOR UPDATE`;
+        const [row] = await tx.$queryRaw`
+            SELECT "category"::text, "selfServiceDineIn", "businessMeta"
+            FROM "BusinessProfile" WHERE "id" = ${businessProfileId} FOR UPDATE`;
         if (!row) fail(404, 'STORE_NOT_FOUND', 'Store not found.');
         const meta = row.businessMeta && typeof row.businessMeta === 'object' ? row.businessMeta : {};
-        const current = staffOptions({ businessMeta: meta });
+        const current = staffOptions(row);
         const next = { ...current, ...want };
-        if (!next.pickup && !next.delivery) fail(409, 'FULFILMENT_NEEDS_ONE', 'Keep pickup or delivery on.');
+        if (!next.pickup && !next.delivery && (current.pickup || current.delivery)) {
+            if (row.category !== 'FOOD_BEVERAGE') fail(409, 'FULFILMENT_NEEDS_ONE', 'Keep pickup or delivery on.');
+            if (row.selfServiceDineIn !== true) fail(409, 'DINE_IN_REQUIRED', 'Turn on table QR ordering before turning off both pickup and delivery.');
+        }
         await tx.businessProfile.update({
             where: { id: businessProfileId },
             data: { businessMeta: { ...meta, shopFulfilment: { ...next, updatedAt: new Date().toISOString() } } },
@@ -1108,6 +1131,7 @@ module.exports = {
     readStoreOptions,
     writeStoreOptions,
     fulfilmentForCheckout,
+    confirmFoodFulfilment,
     listAddresses,
     createAddress,
     updateAddress,

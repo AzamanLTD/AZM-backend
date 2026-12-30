@@ -248,6 +248,43 @@ run('bookings and the queue (real PostgreSQL)', () => {
         });
         const shown = async (r, id) => (await eat.get(r.owner, '/business-os/shop/orders')).body.orders.find((o) => o.id === id);
 
+        test('a restaurant can serve tables alone without taking pickup or delivery orders', async () => {
+            const r = await eat.restaurant();
+            const guest = await eat.user('g');
+            const waiter = await eat.staff(r.profile, 'WAITER');
+            const settings = '/business-os/shop/fulfilment-settings';
+            const store = `/storefront/${r.profile.id}`;
+            const off = { pickup: false, delivery: false };
+            expect((await eat.patch(waiter, settings, off)).status).toBe(403);
+            expect((await eat.patch(r.owner, settings, { delivery: false })).status).toBe(200);
+            expect(await eat.patch(r.owner, settings, { pickup: false })).toMatchObject({ status: 200, body: { options: off } });
+            expect((await eat.get(waiter, settings)).body.options).toEqual(off);
+            expect((await eat.get(null, store + '/fulfilment-options')).body.options).toEqual(off);
+            expect(await order(r, guest)).toMatchObject({ status: 409, body: { code: 'PICKUP_UNAVAILABLE' } });
+            expect(await order(r, guest, { deliveryNotes: 'High Street' }))
+                .toMatchObject({ status: 409, body: { code: 'DELIVERY_UNAVAILABLE' } });
+            for (const fulfilment of ['PICKUP', 'DELIVERY']) {
+                const result = await eat.post(guest, store + '/order', { productId: r.water.id, currency: 'GHS', fulfilment });
+                expect(result).toMatchObject({ status: 409, body: { code: fulfilment + '_UNAVAILABLE' } });
+            }
+            expect(await db.businessOrder.count({ where: { businessProfileId: r.profile.id } })).toBe(0);
+
+            const qr = await eat.get(r.owner, `/business-os/restaurant/tables/${r.t1.id}/qr`);
+            const joined = await eat.post(guest, `/dine-in/tables/${qr.body.qr.token}/join`, {});
+            expect(joined.status).toBe(201);
+            const dish = await eat.post(guest, `/dine-in/tabs/${joined.body.tab.id}/customer-items`, {
+                productId: r.water.id, quantity: 1,
+            });
+            expect(dish.status).toBe(201);
+
+            await db.businessProfile.update({ where: { id: r.profile.id }, data: { selfServiceDineIn: false } });
+            expect((await eat.get(null, store + '/fulfilment-options')).body.options).toEqual(off);
+            expect(await order(r, guest)).toMatchObject({ status: 409, body: { code: 'PICKUP_UNAVAILABLE' } });
+            expect((await eat.patch(r.owner, settings, { pickup: true })).status).toBe(200);
+            expect(await eat.patch(r.owner, settings, off)).toMatchObject({ status: 409, body: { code: 'DINE_IN_REQUIRED' } });
+            expect((await order(r, guest)).status).toBe(201);
+        });
+
         test('an order that names no way but holds an address is a delivery, and staff read each part apart', async () => {
             const r = await eat.restaurant();
             const guest = await eat.user('g');

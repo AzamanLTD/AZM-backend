@@ -7,6 +7,8 @@ $env:NODE_PATH = Join-Path $env:TEMP 'azm-floor-lab24/node_modules'
 powershell.exe -NoProfile -File test-support/work-handoffs.ps1 -Portal ../release-businessPortal -App ../app-review-2 -Cases menu -Rounds 2
 ~~~
 
+The owner also switches the restaurant to table service only, then restores takeaway. A waiter cannot make that change. The signed-out Flutter client reads the same service choices as the welcome after each write. This verifies ordering availability separately from dish stock.
+
 The runner checks the signed-out Flutter menu at both scopes after each change. Invalid flags must return 400 and leave the dish sold out. The test uses the actual clients and server with synthetic local accounts.
 
 For manual runs, use one PowerShell terminal per repository, with dependencies installed and the backend Prisma client generated. Leave ports 55494 and 53128 free. No external database or account is needed.

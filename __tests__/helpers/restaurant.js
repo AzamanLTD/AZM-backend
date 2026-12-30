@@ -38,6 +38,7 @@ function restaurantWorld(db, tag) {
     app.use('/api/business-os', require('../../routes/businessOSPosRoutes'));
     app.use('/api/business-os', require('../../routes/shopFulfilmentRoutes').staffRouter);
     app.use('/api/storefront', require('../../routes/storefrontCheckoutIntegrityRoutes'));
+    app.use('/api/storefront', require('../../routes/shopFulfilmentRoutes').publicRouter);
     app.use('/api/storefront', require('../../routes/storefrontRoutes'));
 
     const as = (user) => { global.__EAT_USER__ = user ? { id: user.id, username: user.username } : null; };
