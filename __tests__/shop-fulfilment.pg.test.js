@@ -244,6 +244,41 @@ run('shop fulfilment (PostgreSQL)', () => {
         }
     });
 
+    it('requires the exact delivery fee reviewed by staff before dispatch or switching service', async () => {
+        const order = await rawOrder({ currency: 'GHS', amountGhs: '80', amountUsdc: null,
+            fulfilment: 'DELIVERY', paymentMode: 'DIRECT', awaitingShop: false });
+        const args = { businessProfileId: biz.id, orderId: order.id };
+        const courier = { kind: 'IN_HOUSE' };
+        const backup = { kind: 'COURIER', name: 'Parcel Desk' };
+        const change = expectedDeliveryFeeVersion => service.chooseCourier(prisma, {
+            ...args, previous: courier, courier: backup, expectedDeliveryFeeVersion,
+        });
+        const dispatch = expectedDeliveryFeeVersion => service.moveStage(prisma, {
+            ...args, stage: 'OUT_FOR_DELIVERY', actorId: owner.id, expectedCourier: courier, expectedDeliveryFeeVersion,
+        });
+        await service.writeStoreOptions(prisma, biz.id, { delivery: true, deliveryPlan: { inHouse: true, couriers: [backup.name] } });
+        try {
+            await service.chooseCourier(prisma, { ...args, courier, previous: null, expectedDeliveryFeeVersion: null });
+            const quote = { courier, amountGhs: '6.50' };
+            for (const version of [0, 1]) {
+                await service.deliveryFee(prisma, { ...args, userId: owner.id, input: { ...quote, version } });
+            }
+            await service.deliveryFee(prisma, { orderId: order.id, userId: kofi.id, deciding: true,
+                input: { ...quote, version: 2, decision: 'ACCEPTED' } });
+            for (const action of [change, dispatch]) {
+                await expectRefusal(action('2'), 400, 'INVALID_DELIVERY_FEE');
+                await expectRefusal(action(null), 409, 'FEE_CHANGED');
+                await expectRefusal(action(1), 409, 'FEE_CHANGED');
+            }
+            const saved = await service.staffOrder(prisma, args);
+            expect(saved).toMatchObject({ courier, deliveryFee: { version: 2, status: 'ACCEPTED' }, history: [] });
+            expect((await dispatch(2)).stage).toBe('OUT_FOR_DELIVERY');
+        } finally {
+            await prisma.businessProfile.update({ where: { id: biz.id }, data: { businessMeta: {} } });
+            await prisma.businessOrder.delete({ where: { id: order.id } });
+        }
+    });
+
     it('chooses only configured services and prevents competing assignments and customer leaks', async () => {
         const home = await service.createAddress(prisma, ama.id, { line1: '13 West Rd' });
         const res = await checkout(ama.id, cart({ fulfilment: 'DELIVERY', addressId: home.id }));
@@ -442,6 +477,55 @@ run('shop fulfilment (PostgreSQL)', () => {
         const done = await service.handOver(prisma, { businessProfileId: biz.id, orderId: null, code: fresh.pickupQr, collected: true, actorId: owner.id });
         expect(done).toMatchObject({ status: 'COMPLETED', stage: 'HANDED_OVER' });
         await expectRefusal(service.refreshPickupCode(prisma, { userId: kofi.id, orderId }), 409, 'ORDER_CLOSED');
+    });
+
+    // Complete another request after the staff read, before its write. Use a
+    // real second query instead of timing a race with sleep.
+    const afterRead = (id, change) => {
+        let ran = false;
+        return prisma.$extends({ query: { businessOrder: {
+            async findFirst({ args, query }) {
+                const row = await query(args);
+                if (!ran && row?.id === id) {
+                    ran = true;
+                    await change();
+                }
+                return row;
+            },
+        } } });
+    };
+
+    it.each([
+        ['AWAITING_PAYMENT', 'PICKUP', true],
+        ['AWAITING_PAYMENT', 'DELIVERY', true],
+        ['PAID', 'PICKUP', true],
+        ['AWAITING_PAYMENT', 'PICKUP', false],
+    ])('code renewal wins over an in-flight %s %s handover, correct code %s', async (status, fulfilment, correct) => {
+        const order = await rawOrder({ fulfilment, paymentMode: 'DIRECT', status });
+        const orderId = order.id;
+        const staff = afterRead(orderId, () => service.refreshPickupCode(prisma, { userId: kofi.id, orderId }));
+        const original = service.pickupCodeFor(orderId);
+        const code = correct ? original : (original === '000000' ? '111111' : '000000');
+        await expectRefusal(service.handOver(staff, {
+            businessProfileId: biz.id, orderId, code, actorId: owner.id, collected: true,
+        }), 409, 'ORDER_CHANGED');
+        expect(await prisma.businessOrder.findUnique({ where: { id: orderId } })).toMatchObject({
+            status, pickupCodeVersion: 1, pickupFailedAttempts: 0, pickupLockedAt: null, handedOverById: null, deliveredAt: null,
+        });
+    });
+
+    it('stops a handover if another worker reassigned a delivery after the review', async () => {
+        const order = await rawOrder({ fulfilment: 'DELIVERY', paymentMode: 'DIRECT', shopCourier: { kind: 'IN_HOUSE' } });
+        const rider = { kind: 'COURIER', name: 'Parcel Desk' };
+        const staff = afterRead(order.id, () => prisma.businessOrder.update({
+            where: { id: order.id }, data: { shopCourier: rider },
+        }));
+        await expectRefusal(service.handOver(staff, {
+            businessProfileId: biz.id, orderId: order.id, code: service.pickupCodeFor(order.id), actorId: owner.id, collected: true,
+        }), 409, 'ORDER_CHANGED');
+        expect(await prisma.businessOrder.findUnique({ where: { id: order.id } })).toMatchObject({
+            status: 'AWAITING_PAYMENT', shopCourier: rider, handedOverById: null, deliveredAt: null,
+        });
     });
 
     it('hands a paid order over in one write: delivered and handed over together', async () => {

@@ -129,6 +129,7 @@ staff.post('/shop/orders/:orderId/stage', requirePermission(['orders.manage']), 
         orderId: req.params.orderId,
         stage: req.body?.stage,
         expectedCourier: req.body?.expectedCourier,
+        expectedDeliveryFeeVersion: req.body?.expectedDeliveryFeeVersion,
         actorId: req.user.id,
         onMoved: (moved) => setImmediate(() => notices.stageReached(req.app, moved, moved.businessProfile?.businessName)),
     });
@@ -160,6 +161,7 @@ staff.post('/shop/orders/:orderId/courier', requirePermission(['orders.manage'])
     const order = await service.chooseCourier(prismaOf(req), {
         businessProfileId: req.businessProfileId, orderId: req.params.orderId,
         courier: req.body?.courier, previous: req.body?.previous,
+        expectedDeliveryFeeVersion: req.body?.expectedDeliveryFeeVersion,
     });
     res.json({ success: true, order });
 }));
