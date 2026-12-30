@@ -21,6 +21,7 @@ const AREAS = [
   [/^\/api\/(?:business|businesses)(?:\/|$)/i, 'Businesses'],
   [/^\/api\/(?:friends|conversations|group-chats|messages|direct-messages|chat-upload|chat)(?:\/|$)/i, 'Messaging'],
 ];
+const SUMMARY = /^\/api\/admin\/system-health\/(overview|attention)\/?$/i;
 const OMIT = /^\/(?:healthz?|readyz|app-version|api\/admin\/system-health(?:\/.*)?)\/?$/i;
 
 function classify(status, durationMs, invalidJson) {
@@ -86,11 +87,18 @@ function createRecentRequests(now = Date.now) {
 
   function observe(req, res, next) {
     const path = req.path?.replace(/^\/api\/v[0-9]+(?=\/)/i, '/api');
-    if (!path || OMIT.test(path) || req.method === 'OPTIONS') return next();
+    if (!path || req.method === 'OPTIONS') return next();
+    // Healthy dashboard polls and the request viewer itself should not
+    // crowd out customer activity. Keep failures of the two summaries
+    // visible without retaining the address of the person monitoring them.
+    const summaryRead = req.method === 'GET' && SUMMARY.exec(path)?.[1].toLowerCase();
+    if (!summaryRead && OMIT.test(path)) return next();
     const start = now();
     const method = METHODS.has(req.method) ? req.method : 'OTHER';
-    const area = AREAS.find(([pattern]) => pattern.test(path))?.[1] || 'Other';
-    const address = addressOf(req.ip);
+    const area = summaryRead
+      ? (summaryRead === 'overview' ? 'System overview' : 'Admin queues')
+      : AREAS.find(([pattern]) => pattern.test(path))?.[1] || 'Other';
+    const address = summaryRead ? null : addressOf(req.ip);
     function record() {
       res.removeListener('finish', record);
       res.removeListener('close', record);
@@ -98,6 +106,7 @@ function createRecentRequests(now = Date.now) {
       const durationMs = Math.max(0, time - start);
       const status = res.writableFinished ? res.statusCode : null;
       const signal = classify(status, durationMs, res.locals.invalidJson === true);
+      if (summaryRead && signal === 'ok') return;
       prune(time);
       count(time, signal);
       const list = signal === 'ok' ? normal : issues;
