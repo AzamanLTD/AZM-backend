@@ -4535,13 +4535,14 @@ model ShoppingCode {
 /// A basket while a till rings it up, with a customer beside it
 /// (services/till/liveBasket.js). It is not a sale: the sale is a BusinessOrder.
 model TillBasket {
+  nearby            TillNearby?
   id                String   @id @default(uuid())
   businessProfileId String
   locationId        String?
   cashierId         Int
   /// Who showed the code, or who was asked. NULL: asked by a number nobody has.
   customerId        Int?
-  /// CODE (they showed it) or ASKED (their phone was asked, and they said yes).
+  /// CODE (they showed it), ASKED (full number) or PRESENCE (outlet opt-in and phone confirmation).
   connectedBy       String   @db.VarChar(8)
   /// ASKING, LIVE, DONE (became a sale) or CLOSED.
   status            String   @db.VarChar(8)
@@ -9918,12 +9919,23 @@ model PresenceChallenge {
   @@index([userId, createdAt])
 }
 
+model TillNearby {
+  sessionId String          @id
+  expiresAt DateTime        @db.Timestamptz(3)
+  basketId  String?         @unique
+  session   PresenceSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  basket    TillBasket?     @relation(fields: [basketId], references: [id], onDelete: Cascade)
+
+  @@index([expiresAt])
+}
+
 // A person at a business location for a while. role CUSTOMER or STAFF;
 // method BEACON, VENUE_SIGNAL or GPS; signal names the exact evidence
 // (BEACON, DINE_IN_TAB, STAY_CHECKIN, SHIFT, GPS). Open while endedAt is NULL
 // and expiresAt is ahead. A person has at most one open session: a new one
 // ends the others.
 model PresenceSession {
+  nearby            TillNearby?
   id                String    @id @default(uuid())
   userId            Int
   businessProfileId String

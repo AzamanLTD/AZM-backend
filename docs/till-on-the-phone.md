@@ -4,6 +4,38 @@ What a cashier rings up appears on the customer's own phone, item by item, and t
 receipt stays there. No paper is needed. Code: `services/till/`,
 `routes/tillLiveRoutes.js`.
 
+## Receiving a receipt at a beacon till
+
+The beacon broadcasts an identifier. The online customer app resolves the observation
+through Presence and offers a separate choice to receive a basket at that outlet.
+Opening a store alone does not opt anybody in. Discovery consent is required. Venue
+sharing is independent. A GPS fix, a staff session or an open table alone cannot qualify.
+
+1. Read `GET /api/me/till-baskets/nearby?sessionId=...` and set the choice with
+   `POST /api/me/till-baskets/nearby` using a session ID and a boolean `enabled`.
+   Only the shopper gets their four digits. A repeated tap does not prolong the
+   five-minute window, which also ends with the visit.
+2. Submit the four digits as a string and an explicit `locationId` to
+   `POST /api/business-os/pos/live`. The server checks cashier access, rollout
+   gates and active offers at this branch. It rejects ambiguous or unavailable
+   matches with the same fallback. No cashier can request a list of visitors.
+3. A single match creates an anonymous request for up to three minutes. Only the
+   intended account can say yes. Accepting consumes the offer and starts the
+   ordinary live basket. The cashier may already have entered items. The shopper
+   receives the current basket on approval and subsequent changes as they happen.
+   The shopper can withdraw an offer, reject a request or leave a live basket.
+4. A sale while still waiting closes the request without attributing the receipt.
+   A branch mismatch rejects checkout. A confirmed sale records the ordinary
+   phone-approved receipt. The visit and four digits grant no payment authority.
+
+The migration `20270106140000_till_nearby` adds a short-lived grant table with
+references to Presence and the pending basket. No suffix is persisted in that
+table. Expired offers are ignored immediately and pruned in bounded batches.
+Apply the migration before enabling the feature. The build and server Presence
+switches and existing till rollout remain necessary. Check two phones with the
+same suffix, a branch change, permission denial and an interrupted connection on
+real equipment before rollout. The six-digit code and QR remain independent.
+
 ## The rules
 
 - **Nobody is put on a basket without their yes.** Showing the shopping code is the

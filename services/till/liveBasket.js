@@ -27,6 +27,7 @@ const { emitUser, EVENTS } = require('../../src/sockets/liveChannels');
 const { AttemptLimitStore } = require('../attemptLimitStore');
 const { tellPerson } = require('../tellBusiness');
 const { readShown, digestOf, countingWrongOnes } = require('./shoppingCode');
+const nearby = require('./nearby');
 const { testingTag } = require('../testingBusiness');
 
 const LIVE_MS = 30 * 60 * 1000;
@@ -77,7 +78,7 @@ async function forCustomer(prisma, row) {
     ]);
     const theirs = ['LIVE', 'DONE'].includes(state.status);
     return {
-        id: row.id, ...state, revision: row.revision, connectedBy: row.connectedBy, shop: shopShown(shop), branch: place?.label || null,
+        id: row.id, ...state, revision: row.revision, connectedBy: row.connectedBy, shop: shopShown(shop), locationId: row.locationId, branch: place?.label || null,
         ...contents(theirs ? row.basket : null), orderId: row.orderId, expiresAt: row.expiresAt, updatedAt: row.updatedAt,
     };
 }
@@ -114,10 +115,17 @@ async function useCode(tx, { businessProfileId, cashierId, locationId, shown }) 
 }
 
 /** The answer is the same whether or not somebody has this number. */
-async function askByNumber(app, prisma, { businessProfileId, cashierId, locationId, number }) {
+async function askByNumber(app, prisma, { businessProfileId, cashierId, locationId, number, digits, authority }) {
     const store = new AttemptLimitStore(prisma);
     if (await store.count(`till-ask:user:${cashierId}`, ASK_WINDOW_MS) > ASKS_BY_CASHIER) {
         fail(429, 'TOO_MANY_ASKS', 'Too many numbers were tried. Ask the customer to show their shopping code.');
+    }
+    if (digits) {
+        const row = await nearby.claim(prisma, { businessProfileId, cashierId, locationId, digits, authority,
+            askMs: ASK_MS, windowMs: ASK_WINDOW_MS, maxAsks: ASKS_OF_PERSON });
+        await store.giveBack(`till-ask:user:${cashierId}`).catch(() => {});
+        await notifyAsked(app, prisma, row);
+        return row;
     }
     const person = await prisma.user.findFirst({ where: { azamanId: number, isDeleted: false }, select: { id: true } });
     if (person?.id === cashierId) fail(403, 'OWN_ACCOUNT', 'You cannot ring up your own shopping on your own account.');
@@ -125,28 +133,42 @@ async function askByNumber(app, prisma, { businessProfileId, cashierId, location
     const row = await prisma.tillBasket.create({
         data: { businessProfileId, locationId, cashierId, customerId: asked ? person.id : null, connectedBy: 'ASKED', status: 'ASKING', expiresAt: later(ASK_MS) },
     });
-    if (asked) {
-        const shop = await prisma.businessProfile.findUnique({ where: { id: businessProfileId }, select: { businessName: true } });
-        await tellPerson(app, {
-            userId: person.id, title: `${shop.businessName} wants to show you your basket`, body: 'Are you at their till now? Open to say yes.',
-            payload: { route: '/till-basket', action: 'OPEN_TILL_BASKET', type: 'TILL_BASKET', side: 'CUSTOMER', basketId: row.id },
-        });
-    }
+    if (asked) await notifyAsked(app, prisma, row);
     return row;
 }
 
+async function notifyAsked(app, prisma, row) {
+    const shop = await prisma.businessProfile.findUnique({ where: { id: row.businessProfileId }, select: { businessName: true } });
+    await tellPerson(app, {
+        userId: row.customerId, title: `${shop.businessName} wants to show you your basket`, body: 'Are you at their till now? Open to say yes.',
+        payload: { route: '/till-basket', action: 'OPEN_TILL_BASKET', type: 'TILL_BASKET', side: 'CUSTOMER', basketId: row.id },
+    });
+}
+
+async function nearbyPreference(prisma, userId, sessionId, enabled) {
+    const result = await nearby.preference(prisma, userId, sessionId, enabled);
+    if (result.closed) {
+        await showCustomer(prisma, result.closed);
+        await showTill(prisma, result.closed);
+    }
+    return { nearby: result.nearby };
+}
+
 /** The basket, for the till. `code`: six digits, the scanned QR, or an Azaman number. */
-async function connect(app, { businessProfileId, cashierId, code, locationId = null }) {
+async function connect(app, { businessProfileId, cashierId, code, locationId = null, authority }) {
     const prisma = app.get('prisma');
     const shown = readShown(code);
     if (!shown) fail(400, 'CODE_NOT_READ', 'Scan the customer\'s code, or type its six digits.');
+    if (shown.kind === 'nearby' && (typeof locationId !== 'string' || !locationId.trim())) {
+        fail(400, 'BRANCH_REQUIRED', 'Choose the branch first.');
+    }
     if (locationId !== null && !await prisma.businessLocation.findFirst({ where: { id: String(locationId), businessProfileId, isActive: true }, select: { id: true } })) {
         fail(400, 'BRANCH_NOT_FOUND', 'This branch is not one of yours, or it is closed.');
     }
     await clearOld(prisma);
     const at = { businessProfileId, cashierId, locationId };
-    const row = shown.kind === 'number'
-        ? await askByNumber(app, prisma, { ...at, number: shown.value })
+    const row = ['number', 'nearby'].includes(shown.kind)
+        ? await askByNumber(app, prisma, { ...at, number: shown.value, digits: shown.kind === 'nearby' ? shown.value : null, authority })
         : await countingWrongOnes(prisma, at, () => prisma.$transaction((tx) => useCode(tx, { ...at, shown })));
     await showCustomer(prisma, row);
     return forTill(prisma, row);
@@ -228,7 +250,11 @@ async function letGo(prisma, at) {
 
 async function sayYes(prisma, at) {
     const asked = await ofCustomer(prisma, at);
-    await prisma.tillBasket.updateMany({ where: { id: asked.id, status: 'ASKING', expiresAt: { gt: new Date() } }, data: { status: 'LIVE', expiresAt: later(LIVE_MS) } });
+    if (asked.connectedBy === 'PRESENCE' && stateOf(asked).status === 'ASKING') {
+        await nearby.approve(prisma, asked, later(LIVE_MS));
+    } else if (asked.connectedBy !== 'PRESENCE') {
+        await prisma.tillBasket.updateMany({ where: { id: asked.id, status: 'ASKING', expiresAt: { gt: new Date() } }, data: { status: 'LIVE', expiresAt: later(LIVE_MS) } });
+    }
     const row = await ofCustomer(prisma, at);
     if (stateOf(row).status === 'CLOSED') fail(409, 'BASKET_CLOSED', 'The shop is not waiting for you any more.', { basket: await forCustomer(prisma, row) });
     await showTill(prisma, row);
@@ -258,15 +284,18 @@ async function openForCustomer(prisma, userId) {
  * so "Not mine" comes either before it or after it. Returns { customerId, keptBy }
  * when the receipt is theirs, and null when the sale is nobody's.
  */
-async function settle(tx, { basketId, businessProfileId, cashierId, orderId }) {
+async function settle(tx, { basketId, businessProfileId, cashierId, orderId, locationId }) {
     if (typeof basketId !== 'string' || !basketId) return null;
     const [row] = await tx.$queryRaw`
-        SELECT "id", "customerId", "connectedBy", "status", "expiresAt", "closedBy" FROM "TillBasket"
+        SELECT "id", "locationId", "customerId", "connectedBy", "status", "expiresAt", "closedBy" FROM "TillBasket"
          WHERE "id" = ${basketId} AND "businessProfileId" = ${businessProfileId} AND "cashierId" = ${cashierId} FOR UPDATE`;
     if (!row) return null;
+    if (row.connectedBy === 'PRESENCE' && row.locationId !== locationId) {
+        fail(409, 'WRONG_BRANCH', 'Return to the branch where this basket was opened.');
+    }
     if (stateOf(row).status === 'LIVE' && row.customerId !== null) {
         await tx.tillBasket.update({ where: { id: row.id }, data: { status: 'DONE', orderId } });
-        return { customerId: row.customerId, keptBy: row.connectedBy };
+        return { customerId: row.customerId, keptBy: row.connectedBy === 'PRESENCE' ? 'ASKED' : row.connectedBy };
     }
     // Asked and not answered: the sale is made, so there is nothing left to say yes to.
     if (OPEN.includes(row.status)) await tx.tillBasket.update({ where: { id: row.id }, data: { status: 'CLOSED', closedBy: 'SHOP' } });
@@ -291,6 +320,6 @@ const show = async (prisma, at) => forTill(prisma, await ofTill(prisma, at));
 const showTo = async (prisma, at) => forCustomer(prisma, await ofCustomer(prisma, at));
 
 module.exports = {
-    connect, change, letGo, show, sayYes, notMine, showTo, openForCustomer, settle, announceSale,
+    nearbyPreference, connect, change, letGo, show, sayYes, notMine, showTo, openForCustomer, settle, announceSale,
     shownToShop, shopShown, PERSON, SHOP, LIVE_MS, ASK_MS, ASKS_OF_PERSON,
 };

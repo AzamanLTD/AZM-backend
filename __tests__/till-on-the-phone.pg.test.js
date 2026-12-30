@@ -150,6 +150,126 @@ run('the till on the customer\'s phone (PostgreSQL)', () => {
         expect((await connect((await code()).code, manager)).status).toBe(200);
     });
 
+    describe('last four at a beacon till', () => {
+        let locationId; let session;
+        const offer = (visit = session, enabled = true, user = ama) =>
+            world.call(user, 'post', '/me/till-baskets/nearby', { sessionId: visit.id, enabled });
+        const read = () => world.call(ama, 'get', `/me/till-baskets/nearby?sessionId=${session.id}`);
+        const requestBasket = (who = cashier) => connect('0007', who, { locationId });
+
+        async function visit(user, branch) {
+            await db.user.update({ where: { id: user.id }, data: { azamanId: `AZM-${String(user.id).padStart(5, '0').slice(-5)}0007` } });
+            const place = { locationId: branch, businessProfileId: shop.biz.id };
+            const ibeaconUuid = require('node:crypto').randomBytes(16).toString('hex');
+            const beaconKey = `IBEACON:${ibeaconUuid}:11:42`;
+            await db.presenceBeacon.create({ data: { ...place, label: 'Counter', frameType: 'IBEACON', beaconKey, ibeaconUuid, major: 11, minor: 42 } });
+            await db.presencePreference.create({ data: { userId: user.id, nearbyDiscovery: true, shareWithVenue: false, consentVersion: 1 } });
+            const presence = require('../services/presence/presenceService');
+            const { challengeId, nonce } = await presence.issueChallenge(db, user.id);
+            const resolved = await presence.resolve(db, user.id, { challengeId, nonce,
+                observations: [{ beaconKey, rssiBucket: 'STRONG', sampleCount: 4, observedAt: new Date().toISOString() }],
+            });
+            expect(resolved.session).toMatchObject({ role: 'CUSTOMER', method: 'BEACON', locationId: branch });
+            return resolved.session;
+        }
+
+        beforeEach(async () => {
+            locationId = shop.places[0].id;
+            await db.$executeRaw`UPDATE "GlobalSettings" SET "presenceEnabled" = true WHERE id = 1`;
+            session = await visit(ama, locationId);
+        });
+        afterEach(async () => {
+            await db.$executeRaw`UPDATE "GlobalSettings" SET "presenceEnabled" = false WHERE id = 1`;
+            await db.presenceSession.deleteMany({ where: { businessProfileId: shop.biz.id } });
+        });
+
+        test('a grant, a choice on the right phone, live prices and one kept receipt', async () => {
+            expect((await read()).body.nearby.enabled).toBe(false);
+            expect((await requestBasket()).body.code).toBe('NEARBY_UNAVAILABLE');
+            expect((await offer(session, true, manager)).status).toBe(409);
+            const result = await offer();
+            expect(result.body).toMatchObject({ nearby: { sessionId: session.id, enabled: true, lastFour: '0007' } });
+            expect(Date.parse(result.body.nearby.expiresAt)).toBeLessThanOrEqual(Date.now() + 300000);
+            expect((await read()).body).toEqual(result.body);
+            expect((await connect('0007')).body.code).toBe('BRANCH_REQUIRED');
+            const { body } = await requestBasket();
+            expect(body).toMatchObject({ basket: { customer: null, connectedBy: 'PRESENCE', status: 'ASKING', locationId } });
+            const { basket } = body;
+            await ring(basket, 1, [[rice, 1]]);
+            expect((await phone(basket)).body.basket).toMatchObject({ locationId, lines: [], totalGhs: null });
+            expect((await phone(basket, 'yes', manager)).status).toBe(404);
+            expect((await phone(basket, 'yes')).body.basket).toMatchObject({ status: 'LIVE', totalGhs: '20.00' });
+            expect(told(cashier, 'till_customer_changed').at(-1).customer.name).toBe('Ama');
+            expect((await read()).body.nearby.enabled).toBe(false);
+            expect((await requestBasket()).status).toBe(409);
+            await ring(basket, 2, [[rice, 2]]);
+            expect(told(ama, 'till_basket_changed').at(-1).totalGhs).toBe('40.00');
+            const sold = await sell([[rice, 2]], { locationId, liveBasketId: basket.id });
+            expect(sold.body).toMatchObject({ success: true });
+            expect((await world.call(ama, 'get', '/me/till-receipts')).body.receipts).toMatchObject([{ orderId: sold.body.order.id, total: '40.00' }]);
+        });
+
+        test('collisions contact nobody and another outlet is excluded', async () => {
+            const other = await world.user();
+            const second = await visit(other, locationId);
+            await offer();
+            await offer(second, true, other);
+            expect((await requestBasket()).body.code).toBe('NEARBY_UNAVAILABLE');
+            expect(world.notices).toHaveLength(0);
+            await offer(second, false, other);
+            const branch = await db.businessLocation.create({ data: { businessProfileId: shop.biz.id, label: 'Second', address: 'Tema' } });
+            try {
+                const user = await world.user();
+                expect((await offer(await visit(user, branch.id), true, user)).status).toBe(200);
+                const { body: { basket } } = await requestBasket();
+                expect(basket.status).toBe('ASKING');
+                expect((await phone(basket, 'yes')).status).toBe(200);
+                expect((await sell([[rice, 1]], { locationId: branch.id, liveBasketId: basket.id })).body.code).toBe('WRONG_BRANCH');
+                expect((await phone(basket)).body.basket.status).toBe('LIVE');
+            } finally {
+                await db.businessLocation.delete({ where: { id: branch.id } });
+            }
+        });
+
+        test('only one till can ask and withdrawal closes the request even after rollout is paused', async () => {
+            await offer();
+            const results = await Promise.all([requestBasket(), requestBasket(manager)]);
+            expect(results.map(r => r.status).sort()).toEqual([200, 409]);
+            expect(world.notices).toHaveLength(1);
+            const basket = results.find(r => r.status === 200).body.basket;
+            await db.$executeRaw`UPDATE "GlobalSettings" SET "presenceEnabled" = false WHERE id = 1`;
+            expect((await phone(basket, 'yes')).status).toBe(409);
+            expect((await offer(session, false)).body.nearby.enabled).toBe(false);
+            expect((await phone(basket)).body.basket.status).toBe('CLOSED');
+        });
+
+        test.each([{ method: 'GPS' }, { role: 'STAFF' }, { endedAt: new Date() }, { expiresAt: new Date(0) }])(
+            'an ineligible visit cannot grant visibility %j', async data => {
+                await db.presenceSession.update({ where: { id: session.id }, data });
+                expect((await offer()).body.code).toBe('NEARBY_UNAVAILABLE');
+            });
+
+        test('a timed out offer, a retired beacon and a cashier without rights cannot contact a person', async () => {
+            await offer();
+            const observer = await world.staff(shop.biz, ['orders.view']);
+            expect((await requestBasket(observer)).status).toBe(403);
+            await db.$executeRaw`UPDATE "TillNearby" SET "expiresAt" = now() WHERE "sessionId" = ${session.id}`;
+            expect((await requestBasket()).body.code).toBe('NEARBY_UNAVAILABLE');
+            await offer();
+            await db.presenceBeacon.updateMany({ where: { locationId }, data: { retiredAt: new Date() } });
+            expect((await requestBasket()).body.code).toBe('NEARBY_UNAVAILABLE');
+            expect(world.notices).toHaveLength(0);
+        });
+
+        test('revoking discovery prevents approval of an earlier request', async () => {
+            await offer();
+            const { body: { basket } } = await requestBasket();
+            await db.presencePreference.update({ where: { userId: ama.id }, data: { nearbyDiscovery: false } });
+            expect((await phone(basket, 'yes')).body.code).toBe('NEARBY_UNAVAILABLE');
+            expect(told(cashier, 'till_customer_changed')).toHaveLength(0);
+        });
+    });
+
     test('an Azaman number only asks; the till learns nothing and sees nobody until the yes', async () => {
         await db.user.update({ where: { id: ama.id }, data: { azamanId: 'AZM-482719365' } });
         const nobody = (await connect('AZM-000000001')).body.basket;

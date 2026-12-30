@@ -55,7 +55,7 @@ till.use(protect, protectActive, requirePermission('orders.manage'));
 const atTill = (req) => ({ basketId: req.params.basketId, businessProfileId: req.businessProfileId, cashierId: req.user.id });
 
 till.post('/', handle(async (req) => ({
-    basket: await live.connect(req.app, { businessProfileId: req.businessProfileId, cashierId: req.user.id, code: req.body?.code, locationId: req.body?.locationId ?? null }),
+    basket: await live.connect(req.app, { businessProfileId: req.businessProfileId, cashierId: req.user.id, authority: { role: req.user.role, context: req.businessContext }, code: req.body?.code, locationId: req.body?.locationId ?? null }),
 })));
 till.get('/:basketId', handle(async (req) => ({ basket: await live.show(prismaOf(req), atTill(req)) })));
 till.put('/:basketId', handle(async (req) => live.change(prismaOf(req), { ...atTill(req), items: req.body?.items, change: req.body?.change })));
@@ -76,6 +76,8 @@ customer.post('/shopping-code', handle(async (req) => newShoppingCode(prismaOf(r
 customer.get('/till-baskets', handle(async (req) => ({
     baskets: await live.openForCustomer(prismaOf(req), req.user.id), codes: await codesFor(prismaOf(req), req.user),
 })));
+customer.get('/till-baskets/nearby', handle(req => live.nearbyPreference(prismaOf(req), req.user.id, req.query.sessionId)));
+customer.post('/till-baskets/nearby', handle(req => live.nearbyPreference(prismaOf(req), req.user.id, req.body?.sessionId, req.body?.enabled ?? null)));
 customer.get('/till-baskets/:basketId', handle(async (req) => ({ basket: await live.showTo(prismaOf(req), onPhone(req)) })));
 customer.post('/till-baskets/:basketId/yes', handle(async (req) => ({ basket: await live.sayYes(prismaOf(req), onPhone(req)) })));
 customer.post('/till-baskets/:basketId/not-mine', handle(async (req) => ({ basket: await live.notMine(prismaOf(req), onPhone(req)) })));
