@@ -373,6 +373,7 @@ function requirePermission(key, options = {}) {
             if (options.outlet || outletScopingEnabled()) {
                 const scope = await resolveOutletScope(prisma, {
                     userId: req.user.id, businessProfileId, isOwner: context.isBusinessOwner,
+                    strictAssignments: options.strictAssignments === true,
                 });
                 if (!options.outlet && scope.limited) {
                     return res.status(403).json({

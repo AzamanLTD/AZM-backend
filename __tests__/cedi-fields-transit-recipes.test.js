@@ -60,25 +60,48 @@ const token = (id) => jwt.sign({ id, tokenVersion: 0 }, process.env.JWT_SECRET);
 const call = (prisma, method, path) => request(app(prisma))[method](`/api/business-os${path}`).set('Authorization', `Bearer ${token(OWNER)}`);
 
 describe('parcel price in cedis', () => {
-    const cargoPrisma = () => {
+    const cargoPrisma = ({ tripStatus = 'SCHEDULED', suspended = false } = {}) => {
         const created = [];
-        const prisma = buildPrisma({
-            transitTrip: { findFirst: jest.fn(async () => ({ id: 'trip-1', businessProfileId: BIZ.id })) },
+        const parcel = {
+            id: 'p-1', businessProfileId: BIZ.id, transitTripId: 'trip-1', status: 'PENDING',
+            priceGhs: new Prisma.Decimal('10.00'), updatedAt: new Date('2026-01-01T00:00:00Z'), events: [],
+        };
+        const tx = {
+            $queryRaw: jest.fn(async (parts, first, second) => {
+                const query = parts.join('?');
+                if (query.includes('FROM "User"')) return [];
+                if (query.includes('FROM "TransitTrip"')) {
+                    return first === parcel.transitTripId && second === BIZ.id ? [{ status: tripStatus }] : [];
+                }
+                if (query.includes('FROM "BusinessProfile"') && first === BIZ.id) {
+                    return [{ ...BIZ, category: 'LOGISTICS', businessMeta: null, isSuspended: suspended }];
+                }
+                throw new Error('Unexpected parcel query');
+            }),
+            $queryRawUnsafe: jest.fn(async (_, id, businessId) =>
+                id === parcel.id && businessId === BIZ.id ? [{ id }] : []),
             cargoParcel: {
                 create: jest.fn(async ({ data }) => { created.push(data); return { id: 'p-1', ...data }; }),
+                findFirst: jest.fn(async ({ where }) =>
+                    where.id === parcel.id && where.businessProfileId === BIZ.id ? { ...parcel } : null),
+                update: jest.fn(async ({ where, data }) => {
+                    if (where.id !== parcel.id) throw new Error('Unexpected parcel');
+                    Object.assign(parcel, data);
+                    return { ...parcel };
+                }),
+            },
+            cargoParcelEvent: { create: jest.fn(async ({ data }) => data) },
+        };
+        const prisma = buildPrisma({
+            $transaction: jest.fn(async work => work(tx)),
+            cargoParcel: {
                 findMany: jest.fn(async () => [
                     { id: 'p-new', priceGhs: '45.50', priceUsdc: null },
                     { id: 'p-old', priceGhs: null, priceUsdc: '3.00' },
                 ]),
-                updateMany: jest.fn(async () => ({ count: 1 })),
-                findFirst: jest.fn(async () => ({ id: 'p-1', status: 'PENDING', priceGhs: '12.00', events: [] })),
             },
-            cargoParcelEvent: { create: jest.fn(async ({ data }) => data) },
         });
-        prisma.$queryRaw = jest.fn(async () => [{ category: 'LOGISTICS', businessMeta: null }]);
-        prisma.user.findMany = jest.fn(async () => []);
-        prisma.$transaction = jest.fn(async (work) => work(prisma));
-        return { prisma, created };
+        return { prisma, tx, created };
     };
     const body = { transitTripId: 'trip-1', senderName: 'A', receiverName: 'B', receiverPhone: '024', description: 'Box', weightKg: '3' };
 
@@ -86,6 +109,7 @@ describe('parcel price in cedis', () => {
         const { prisma, created } = cargoPrisma();
         const res = await call(prisma, 'post', '/transit/cargo').send({ ...body, priceGhs: '45.5' });
         expect(res.status).toBe(200);
+        expect(prisma.$transaction).toHaveBeenCalledTimes(1);
         expect(created).toHaveLength(1);
         expect(String(created[0].priceGhs)).toBe('45.5');
         expect(created[0].priceUsdc).toBeNull();
@@ -101,18 +125,30 @@ describe('parcel price in cedis', () => {
     });
 
     test.each([['-1'], ['12.345'], ['abc'], ['1e3']])('create refuses the cedi price %p', async (bad) => {
-        const { prisma } = cargoPrisma();
+        const { prisma, tx } = cargoPrisma();
         const res = await call(prisma, 'post', '/transit/cargo').send({ ...body, priceGhs: bad });
         expect(res.status).toBe(400);
         expect(res.body.code).toBe('CEDI_AMOUNT_INVALID');
-        expect(prisma.cargoParcel.create).not.toHaveBeenCalled();
+        expect(tx.cargoParcel.create).not.toHaveBeenCalled();
     });
 
     test('create with no price at all is refused rather than stored as 0', async () => {
-        const { prisma } = cargoPrisma();
+        const { prisma, tx } = cargoPrisma();
         const res = await call(prisma, 'post', '/transit/cargo').send(body);
         expect(res.status).toBe(400);
-        expect(prisma.cargoParcel.create).not.toHaveBeenCalled();
+        expect(tx.cargoParcel.create).not.toHaveBeenCalled();
+    });
+
+    test.each([
+        [{ tripStatus: 'DEPARTED' }, 409, 'TRIP_CLOSED'],
+        [{ suspended: true }, 403, 'CARGO_ACCESS_CHANGED'],
+    ])('intake checks the locked trip and operator before storing a price %o', async (options, status, code) => {
+        const { prisma, tx } = cargoPrisma(options);
+        const res = await call(prisma, 'post', '/transit/cargo').send({ ...body, priceGhs: '45.50' });
+        expect(res.status).toBe(status);
+        expect(res.body.code).toBe(code);
+        expect(tx.cargoParcel.create).not.toHaveBeenCalled();
+        expect(tx.cargoParcelEvent.create).not.toHaveBeenCalled();
     });
 
     test('the list carries priceGhs, null on an old parcel', async () => {
@@ -123,27 +159,62 @@ describe('parcel price in cedis', () => {
     });
 
     test('PATCH sets the cedi price inside the business only', async () => {
-        const { prisma } = cargoPrisma();
+        const { prisma, tx } = cargoPrisma();
         const res = await call(prisma, 'patch', '/transit/cargo/p-1').send({ priceGhs: 12 });
         expect(res.status).toBe(200);
-        const arg = prisma.cargoParcel.updateMany.mock.calls[0][0];
-        expect(arg.where).toEqual({ id: 'p-1', businessProfileId: BIZ.id });
+        expect(res.body.parcel.priceGhs).toBe('12.00');
+        expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+        expect(tx.$queryRawUnsafe).toHaveBeenCalledWith(expect.stringContaining('FOR UPDATE'), 'p-1', BIZ.id);
+        expect(tx.cargoParcel.findFirst.mock.calls[0][0].where).toEqual({ id: 'p-1', businessProfileId: BIZ.id });
+        const arg = tx.cargoParcel.update.mock.calls[0][0];
+        expect(arg.where).toEqual({ id: 'p-1' });
         expect(String(arg.data.priceGhs)).toBe('12');
         expectColumnsExist('CargoParcel', arg.data);
+        const event = tx.cargoParcelEvent.create.mock.calls[0][0].data;
+        expect(event).toMatchObject({ parcelId: 'p-1', actorId: OWNER, step: 'PRICE_CHANGED',
+            note: 'GHS 10.00 to GHS 12.00', at: arg.data.updatedAt });
+        expectColumnsExist('CargoParcelEvent', event);
+
+        const retry = await call(prisma, 'patch', '/transit/cargo/p-1').send({ priceGhs: '12.00' });
+        expect(retry.status).toBe(200);
+        expect(tx.cargoParcel.update).toHaveBeenCalledTimes(1);
+        expect(tx.cargoParcelEvent.create).toHaveBeenCalledTimes(1);
     });
 
     test('PATCH on another business parcel is a 404', async () => {
-        const { prisma } = cargoPrisma();
-        prisma.cargoParcel.updateMany.mockResolvedValueOnce({ count: 0 });
+        const { prisma, tx } = cargoPrisma();
         const res = await call(prisma, 'patch', '/transit/cargo/p-x').send({ priceGhs: '5' });
         expect(res.status).toBe(404);
+        expect(tx.cargoParcel.findFirst).toHaveBeenCalledWith({ where: { id: 'p-x', businessProfileId: BIZ.id } });
+        expect(tx.cargoParcel.update).not.toHaveBeenCalled();
+        expect(tx.cargoParcelEvent.create).not.toHaveBeenCalled();
+    });
+
+    test('PATCH cannot change a price after the operator was suspended', async () => {
+        const { prisma, tx } = cargoPrisma({ suspended: true });
+        const res = await call(prisma, 'patch', '/transit/cargo/p-1').send({ priceGhs: '5' });
+        expect(res.status).toBe(403);
+        expect(res.body.code).toBe('CARGO_ACCESS_CHANGED');
+        expect(tx.cargoParcel.update).not.toHaveBeenCalled();
+        expect(tx.cargoParcelEvent.create).not.toHaveBeenCalled();
+    });
+
+    test('PATCH cannot overwrite a price from a stale waybill review', async () => {
+        const { prisma, tx } = cargoPrisma();
+        const res = await call(prisma, 'patch', '/transit/cargo/p-1').send({
+            priceGhs: '5', expectedTripId: 'trip-1', expectedUpdatedAt: '2025-12-31T23:59:59.000Z',
+        });
+        expect(res.status).toBe(409);
+        expect(res.body.code).toBe('PARCEL_CHANGED');
+        expect(tx.cargoParcel.update).not.toHaveBeenCalled();
+        expect(tx.cargoParcelEvent.create).not.toHaveBeenCalled();
     });
 
     test('PATCH without a price is refused', async () => {
-        const { prisma } = cargoPrisma();
+        const { prisma, tx } = cargoPrisma();
         const res = await call(prisma, 'patch', '/transit/cargo/p-1').send({});
         expect(res.status).toBe(400);
-        expect(prisma.cargoParcel.updateMany).not.toHaveBeenCalled();
+        expect(tx.cargoParcel.update).not.toHaveBeenCalled();
     });
 });
 

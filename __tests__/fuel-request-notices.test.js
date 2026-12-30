@@ -34,6 +34,8 @@ test('the station owner and active employees with effective rights at this outle
             { ...worker(13, [right]), user: user(13, { isDeleted: true }) },
             { ...worker(14, [right]), user: user(14, { banStatus: 'BANNED' }) },
             { ...worker(15, [right]), businessProfileId: 'elsewhere' },
+            worker(16, ['*'], [assignment('north', [right], { expiresAt: new Date(0) })]),
+            worker(17, [right], [assignment('north', [], { role: { permissions: [right], businessProfileId: 'elsewhere' } })]),
         ],
     });
     expect(await recipients(db, station)).toEqual([1, 2, 3, 6, 7]);

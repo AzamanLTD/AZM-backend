@@ -40,6 +40,70 @@ run('the fuel board (PostgreSQL)', () => {
     const publicly = async () => (await w.get(owner, `/api/business/${biz.bizId}/locations`)).body.locations;
     const older = (at, hours) => w.db.fuelBoardEntry.updateMany({ where: { locationId: at.id }, data: { saidAt: new Date(Date.now() - hours * HOUR) } });
 
+    test('a station-only role cannot replay a former business-wide grant on any board write', async () => {
+        const board = require('../services/businessOS/fuelBoardService');
+        await say(one, 'PETROL', { isAvailable: true, priceGhs: '12.50' });
+        await say(two, 'PETROL', { isAvailable: true, priceGhs: '13.50' });
+        const actor = await w.staff(biz, ['fuel.board.manage']);
+        const role = await w.db.businessRole.create({
+            data: { businessProfileId: biz.id, key: 'station', label: 'Station', permissions: ['fuel.board.manage'] },
+        });
+        await w.db.employeeRoleAssignment.create({
+            data: { employeeId: actor.employee.id, businessProfileId: biz.id, roleId: role.id, locationId: two.id },
+        });
+        const initial = await list();
+        const input = { businessProfileId: biz.id, actor, locationId: one.id, grade: 'PETROL', body: { priceGhs: '17.33' } };
+        const denied = { statusCode: 403, code: 'OUTLET_FORBIDDEN' };
+        await expect(board.sayGrade(w.db, input)).rejects.toMatchObject(denied);
+        await expect(board.dropGrade(w.db, input)).rejects.toMatchObject(denied);
+        await expect(board.stillRight(w.db, input)).rejects.toMatchObject(denied);
+        await expect(board.priceEverywhere(w.db, input)).rejects.toMatchObject(denied);
+        await expect(board.priceEverywhere(w.db, {
+            ...input, body: { ...input.body, expectedStationIds: [one.id, two.id] },
+        })).rejects.toMatchObject(denied);
+        expect(await list()).toEqual(initial);
+        expect(await w.db.auditLog.count({ where: {
+            actorId: actor.id, targetId: { in: [biz.id, one.id, two.id] }, action: { startsWith: 'FUEL_' },
+        } })).toBe(0);
+    });
+
+    test('a station edit waiting on a stock line rechecks the active employee before changing it', async () => {
+        await say(one, 'PETROL', { isAvailable: true });
+        const actor = await w.staff(biz, ['fuel.board.manage']);
+        let update;
+        await w.db.$transaction(async tx => {
+            await tx.$queryRaw`SELECT id FROM "FuelBoardEntry" WHERE "locationId" = ${one.id} FOR UPDATE`;
+            update = Promise.resolve(say(one, 'PETROL', { isAvailable: false }, actor));
+            const deadline = Date.now() + 6000;
+            for (;;) {
+                const [state] = await tx.$queryRaw`
+                    SELECT EXISTS (SELECT 1 FROM pg_locks
+                    WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))) AS blocked`;
+                if (state.blocked) break;
+                if (Date.now() > deadline) throw new Error('No competing station update');
+                await new Promise(resolve => setTimeout(resolve, 15));
+            }
+            await tx.businessEmployee.update({ where: { id: actor.employee.id }, data: { status: 'SUSPENDED' } });
+        }, { timeout: 10000 });
+        expect(await update).toMatchObject({ status: 403, body: { code: 'OUTLET_FORBIDDEN' } });
+        expect((await list()).stations.find(s => s.id === one.id).board[0].isAvailable).toBe(true);
+    }, 15000);
+
+    test('a failed audit rolls back a price change at every station', async () => {
+        const board = require('../services/businessOS/fuelBoardService');
+        await say(one, 'PETROL', { isAvailable: true, priceGhs: '12.50' });
+        await say(two, 'PETROL', { isAvailable: false, priceGhs: '13.50' });
+        const initial = await list();
+        const unavailable = w.db.$extends({ query: { auditLog: {
+            create() { throw new Error('Audit unavailable'); },
+        } } });
+        await expect(board.priceEverywhere(unavailable, {
+            businessProfileId: biz.id, actor: owner, grade: 'PETROL',
+            body: { priceGhs: '11.00', expectedStationIds: [one.id, two.id] },
+        })).rejects.toThrow('Audit unavailable');
+        expect(await list()).toEqual(initial);
+    });
+
     test('a station starts with nothing said, not with "finished"', async () => {
         const body = await list();
         expect(body.stations.map((s) => [s.label, s.board])).toEqual([['Spintex', []], ['Tema', []]]);
@@ -93,6 +157,9 @@ run('the fuel board (PostgreSQL)', () => {
     test('an old word is not repeated as if it were true', async () => {
         await say(one, 'PETROL', { isAvailable: true, priceGhs: 15.5 });
         await say(one, 'DIESEL', { isAvailable: false });
+        await older(one, -1);
+        expect((await publicly())[0].fuel.map((f) => f.state)).toEqual(['NOT_CONFIRMED', 'NOT_CONFIRMED']);
+        expect((await list()).stations.find(s => s.id === one.id).board.map(f => f.state)).toEqual(['NOT_CONFIRMED', 'NOT_CONFIRMED']);
         await older(one, 11);
         expect((await publicly())[0].fuel.map((f) => f.state)).toEqual(['AVAILABLE', 'FINISHED']);
         await older(one, 13);

@@ -65,9 +65,23 @@ test('a revoked assignment blocks a stale stored grant', async () => {
     await api.put('/fuel/grades/PETROL/price').expect(403);
 });
 
+test.each([
+    { expiresAt: new Date(0) },
+    { startsAt: new Date('2100-01-01') },
+    { role: { permissions: [right], archivedAt: new Date(0) } },
+    { role: { permissions: [right], businessProfileId: 'elsewhere' } },
+])('unavailable assignments do not restore a stored wildcard on the board, queue or edits %#', async change => {
+    const api = stationApp(['*'], [{ ...grant('a', right), ...change }]);
+    await api.get('/fuel/stations').expect('Cache-Control', 'no-store').expect(403);
+    await api.get('/fuel/requests').expect('Cache-Control', 'no-store').expect(403);
+    await api.post('/fuel/stations/a/requests/request/acknowledge').expect(403);
+    await api.put('/fuel/stations/a/grades/PETROL').expect(403);
+    await api.put('/fuel/grades/PETROL/price').expect(403);
+});
+
 test('stored station rights still work for an employee without assignments', async () => {
     const api = stationApp([right], []);
-    const list = await api.get('/fuel/stations').expect(200);
+    const list = await api.get('/fuel/stations').expect('Cache-Control', 'no-store').expect(200);
     expect(list.body).toMatchObject({ everyStation: true, stations: [{ id: 'a' }, { id: 'b' }] });
     await api.put('/fuel/grades/PETROL/price').expect(200);
 });

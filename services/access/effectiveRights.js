@@ -101,15 +101,18 @@ function combine(grants) {
 /**
  * One employee's rights. `employee` carries role, permissions[] and (optionally)
  * roleAssignments with their role. Assignments that are out of time, point at an
- * archived role, or belong to another business hold nothing.
+ * archived role, or belong to another business hold nothing. A station that
+ * opts into strictAssignments uses legacy grants only for staff who have
+ * never been assigned a role, not when the last shift has expired.
  */
-function employeeRights(employee, now = new Date()) {
+function employeeRights(employee, now = new Date(), { strictAssignments = false } = {}) {
     const live = (employee.roleAssignments || []).filter((a) => a.role
         && !a.role.archivedAt
+        && (!strictAssignments || !a.role.businessProfileId || a.role.businessProfileId === employee.businessProfileId)
         && (!a.businessProfileId || a.businessProfileId === employee.businessProfileId)
         && inForce(a, now));
     if (!live.length) {
-        const keys = asKeys(employee.permissions);
+        const keys = strictAssignments && employee.roleAssignments?.length ? [] : asKeys(employee.permissions);
         const builtIn = BUILT_IN_ROLE_BY_KEY[employee.role];
         return {
             source: 'stored',

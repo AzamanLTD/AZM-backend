@@ -27,7 +27,7 @@ async function recipients(prisma, { businessProfileId, locationId }) {
                     roleAssignments: { select: {
                         businessProfileId: true, locationId: true, grants: true, revokes: true,
                         startsAt: true, expiresAt: true,
-                        role: { select: { permissions: true, archivedAt: true } },
+                        role: { select: { permissions: true, archivedAt: true, businessProfileId: true } },
                     } },
                 },
             },
@@ -39,7 +39,7 @@ async function recipients(prisma, { businessProfileId, locationId }) {
     const now = new Date();
     for (const employee of business.employees) {
         if (employee.businessProfileId !== businessProfileId || !active(employee.user)) continue;
-        if (scopeOf(employeeRights(employee, now)).can(RIGHT, locationId)) ids.add(employee.user.id);
+        if (scopeOf(employeeRights(employee, now, { strictAssignments: true })).can(RIGHT, locationId)) ids.add(employee.user.id);
     }
     return [...ids];
 }
