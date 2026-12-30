@@ -65,7 +65,7 @@ async function lockProducts(tx, businessProfileId, ids) {
     const wanted = [...new Set(ids.filter(Boolean))];
     if (wanted.length === 0) return new Map();
     const rows = await tx.$queryRaw`
-        SELECT id, name, "stockQty", "sizeStock" FROM "BusinessProduct"
+        SELECT id, name, "stockQty", "sizeStock", "locationId" FROM "BusinessProduct"
         WHERE "businessProfileId" = ${businessProfileId} AND id IN (${Prisma.join(wanted)})
         ORDER BY id FOR UPDATE`;
     return new Map(rows.map((r) => [r.id, r]));
@@ -335,6 +335,7 @@ function shapeReceipt(po, at, facts) {
             else if (known) effect = known.before === null ? 'NOT_TRACKED' : 'APPLIED';
             return line({
                 productId: product ? item.productId : null, name: item.productName, photoUrl: photoOf(product),
+                ...(known?.receiptTrace ? { receiptTrace: known.receiptTrace } : {}),
                 change: unitsOf({ ...item, quantity }), packs: item.unitsPerPack ? { count: quantity, size: item.unitsPerPack } : null,
                 before: known?.before ?? null, after: known?.after ?? null, effect,
             });

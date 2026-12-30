@@ -5670,7 +5670,10 @@ router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage'), 
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
     const { id } = req.params;
-    const { status, notes, expectedDate } = req.body;
+    const { status, notes, expectedDate, receiptTrace } = req.body;
+    if (receiptTrace !== undefined && status !== 'RECEIVED') {
+        return res.status(400).json({ success: false, message: 'Batch details belong to a delivery being received.' });
+    }
 
     const PO_STATUS_TRANSITIONS = {
         DRAFT: ['SUBMITTED', 'RECEIVED', 'CANCELLED'],
@@ -5684,7 +5687,7 @@ router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage'), 
 
     const existing = await prisma.purchaseOrder.findFirst({
         where: { id, businessProfileId: bpId },
-        select: { id: true, status: true },
+        select: { id: true, status: true, supplierId: true },
     });
     if (!existing) return res.status(404).json({ success: false, message: 'Purchase order not found.' });
 
@@ -5704,9 +5707,10 @@ router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage'), 
     if (expectedDate !== undefined) updateData.expectedDate = expectedDate ? new Date(expectedDate) : null;
     if (status === 'RECEIVED') updateData.receivedDate = new Date();
 
-    const po = await prisma.$transaction(async (tx) => {
+    const result = await prisma.$transaction(async (tx) => {
+        let savedTrace;
         if (status === 'RECEIVED') {
-            await receivePurchaseOrder(tx, { businessProfileId: bpId, id, data: updateData, sizes: req.body.sizes, came: req.body.came, actor: req.user, ipAddress: req.ip });
+            savedTrace = await receivePurchaseOrder(tx, { businessProfileId: bpId, receiptTrace, supplierId: existing.supplierId, id, data: updateData, sizes: req.body.sizes, came: req.body.came, actor: req.user, ipAddress: req.ip });
         } else {
             // Conditional on the status checked above: a cancellation or a note
             // that arrives late can never reopen or overwrite a received order,
@@ -5717,10 +5721,11 @@ router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage'), 
             if (changed.count !== 1) throw new Error('Purchase order was changed by someone else. Open it again.');
         }
 
-        return tx.purchaseOrder.findUnique({ where: { id }, include: { supplier: true, items: true } });
+        const purchaseOrder = await tx.purchaseOrder.findUnique({ where: { id }, include: { supplier: true, items: true } });
+        return { purchaseOrder, ...(savedTrace ? { receiptTrace: savedTrace } : {}) };
     });
 
-    res.json({ success: true, purchaseOrder: po });
+    res.json({ success: true, ...result });
 }));
 
 // ── Stock Counts ─────────────────────────────────────────────────────────────
