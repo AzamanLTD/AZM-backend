@@ -83,8 +83,10 @@ const _summary = (outcomes) => {
     };
 };
 
-// Resolves each booking (claim + canonical refund) in its own transaction.
-const _resolveBookings = async (prisma, bookings, { actorUserId, told }) => {
+// Legacy callers use a separate transaction for each booking. A reviewed
+// cancellation already holds the relevant rows in one transaction.
+const _resolveBookings = async (prisma, bookings, { actorUserId, told, reviewed }) => {
+    const run = reviewed ? (work) => work(prisma) : (work) => prisma.$transaction(work);
     const { oweForCancelled } = require('./outsidePayments/refunds');
     const outcomes = [];
 
@@ -96,7 +98,7 @@ const _resolveBookings = async (prisma, bookings, { actorUserId, told }) => {
             counterCash: !!(booking.metadata && booking.metadata.channel === 'COUNTER' && booking.metadata.paidBy === 'CASH'),
         };
         try {
-            const result = await prisma.$transaction(async (tx) => {
+            const result = await run(async (tx) => {
                 // 1. Claim the booking (guarded, idempotent). count 0 means a
                 //    racing actor (worker/another cancellation) already moved
                 //    it out of the active set.
@@ -108,6 +110,10 @@ const _resolveBookings = async (prisma, bookings, { actorUserId, told }) => {
                         ...(entry.counterCash ? { metadata: { ...booking.metadata, cancelledWithTrip: true } } : {}),
                     },
                 });
+
+                if (reviewed && ACTIVE_BOOKING_STATUSES.includes(booking.status) && claim.count !== 1) {
+                    throw new Error('Booking changed during cancellation');
+                }
 
                 // 2. Resolve the escrow, if any, through the canonical refund.
                 //    Re-read inside the tx: the load above is advisory only.
@@ -158,6 +164,7 @@ const _resolveBookings = async (prisma, bookings, { actorUserId, told }) => {
             if (owed) told.push(owed);
             outcomes.push({ ...entry, ...outcome });
         } catch (err) {
+            if (reviewed) throw err; // Roll back the entire reviewed snapshot.
             // The whole booking+refund pair rolled back: the booking stays in
             // its prior active state, recoverable by retrying this same route.
             logger.error({ err: err.message, bookingId: booking.id },
@@ -238,28 +245,40 @@ const _counterCash = async (prisma, tripId) => {
     };
 };
 
-/**
- * cancelTripWithRefunds — cancel a business transit trip and resolve every
- * funded customer escrow through the canonical refund authority.
- *
- * @param {PrismaClient} prisma
- * @param {object} args
- *   tripId: the trip's id
- *   businessProfileId: the caller's resolved business profile (tenant scope)
- *   actorUserId: who cancels, for the history of what is owed back
- *   app: when given, passengers are told once everything has committed
- *
- * @returns {object} {
- *   notFound?: true,                                  // trip not in tenant scope
- *   cancelled: boolean,                               // trip reached CANCELLED
- *   tripId, tripStatus,
- *   summary: { refunded, cancelledWithoutEscrow, escrowAlreadyFinalized,
- *              escrowDisputed, alreadyResolved, failed },
- *   bookings: [{ bookingId, customerId, amountUsdc, outcome, escrowStatus,
- *                 refundReference?, error? }],
- * }
- */
-const cancelTripWithRefunds = async (prisma, { tripId, businessProfileId, actorUserId = null, app = null }) => {
+// Lock the trip first, as seat allocation and trip reassignment do. After
+// that, a new booking cannot claim capacity. Each booking is also the parent
+// lock used by direct payment confirmation, even before a payment row exists.
+async function reviewedCancellation(tx, input) {
+    const { tripId, businessProfileId, cancellationReview } = input;
+    // Passenger cancellation can restore capacity after locking its booking.
+    // Fail fast instead of waiting across these two lock orders. As in the
+    // passenger path, pin escrow first and reject a concurrently linked row.
+    const locked = await tx.$queryRaw`SELECT id FROM "TransitTrip"
+        WHERE id = ${tripId} AND "businessProfileId" = ${businessProfileId} FOR UPDATE NOWAIT`;
+    if (!locked.length) return { notFound: true };
+    const escrows = await tx.$queryRaw`SELECT id FROM "SmartEscrow"
+        WHERE id IN (SELECT "escrowId" FROM "TransitBooking" WHERE "tripId" = ${tripId})
+        ORDER BY id FOR UPDATE NOWAIT`;
+    const pinned = new Set(escrows.map(e => e.id));
+    const bookings = await tx.$queryRaw`SELECT id, "escrowId" FROM "TransitBooking"
+        WHERE "tripId" = ${tripId} ORDER BY id FOR UPDATE NOWAIT`;
+    if (bookings.some(b => b.escrowId && !pinned.has(b.escrowId))) return { reviewChanged: true };
+    await tx.$executeRaw`SELECT id FROM "TransitBookingSeat"
+        WHERE "tripId" = ${tripId} ORDER BY id FOR UPDATE NOWAIT`;
+    await tx.$executeRaw`SELECT id FROM "OutsidePayment" WHERE kind = 'SEAT'
+        AND "billId" IN (SELECT id FROM "TransitBooking" WHERE "tripId" = ${tripId})
+        ORDER BY id FOR UPDATE NOWAIT`;
+    const { tripReport } = require('./transitTripSettlement');
+    const report = await tripReport(tx, { tripId, businessProfileId });
+    if (report.cancellationReview !== cancellationReview ||
+        !['SCHEDULED', 'ACTIVE', 'BOARDING', 'DELAYED'].includes(report.trip.status) ||
+        report.trip.departedAt || report.trip.arrivedAt) {
+        return { reviewChanged: true };
+    }
+    return _cancel(tx, input, true);
+}
+
+const _cancel = async (prisma, { tripId, businessProfileId, actorUserId = null }, reviewed) => {
     const told = [];
     // Tenant-scoped load. Eligible bookings: still active, OR already
     // CANCELLED with a still-claimable escrow (legacy stranding recovery —
@@ -282,7 +301,7 @@ const cancelTripWithRefunds = async (prisma, { tripId, businessProfileId, actorU
         return { notFound: true };
     }
 
-    const outcomes = await _resolveBookings(prisma, trip.bookings, { actorUserId, told });
+    const outcomes = await _resolveBookings(prisma, trip.bookings, { actorUserId, told, reviewed });
 
     let summary = _summary(outcomes);
     let crew = [];
@@ -293,10 +312,11 @@ const cancelTripWithRefunds = async (prisma, { tripId, businessProfileId, actorU
     //    the same terminal state, and a partial failure leaves the trip active
     //    so the operation is honestly retryable.
     if (summary.failed === 0) {
-        await prisma.transitTrip.updateMany({
-            where: { id: tripId, status: { not: 'CANCELLED' } },
+        const flip = await prisma.transitTrip.updateMany({
+            where: { id: tripId, businessProfileId, status: { not: 'CANCELLED' } },
             data: { status: 'CANCELLED' },
         });
+        if (reviewed && flip.count !== 1) throw new Error('Trip changed during cancellation');
         // Its crew is free again. Whoever is claimed here is told once.
         crew = await crewOf(prisma, { businessProfileId, tripId });
         if (crew.length) {
@@ -309,7 +329,8 @@ const cancelTripWithRefunds = async (prisma, { tripId, businessProfileId, actorU
         //    snapshot. Once the trip is CANCELLED no new booking can commit
         //    (bookSeats' capacity claim requires a bookable trip), so ONE
         //    fresh sweep resolves every straggler.
-        const late = await prisma.transitBooking.findMany({
+        // The reviewed path has locked the trip before loading all bookings.
+        const late = reviewed ? [] : await prisma.transitBooking.findMany({
             where: {
                 tripId,
                 OR: [
@@ -322,11 +343,61 @@ const cancelTripWithRefunds = async (prisma, { tripId, businessProfileId, actorU
         });
         if (late.length > 0) {
             bookings.push(...late);
-            outcomes.push(...await _resolveBookings(prisma, late, { actorUserId, told }));
+            outcomes.push(...await _resolveBookings(prisma, late, { actorUserId, told, reviewed }));
             summary = _summary(outcomes);
         }
     }
 
+    return { trip, outcomes, summary, bookings, crew, told };
+};
+
+/**
+ * cancelTripWithRefunds — cancel a business transit trip and resolve every
+ * funded customer escrow through the canonical refund authority.
+ *
+ * @param {PrismaClient} prisma
+ * @param {object} args
+ *   tripId: the trip's id
+ *   businessProfileId: the caller's resolved business profile (tenant scope)
+ *   actorUserId: who cancels, for the history of what is owed back
+ *   app: when given, passengers are told once everything has committed
+ *
+ * @returns {object} {
+ *   notFound?: true,                                  // trip not in tenant scope
+ *   cancelled: boolean,                               // trip reached CANCELLED
+ *   tripId, tripStatus,
+ *   summary: { refunded, cancelledWithoutEscrow, escrowAlreadyFinalized,
+ *              escrowDisputed, alreadyResolved, failed },
+ *   bookings: [{ bookingId, customerId, amountUsdc, outcome, escrowStatus,
+ *                 refundReference?, error? }],
+ * }
+ */
+const cancelTripWithRefunds = async (prisma, input) => {
+    const { tripId, businessProfileId, actorUserId = null, app = null, cancellationReview } = input;
+    if (cancellationReview !== undefined &&
+        (typeof cancellationReview !== 'string' || !/^[a-f0-9]{64}$/.test(cancellationReview))) {
+        return { invalidReview: true };
+    }
+    let result;
+    if (cancellationReview === undefined) {
+        result = await _cancel(prisma, input, false);
+    } else {
+        try {
+            result = await prisma.$transaction((tx) => reviewedCancellation(tx, input), { timeout: 30000 });
+        } catch (err) {
+            if (err.code === 'P2034' || err.code === '55P03' ||
+                (err.code === 'P2010' && ['55P03', '40P01'].includes(err.meta?.code))) {
+                return { reviewChanged: true };
+            }
+            logger.error({ code: err.code, tripId }, '[transitTripCancellation] reviewed cancellation unconfirmed');
+            throw Object.assign(new Error('Cancellation could not be confirmed. Refresh the trip before trying again.'), {
+                statusCode: 503, code: 'TRIP_CANCELLATION_UNCONFIRMED',
+            });
+        }
+    }
+    if (result.notFound || result.reviewChanged) return result;
+    const { trip, outcomes, summary, bookings, crew, told } = result;
+    // Only announce a reviewed cancellation after the transaction commits.
     let counterBuyersTold = null;
     if (app) {
         await _tellPassengers(app, { trip, outcomes, told });
