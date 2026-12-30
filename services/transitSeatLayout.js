@@ -97,14 +97,30 @@ const bookedSeatsLost = async (db, { vehicleId, layout }) => {
     return [...new Set(rows.map((s) => s.seatId).filter((id) => !keep.has(id)))].sort();
 };
 
+const mapChanged = () => _err('SEAT_MAP_CHANGED', 'The seat map or vehicle changed. Reload it before saving.', 409);
+
 /**
- * Save a vehicle's seat map. Throws SEAT_MAP_INVALID (400) or
+ * The editor echoes seatMap.updatedAt or null for the first drawing.
+ * Older clients omit the field. All writers advance the version.
+ * Throws SEAT_MAP_INVALID (400), SEAT_MAP_CHANGED (409) or
  * SEAT_MAP_BOOKED_SEATS (409, detail.seats). tierFares, when given, are
  * merged into tripId's metadata in the same transaction.
  * Returns { seatMap, tierFares } (tierFares: the trip's, after the save).
  */
-const saveVehicleSeatMap = async (prisma, { vehicleId, layout, rows, cols, tierFares = undefined, tripId = null }) => {
+const saveVehicleSeatMap = async (prisma, {
+    vehicleId, layout, rows, cols, tierFares, tripId = null, expectedUpdatedAt, expectedVehicleId,
+}) => {
     const clean = validateLayout({ layout, rows, cols, tierFares });
+    if (expectedUpdatedAt != null && (typeof expectedUpdatedAt !== 'string'
+        || !Number.isFinite(Date.parse(expectedUpdatedAt)) || new Date(expectedUpdatedAt).toISOString() !== expectedUpdatedAt)) {
+        throw _err('SEAT_MAP_INVALID', 'expectedUpdatedAt must be the seat map timestamp or null.');
+    }
+    if (expectedVehicleId !== undefined) {
+        if (typeof expectedVehicleId !== 'string' || !expectedVehicleId.trim()) {
+            throw _err('SEAT_MAP_INVALID', 'expectedVehicleId must be a vehicle ID.');
+        }
+        if (expectedVehicleId !== vehicleId) throw mapChanged();
+    }
     return prisma.$transaction(async (tx) => {
         // Bookings insert seat rows that reference these trips and decrement
         // their counters; holding the rows serializes the two. Locked in id
@@ -115,16 +131,29 @@ const saveVehicleSeatMap = async (prisma, { vehicleId, layout, rows, cols, tierF
         // the seat-map row; that trip did not exist for the lock above. Wait
         // for it here, so the booked-seat check below sees the moved seats.
         await tx.$executeRaw`SELECT id FROM "TransitSeatMap" WHERE "vehicleId" = ${vehicleId} FOR UPDATE`;
+        // A first drawing has no map row to lock and may have no trips.
+        // Follow vehicleService's lock order and read only after waiting.
+        await tx.$executeRaw`SELECT id FROM "TransitVehicle" WHERE id = ${vehicleId} FOR NO KEY UPDATE`;
+        const current = await tx.transitSeatMap.findUnique({ where: { vehicleId }, select: { updatedAt: true } });
+        if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== (current ? current.updatedAt.toISOString() : null)) {
+            throw mapChanged();
+        }
+        const trip = tripId ? await tx.transitTrip.findUnique({
+            where: { id: tripId }, select: { vehicleId: true, metadata: true },
+        }) : null;
+        if (tripId && trip?.vehicleId !== vehicleId) throw mapChanged();
         const lost = await bookedSeatsLost(tx, { vehicleId, layout: clean.layout });
         if (lost.length) {
             throw _err('SEAT_MAP_BOOKED_SEATS',
                 `Seats ${lost.join(', ')} have active bookings. Move or cancel those bookings before removing or blocking them.`,
                 409, { seats: lost });
         }
+        // A same-millisecond edit must also invalidate every older draft.
+        const updatedAt = new Date(current ? Math.max(Date.now(), current.updatedAt.getTime() + 1) : Date.now());
         const seatMap = await tx.transitSeatMap.upsert({
             where: { vehicleId },
-            create: { vehicleId, layout: clean.layout, rows: clean.rows, cols: clean.cols },
-            update: { layout: clean.layout, rows: clean.rows, cols: clean.cols },
+            create: { vehicleId, layout: clean.layout, rows: clean.rows, cols: clean.cols, updatedAt },
+            update: { layout: clean.layout, rows: clean.rows, cols: clean.cols, updatedAt },
         });
         // Each open trip's counter: the new layout's bookable seats less the
         // seats its live bookings hold.
@@ -142,9 +171,8 @@ const saveVehicleSeatMap = async (prisma, { vehicleId, layout, rows, cols, tierF
             await tx.transitTrip.update({ where: { id: t.id }, data: { availableSeats: Math.max(0, bookable - held) } });
         }
         let fares = null;
-        if (tripId) {
-            const trip = await tx.transitTrip.findUnique({ where: { id: tripId }, select: { metadata: true } });
-            const metadata = (trip && trip.metadata && typeof trip.metadata === 'object') ? trip.metadata : {};
+        if (trip) {
+            const metadata = (trip.metadata && typeof trip.metadata === 'object') ? trip.metadata : {};
             if (clean.tierFares) {
                 await tx.transitTrip.update({ where: { id: tripId }, data: { metadata: { ...metadata, tierFares: clean.tierFares } } });
                 fares = clean.tierFares;

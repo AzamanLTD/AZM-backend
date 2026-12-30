@@ -65,7 +65,7 @@ describe('vehicle seat map save', () => {
         const db = {
             transitVehicle: { findFirst: jest.fn(async () => ({ id: 'veh-a' })), update: jest.fn(async () => ({})) },
             transitBookingSeat: { findMany: jest.fn(async () => booked), count: jest.fn(async () => booked.length) },
-            transitSeatMap: { upsert: jest.fn(async ({ create }) => create) },
+            transitSeatMap: { findUnique: jest.fn(async () => null), upsert: jest.fn(async ({ create }) => create) },
             transitTrip: { findMany: jest.fn(async () => [{ id: 'trip-a' }]), update: jest.fn(async () => ({})) },
             $executeRaw: jest.fn(async () => 1),
         };
@@ -91,6 +91,25 @@ describe('vehicle seat map save', () => {
         await expect(save(prisma, { layout: [{ seatId: '1A' }, { seatId: '1B', type: 'NONE' }], rows: 1, cols: 2 }))
             .rejects.toEqual(expect.objectContaining({ statusCode: 409, code: 'SEAT_MAP_BOOKED_SEATS' }));
         expect(prisma.transitSeatMap.upsert).not.toHaveBeenCalled();
+    });
+
+    test('a legacy edit advances the map version and invalidates an open fleet editor even if the clock went backwards', async () => {
+        const prisma = withVehicle();
+        const body = { layout: [{ seatId: '1A' }], rows: 1, cols: 1 };
+        let updatedAt = new Date(Date.now() + 60000);
+        prisma.transitSeatMap.findUnique.mockImplementation(async () => ({ updatedAt }));
+        prisma.transitSeatMap.upsert.mockImplementation(async ({ update }) => {
+            updatedAt = update.updatedAt;
+            return update;
+        });
+        const reviewed = updatedAt.toISOString();
+        const legacy = await save(prisma, body);
+        expect(legacy.updatedAt.toISOString() > reviewed).toBe(true);
+        await expect(save(prisma, { ...body, expectedUpdatedAt: reviewed })).rejects.toMatchObject({ statusCode: 409, code: 'SEAT_MAP_CHANGED' });
+        await expect(save(prisma, { ...body, expectedUpdatedAt: null })).rejects.toMatchObject({ statusCode: 409, code: 'SEAT_MAP_CHANGED' });
+        expect(prisma.transitSeatMap.upsert).toHaveBeenCalledTimes(1);
+        const saved = await save(prisma, { ...body, expectedUpdatedAt: legacy.updatedAt.toISOString() });
+        expect(saved.updatedAt.getTime()).toBeGreaterThan(legacy.updatedAt.getTime());
     });
 
     test('a valid grid saves', async () => {

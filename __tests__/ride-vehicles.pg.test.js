@@ -111,6 +111,32 @@ run('vehicles (PostgreSQL)', () => {
     });
 
     describe('seats', () => {
+        test('two editors can neither draw the first map twice nor overwrite the same revision twice', async () => {
+            // No trips exist to serialize these editors and there is initially no map row either.
+            const vehicle = await add();
+            const path = `/transit/vehicles/${vehicle.id}/seat-map`;
+            const compete = async (expectedUpdatedAt) => {
+                const replies = await Promise.all([
+                    w.put(owner, path, { ...w.map(8), expectedUpdatedAt }),
+                    w.post(owner, '/api/marketplace/business/seat-map', { vehicleId: vehicle.id, ...w.map(12), expectedUpdatedAt }),
+                ]);
+                expect(replies.map((r) => r.status).sort()).toEqual([200, 409]);
+                expect(replies.find((r) => r.status === 409).body).toMatchObject({ success: false, code: 'SEAT_MAP_CHANGED' });
+                const won = replies.find((r) => r.status === 200).body.seatMap;
+                const now = await page(vehicle.id);
+                expect(now.seats.map).toMatchObject({ layout: won.layout, updatedAt: won.updatedAt });
+                expect(now.vehicle.capacity).toBe(won.layout.length);
+                return won.updatedAt;
+            };
+            expect((await page(vehicle.id)).seats.map).toBeNull();
+            const created = await compete(null);
+            const edited = await compete(created);
+            expect(Date.parse(edited)).toBeGreaterThan(Date.parse(created));
+            const viewer = await w.staff(biz, ['transit.fleet.view']);
+            expect((await w.put(viewer, path, { ...w.map(4), expectedUpdatedAt: created })).status).toBe(403);
+            expect((await w.put(other.owner, path, { ...w.map(4), expectedUpdatedAt: created })).status).toBe(404);
+        });
+
         test('the seat map decides, and never goes below what is sold', async () => {
             const vehicle = await add({ capacity: 20 });
             const trip = await w.trip(biz, vehicle);

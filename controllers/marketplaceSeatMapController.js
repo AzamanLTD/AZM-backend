@@ -66,6 +66,7 @@ exports.getSeatMap = async (req, res) => {
             tierFaresGhs: Object.fromEntries(Object.entries(require('../services/transitFares').tierFaresGhsOf(trip)).map(([k, v]) => [k, v.toFixed(2)])),
             seatTiers: SEAT_TIERS,
             tripId: trip.id,
+            vehicleId: trip.vehicleId,
             routeName: trip.routeName,
         });
     } catch (err) { res.status(500).json({ success: false, message: 'Could not load the seat map.' }); }
@@ -84,13 +85,15 @@ exports.saveSeatMap = async (req, res) => {
             return res.status(403).json({ success: false, code: 'SEAT_MAP_FORBIDDEN', message: 'Only this business can change its seat map.' });
         }
 
-        const { layout, rows, cols, tierFares } = req.body || {};
+        const { layout, rows, cols, tierFares, expectedUpdatedAt, expectedVehicleId } = req.body || {};
         // Checked and written in one transaction, trip counters included;
         // per-tier fares merge into this trip's metadata.
-        const out = await saveVehicleSeatMap(prisma, { vehicleId: trip.vehicleId, layout, rows, cols, tierFares, tripId });
+        const out = await saveVehicleSeatMap(prisma, {
+            vehicleId: trip.vehicleId, layout, rows, cols, tierFares, tripId, expectedUpdatedAt, expectedVehicleId,
+        });
         res.json({ success: true, seatMap: out.seatMap, tierFares: out.tierFares || {} });
     } catch (err) {
-        if (err && (err.code === 'SEAT_MAP_INVALID' || err.code === 'SEAT_MAP_BOOKED_SEATS')) {
+        if (err && ['SEAT_MAP_INVALID', 'SEAT_MAP_BOOKED_SEATS', 'SEAT_MAP_CHANGED'].includes(err.code)) {
             return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message, ...(err.detail || {}) });
         }
         res.status(500).json({ success: false, message: 'Could not save the seat map.' });
