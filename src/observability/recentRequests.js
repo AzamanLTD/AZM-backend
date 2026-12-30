@@ -5,6 +5,10 @@ const { isIP } = require('node:net');
 const { audit } = require('../../utils/audit');
 
 const WINDOW_SECONDS = 900;
+const emptyCounts = () => ({
+  ok: 0, slow: 0, server_error: 0, rate_limited: 0,
+  denied: 0, invalid_json: 0, rejected: 0, interrupted: 0,
+});
 const METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD']);
 const AREAS = [
   [/^\/api\/auth\/admin-session(?:\/|$)/i, 'Admin sign-in'],
@@ -12,9 +16,10 @@ const AREAS = [
   [/^\/api\/auth(?:\/|$)/i, 'Accounts'],
   [/^\/api\/admin(?:\/|$)/i, 'Administration'],
   [/^\/api\/(?:marketplace|shop|stay|ride|fuel|eat)(?:\/|$)/i, 'Marketplace'],
-  [/^\/api\/(?:payments?|external-payments|wallet)(?:\/|$)/i, 'Payments'],
+  [/^\/api\/(?:payments?|payment-requests|external-payments|transfers|wallet)(?:\/|$)/i, 'Payments'],
+  [/^\/api\/business-os(?:\/|$)/i, 'Business operations'],
   [/^\/api\/(?:business|businesses)(?:\/|$)/i, 'Businesses'],
-  [/^\/api\/(?:friends|conversations|group-chats|messages|chat)(?:\/|$)/i, 'Messaging'],
+  [/^\/api\/(?:friends|conversations|group-chats|messages|direct-messages|chat-upload|chat)(?:\/|$)/i, 'Messaging'],
 ];
 const OMIT = /^\/(?:healthz?|readyz|app-version|api\/admin\/system-health(?:\/.*)?)\/?$/i;
 
@@ -36,6 +41,27 @@ function addressOf(ip) {
 // A short sample per process. Keep a separate allowance for issues so ordinary
 // traffic cannot immediately bury them. No request object survives the response.
 function createRecentRequests(now = Date.now) {
+  // A burst must not look like just 50 failures after the detailed rows
+  // rotate out. Buckets contain counts only, with no request or IP fields.
+  const started = now();
+  const buckets = new Array(WINDOW_SECONDS);
+  function count(time, signal) {
+    const second = Math.floor(time / 1000);
+    const index = second % WINDOW_SECONDS;
+    if (buckets[index]?.second !== second) buckets[index] = { second, counts: emptyCounts() };
+    buckets[index].counts[signal]++;
+  }
+  function summary(time) {
+    const last = Math.floor(time / 1000);
+    const first = last - WINDOW_SECONDS + 1;
+    const counts = emptyCounts();
+    for (const bucket of buckets) {
+      if (!bucket || bucket.second < first || bucket.second > last) continue;
+      for (const key of Object.keys(counts)) counts[key] += bucket.counts[key];
+    }
+    return { since: new Date(Math.max(started, first * 1000)).toISOString(),
+      until: new Date(time).toISOString(), counts };
+  }
   const issues = [];
   const normal = [];
   function prune(at) {
@@ -59,7 +85,7 @@ function createRecentRequests(now = Date.now) {
   }
 
   function observe(req, res, next) {
-    const path = req.path;
+    const path = req.path?.replace(/^\/api\/v[0-9]+(?=\/)/i, '/api');
     if (!path || OMIT.test(path) || req.method === 'OPTIONS') return next();
     const start = now();
     const method = METHODS.has(req.method) ? req.method : 'OTHER';
@@ -73,6 +99,7 @@ function createRecentRequests(now = Date.now) {
       const status = res.writableFinished ? res.statusCode : null;
       const signal = classify(status, durationMs, res.locals.invalidJson === true);
       prune(time);
+      count(time, signal);
       const list = signal === 'ok' ? normal : issues;
       if (list.length >= (signal === 'ok' ? 30 : 50)) list.shift();
       list.push({ time, address, event: {
@@ -94,9 +121,10 @@ function createRecentRequests(now = Date.now) {
 
   function getRequests(req, res) {
     if (!allowed(req, res)) return;
-    prune(now());
+    const time = now();
+    prune(time);
     const events = issues.concat(normal).sort((a, b) => b.time - a.time).map(row => row.event);
-    return res.json({ success: true, data: { windowSeconds: WINDOW_SECONDS, events } });
+    return res.json({ success: true, data: { windowSeconds: WINDOW_SECONDS, summary: summary(time), events } });
   }
 
   async function getAddress(req, res) {
