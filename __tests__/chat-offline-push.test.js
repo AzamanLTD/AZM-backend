@@ -137,6 +137,26 @@ describe('temporary previews in a foreground app', () => {
     };
     const group = { id: 'in-group', groupId: 'g1', senderId: ME, sender: direct.sender, content: '@kofi hello' };
 
+    test.each([true, false])('private previews suppress identity and text with messageText=%s', async (messageText) => {
+        const message = { ...direct, metadata: { e2ee: { ct: 'opaque' } } };
+        const people = { [FRIEND]: { notificationPrefs: { messageText } } };
+        const data = {
+            type: 'FRIEND_CHAT', friendshipId: 'f1', messageId: 'stored',
+            privateDelivery: '1', route: '/friends/chat/f1',
+        };
+        await pushDirectMessage({ ...world({ people }), message, line: SECRET });
+        expect(sendPushNotification).toHaveBeenCalledWith(
+            'tok-2', 'Azaman', 'New message', { ...data, recipientId: '2' },
+        );
+        const live = phone(FRIEND, 'a');
+        const w = world({ people, presence: async () => [live] });
+        await pushDirectMessage({ ...w, message, line: SECRET });
+        expect(live.volatile.emit).toHaveBeenCalledWith('chat_preview', {
+            userId: '2', title: 'Azaman', body: 'New message', data,
+        });
+        expect(sendPushNotification).toHaveBeenCalledTimes(1);
+    });
+
     test('sends once to each active phone, with no token required, no user-room fanout and no push', async () => {
         const first = phone(FRIEND, 'a');
         const second = phone(FRIEND, 'b');

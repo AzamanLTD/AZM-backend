@@ -93,16 +93,21 @@ async function pushDirectMessage({ prisma, io, message, line }) {
     try {
         if (!io) return;
         const { friendshipId, senderId, receiverId } = message;
+        const privateDelivery = Boolean(message.metadata?.e2ee);
         const user = await prisma.user.findUnique({ where: { id: receiverId }, select: PUSH_FIELDS });
         await tellRecipients({
             prisma, io, senderId, sender: message.sender,
             conversation: { friendshipId },
             recipients: [{ userId: receiverId, user }],
             noticeFor: () => ({
-                title: personName(message.sender, 'A friend'),
-                body: line || lineOf(message),
-                withoutWords: 'Sent you a message',
-                data: { type: 'FRIEND_CHAT', friendshipId, senderId: String(senderId), route: `/friends/chat/${friendshipId}`, ...notificationMessageId(message) },
+                title: privateDelivery ? 'Azaman' : personName(message.sender, 'A friend'),
+                body: privateDelivery ? 'New message' : line || lineOf(message),
+                withoutWords: privateDelivery ? 'New message' : 'Sent you a message',
+                data: {
+                    type: 'FRIEND_CHAT', friendshipId,
+                    ...(privateDelivery ? { privateDelivery: '1' } : { senderId: String(senderId) }),
+                    route: `/friends/chat/${friendshipId}`, ...notificationMessageId(message),
+                },
             }),
         });
     } catch (err) {
