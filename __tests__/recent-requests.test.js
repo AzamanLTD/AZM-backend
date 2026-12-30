@@ -86,3 +86,52 @@ test('uses the final response and marks interruptions separately', async () => {
     'slow', 'interrupted', 'rate_limited', 'denied', 'denied',
   ]);
 });
+
+test('process totals include every response once even when the sample rotates', async () => {
+  const start = time;
+  for (let i = 0; i < 120; i++) emit(403);
+  for (let i = 0; i < 85; i++) emit(200);
+  emit(401);
+  emit(500);
+  emit(429);
+  emit(400, {}, 4, true);
+  emit(404);
+  emit(null);
+  emit(200, { path: '/api/business-os/transit/secret' }, 1500);
+  emit(200, { path: '/health' });
+  emit(403, { path: '/api/admin/system-health/requests' });
+  emit(204, { method: 'OPTIONS' });
+  const { body: { data } } = await get('/list').expect(200);
+  expect(data.events).toHaveLength(80);
+  expect(data.events[0].area).toBe('Business operations');
+  expect(data.summary).toEqual({
+    since: new Date(start).toISOString(), until: new Date(time).toISOString(),
+    counts: { ok: 85, slow: 1, denied: 121, server_error: 1, rate_limited: 1,
+      invalid_json: 1, interrupted: 1, rejected: 1 },
+  });
+});
+
+test('rolling seconds expire at the boundary and repeated reads do not count themselves', async () => {
+  time = Math.ceil(time / 1000) * 1000;
+  emit(503, {}, 0);
+  time += 899999;
+  emit(403, {}, 0);
+  const read = async () => (await get('/list')).body.data.summary.counts;
+  expect(await read()).toMatchObject({ server_error: 1, denied: 1 });
+  time++;
+  expect(await read()).toMatchObject({ server_error: 0, denied: 1 });
+  emit(429, {}, 0);
+  expect(await read()).toMatchObject({ server_error: 0, rate_limited: 1, denied: 1 });
+  time += 900000;
+  expect(Object.values(await read()).every(value => value === 0)).toBe(true);
+});
+
+test('versioned requests retain their area without counting health reads or exposing paths', async () => {
+  emit(403, {path:'/api/v2/admin/system-health/requests'});
+  emit(429, {path:'/api/v1/direct-messages/secret'});
+  emit(500, {path:'/api/v1/payment-requests/secret'});
+  const { body: { data } } = await get('/list').expect(200);
+  expect(data.events.map(event => event.area)).toEqual(['Payments', 'Messaging']);
+  expect(JSON.stringify(data)).not.toContain('secret');
+  expect(data.summary.counts).toMatchObject({denied: 0, rate_limited: 1, server_error: 1});
+});
