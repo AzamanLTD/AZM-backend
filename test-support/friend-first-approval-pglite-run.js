@@ -9,23 +9,7 @@ const { direct } = require('../services/chat/transactionRecords');
 const sql = name => fs.readFileSync(path.join(__dirname, '../prisma/migrations', name, 'migration.sql'), 'utf8');
 
 async function verify(db) {
-    await db.exec(`
-        CREATE TABLE "Friendship" (
-            id text PRIMARY KEY, "requesterId" integer, "addresseeId" integer, status text
-        );
-        CREATE TABLE "E2EEDevice" (
-            "userId" integer, "deviceId" text, "identityPublicKey" text, "signingPublicKey" text, "isActive" boolean
-        );
-        CREATE TABLE "DirectMessage" (
-            id text PRIMARY KEY, "friendshipId" text REFERENCES "Friendship"(id),
-            "senderId" integer, "messageType" text DEFAULT 'TEXT', content text DEFAULT '',
-            "editedContent" text, "replyToId" text, "replyToText" text, "replyToSenderName" text,
-            "mediaUrl" text, "linkPreview" jsonb, "stickerAssetPath" text, "forwardedFromId" text,
-            "forwardedFromUser" text, "deletedAt" timestamp, metadata jsonb, "isRead" boolean
-        );
-        INSERT INTO "Friendship" VALUES ('first', 1, 2, 'ACCEPTED'), ('second', 1, 3, 'ACCEPTED');
-        INSERT INTO "E2EEDevice" VALUES (1, 'phone1', 'a', 'b', true), (2, 'phone2', 'c', 'd', true);
-    `);
+    await db.exec(fs.readFileSync(path.join(__dirname, 'friend-approval-fixture.sql'), 'utf8'));
     const migration = sql('20270106120000_friend_first_approval');
     const missing = await db.exec(migration).then(() => 'installed', err => err.message);
     await db.exec(sql('20270106113000_friend_encryption_consent'));

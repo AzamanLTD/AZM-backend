@@ -8966,7 +8966,7 @@ model FriendEncryptionConsent {
 }
 
 model E2eeDevice {
-  enrollmentId          String   @default(dbgenerated("gen_random_uuid()::text"))
+  enrollmentId          String   @default(dbgenerated("(gen_random_uuid())::text"))
   id                    String   @id @default(uuid())
   userId                Int
   deviceId              String   @db.VarChar(128)

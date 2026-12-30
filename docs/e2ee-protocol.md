@@ -292,12 +292,33 @@ that won the lock can finish before approval. A writer waiting behind an
 approval must see the committed decision. Avoid combining those two reads
 into one statement, which could take its snapshot before waiting.
 
-Before enabling the pilot, use a disposable PostgreSQL database and two
-independent connections to verify both orderings and an approval rollback.
-Confirm that the approving party's late send fails with `E2EE_REQUIRED` after
-commit, while a rolled-back approval causes no restriction. The in-memory
-regression covers the trigger and both sender roles in sequence. It cannot
-establish concurrent lock behavior.
+Before the pilot, the owner can run `infra/check-friend-approval.sql` in a
+read-only session with the intended application schema first on the search
+path. It checks five database prerequisites without reading account rows.
+A missing active-device index or a missing or disabled trigger blocks the
+pilot. The sender check recognizes this release's function text and may
+require review after formatting or implementation changes. It is a release
+check, not a proof of correctness. Keep the gate off if any result is false.
+
+The first-approval regression suites share a synthetic fixture. The in-memory
+suite verifies both roles and the trigger rules sequentially. The companion
+`__tests__/friend-first-approval.pg.test.js` suite requires a disposable local
+PostgreSQL database named `azm_test` in `TEST_DATABASE_URL`. It creates its
+own schema, uses the two migration files in order, and removes only its
+fixture schema. It does not use the live application tables.
+
+Two real sessions exercise the write order. PostgreSQL must report a
+blocking relationship before the first transaction is resolved. Approval
+that commits first blocks the approving sender's ordinary write. A rollback
+releases that writer. A message that held the lock first remains in history,
+and an ordinary edit after approval is refused. Run both suites before
+enabling the pilot. They do not verify device trust or phone-to-phone
+interoperability.
+
+The Prisma default for `E2EEDevice.enrollmentId` uses PostgreSQL's canonical
+parentheses for the UUID cast. This avoids a spurious schema diff. Existing
+registrations do not need an update. A clean Prisma comparison does not
+confirm the trigger functions, so check the separate approval migration too.
 
 For an application rollback, retain both guards and keep the pilot closed.
 If a database rollback is unavoidable, first stop ordinary direct-message
