@@ -55,3 +55,15 @@ The server creates the schema in memory, binds only to loopback, and refuses out
 ## Overnight opening
 
 For a standalone check, start a fresh server with MOBILITY_OVERNIGHT=1 in addition to MOBILITY_LAB=1. Run the Flutter command with MOBILITY_STEP=overnight before any portal steps. The station has a special opening yesterday from 21:00 until 02:00. The client reads it over HTTP and checks the result at a simulated time after midnight. Stop this fixture before running the standard sequence.
+
+## Driver request and station shift
+
+Run the shared script with matching portal and mobile clients and the socket adapter above. The extra case is opt-in so previous client checkouts can still run the original Ride and hours tests.
+
+~~~powershell
+./test-support/work-handoffs.ps1 -Portal ../release-businessPortal -App ../app-review-2 -Cases mobility -FuelRequests
+~~~
+
+The mobile client discards a successful response, retries with the same identifier and checks that one pending petrol request remains. The portal verifies the amount and the station, checks that ordinary staff cannot access the queue, then attempts to act from an expired shift. An authorized cashier still sees the original request until it expires. The server then rejects the stale acknowledgement even with the portal clock behind. A fresh mobile read confirms the active request has disappeared. The runner checks that each client reached the final Fuel assertion.
+
+The fixture changes time only on the isolated lab server. Tema Road is active but marked closed for a holiday by the hours rehearsal. This exercises the request API, not whether the consumer screen should allow a request while closed. No money moves and no notification transport runs.

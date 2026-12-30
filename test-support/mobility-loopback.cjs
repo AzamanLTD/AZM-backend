@@ -5,6 +5,8 @@ if (require.main !== module || process.env.MOBILITY_LAB !== '1') {
     throw new Error('Run only as a standalone local mobility lab with MOBILITY_LAB=1');
 }
 const HOST = '127.0.0.1';
+const fuelHandoff = process.env.FUEL_HANDOFF === '1' && process.env.MOBILITY_OVERNIGHT !== '1';
+const acknowledgeFuel = /^\/api\/business-os\/fuel\/stations\/station-tema\/requests\/[^/]+\/acknowledge$/;
 const PORT = 53120;
 const DB_PORT = 55486;
 const { randomBytes } = require('node:crypto');
@@ -73,6 +75,7 @@ const jwt = req('jsonwebtoken');
     // owner, 6 station attendant, 7 owner of another transport business.
     // 8 is an ordinary passenger with no employment at either operator.
     const people = [1, 2, 3, 4, 5, 6, 7, 8];
+    if (fuelHandoff) people.push(9, 10);
     for (const id of people) {
         await db.user.create({
             data: { id, username: 'local' + id, email: 'test' + id + '@example.invalid', password: 'disabled' },
@@ -154,6 +157,19 @@ const jwt = req('jsonwebtoken');
         });
     await station('station-tema', 'Tema Road', true);
     await station('station-depot', 'Old depot', false);
+    if (fuelHandoff) {
+        await hire(9, 'fuel-lab', 'CASHIER');
+        // A cashier's stored rights must not take over when their station shift ends.
+        const relief = await hire(10, 'fuel-lab', 'CASHIER');
+        const role = await db.businessRole.create({ data: {
+            businessProfileId: 'fuel-lab', key: 'TEMA_RELIEF', label: 'Tema relief attendant',
+            permissions: ['fuel.board.manage'],
+        } });
+        await db.employeeRoleAssignment.create({ data: {
+            businessProfileId: 'fuel-lab', roleId: role.id, employeeId: relief.id,
+            locationId: 'station-tema', startsAt: at(21), expiresAt: new Date(+at(22) + 5 * 60000),
+        } });
+    }
     if (process.env.MOBILITY_OVERNIGHT === '1') {
         await db.businessLocationHoursException.create({ data: {
             locationId: 'station-tema', date: new Date(Date.now() - 86400000),
@@ -170,6 +186,17 @@ const jwt = req('jsonwebtoken');
     if (process.env.MOBILITY_OVERNIGHT !== '1') {
         const { timers } = require('node:test').mock;
         timers.enable({ apis: ['Date'], now: at(22).getTime() });
+        if (fuelHandoff) {
+            // Advance only the local clock before signing the next request.
+            // The relief shift ends five minutes before the request expires.
+            app.post(acknowledgeFuel, (r, _s, next) => {
+                const minute = r.get('x-lab-fuel-minute');
+                if (minute === '5' || minute === '11') {
+                    timers.setTime(+at(22) + Number(minute) * 60000);
+                }
+                next();
+            });
+        }
         app.post('/api/business-os/transit/trips/trip-kumasi/status', (r, _s, next) => {
             if (r.body.status === 'DEPARTED') timers.setTime(at(23).getTime());
             if (r.body.status === 'ARRIVED') timers.setTime(at(23.5).getTime());
@@ -199,6 +226,13 @@ const jwt = req('jsonwebtoken');
         /^\/api\/business\/locations(\/[^/]+)?$/,
         publicStations,
     ];
+    if (fuelHandoff) {
+        used.push(
+            /^\/api\/business\/fuel-requests(\/current)?$/,
+            /^\/api\/business-os\/fuel\/requests$/,
+            acknowledgeFuel,
+        );
+    }
     app.use((r, s, next) => (used.some((p) => p.test(r.path)) ? next() : s.sendStatus(404)));
     app.use('/api/business', req('./routes/businessRoutes'));
     app.use('/api/marketplace', req('./routes/marketplaceRoutes'));

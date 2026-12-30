@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][string]$App,
     [ValidateSet('floor','shop','stay','mobility','menu','inspection','overnight','studio')][string[]]$Cases = @('floor','shop','stay','inspection','mobility','overnight','menu','studio'),
     [ValidateRange(1,20)][int]$Rounds = 1,
+    [switch]$FuelRequests,
     [switch]$Trace
 )
 $ErrorActionPreference = 'Stop'
@@ -36,7 +37,9 @@ for ($round = 1; $round -le $Rounds; $round++) {
         }
         $plan = $plans[$scenario]
         $case = if ($plan.fixture) { $plan.fixture } else { $scenario }
+        $fuel = $FuelRequests -and $scenario -eq 'mobility'
         if ($case -eq 'mobility') {
+            $env:FUEL_HANDOFF = if ($fuel) { '1' } else { '0' }
             $env:MOBILITY_OVERNIGHT = if ($scenario -eq 'overnight') { '1' } else { '0' }
         }
         $key = $case.ToUpperInvariant()
@@ -69,6 +72,9 @@ for ($round = 1; $round -le $Rounds; $round++) {
                     try {
                         & $node node_modules/vitest/vitest.mjs run "src/test/$case-loopback.test.$extension" | Tee-Object -Variable result
                         if ($LASTEXITCODE -ne 0 -or !($result -match 'Tests\s+[1-9][0-9]* passed')) { throw "$case $item failed or skipped" }
+                        if ($fuel -and $step -eq 'finish' -and !($result -match 'Fuel handoff verified')) {
+                            throw "Missing portal Fuel cases. Use the matching portal checkout."
+                        }
                     } finally { Pop-Location }
                 } else {
                     Push-Location $appPath
@@ -79,13 +85,19 @@ for ($round = 1; $round -le $Rounds; $round++) {
                             $tests += 'test/work/passenger_loopback_test.dart'
                         }
                         foreach ($test in $tests) {
-                            & $flutter test --no-pub --reporter expanded "--dart-define=${key}_LAB=true" "--dart-define=${key}_STEP=$step" $test | Tee-Object -Variable result
+                            $extra = @()
+                            if ($fuel) { $extra += '--dart-define=FUEL_HANDOFF=true' }
+                            & $flutter test --no-pub --reporter expanded @extra "--dart-define=${key}_LAB=true" "--dart-define=${key}_STEP=$step" $test | Tee-Object -Variable result
                             if ($LASTEXITCODE -ne 0 -or !($result -match '\+[1-9][0-9]*(?:\s+~\d+)?:\s+All tests passed')) { throw "$test $item failed or skipped" }
+                            if ($fuel -and $test -like '*/mobility_loopback_test.dart' -and !($result -match 'Fuel handoff verified')) {
+                                throw "Missing mobile Fuel cases. Use the matching app checkout."
+                            }
                         }
                     } finally { Pop-Location }
                 }
             }
         } finally {
+            if ($case -eq 'mobility') { Remove-Item Env:FUEL_HANDOFF -ErrorAction SilentlyContinue }
             if ($case -eq 'mobility') { Remove-Item Env:MOBILITY_OVERNIGHT -ErrorAction SilentlyContinue }
             if ($case -eq 'floor') { Remove-Item Env:FLOOR_RETURN -ErrorAction SilentlyContinue }
             if (!$server.HasExited) { $server.Kill(); $server.WaitForExit() }
