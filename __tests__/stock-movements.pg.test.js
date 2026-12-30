@@ -294,6 +294,97 @@ run('shop stock movements (PostgreSQL)', () => {
         });
     });
 
+    test('an outlet assignment cannot use legacy grants for business-wide receipts even with default scoping off', async () => {
+        const businessProfileId = A.biz.id;
+        const product = await addProduct(A.biz, A.owner, 4);
+        const items = [{ productId: product.id, productName: product.name, quantity: 3, unitCostGhs: '2.00' }];
+        const pending = await makePO(items);
+        const outlet = await outletFor(A.biz);
+        const clerk = await seedUser(db);
+        const permissions = ['retail.view', 'retail.manage'];
+        const employee = await db.businessEmployee.create({ data: {
+            userId: clerk.id, businessProfileId, role: 'STAFF', status: 'ACTIVE', permissions,
+        } });
+        const role = await db.businessRole.create({ data: {
+            businessProfileId, key: 'GOODS', label: 'Goods received', permissions,
+        } });
+        const previous = process.env.ACCESS_OUTLET_SCOPING;
+        try {
+            process.env.ACCESS_OUTLET_SCOPING = 'off';
+            const grant = await db.employeeRoleAssignment.create({ data: {
+                businessProfileId, employeeId: employee.id, roleId: role.id, locationId: outlet.id,
+            } });
+            as(clerk);
+            expect((await api('get', '/stock-movements')).status).toBe(403);
+            expect((await api('get', '/purchase-orders')).status).toBe(403);
+            expect((await api('post', '/purchase-orders', { supplierId: supplier.id, items })).status).toBe(403);
+            expect((await setPO(pending.id, 'RECEIVED')).status).toBe(403);
+            expect(await db.purchaseOrder.count({ where: { businessProfileId } })).toBe(1);
+            expect(await stockOf(product.id)).toBe(4);
+
+            await db.employeeRoleAssignment.update({ where: { id: grant.id }, data: { locationId: null } });
+            expect((await api('get', '/purchase-orders')).body.purchaseOrders).toMatchObject([{ id: pending.id }]);
+            expect((await makePO(items)).id).not.toBe(pending.id);
+            expect((await setPO(pending.id, 'RECEIVED')).status).toBe(200);
+            expect(await stockOf(product.id)).toBe(7);
+            expect((await history('?type=RECEIPT')).movements).toMatchObject([{ ref: pending.poNumber, by: clerk.username }]);
+        } finally {
+            if (previous === undefined) delete process.env.ACCESS_OUTLET_SCOPING;
+            else process.env.ACCESS_OUTLET_SCOPING = previous;
+            await db.businessEmployee.delete({ where: { id: employee.id } });
+            await db.businessRole.delete({ where: { id: role.id } });
+        }
+    });
+
+    test('the last batch survives receipt paging, missing goods and a product filter', async () => {
+        const p = await addProduct(A.biz, A.owner, 0);
+        const missing = await addProduct(A.biz, A.owner, 5);
+        const outlet = await outletFor(A.biz);
+        await db.businessProduct.update({ where: { id: p.id }, data: { locationId: outlet.id } });
+        const older = await db.purchaseOrder.create({ data: {
+            businessProfileId: A.biz.id, supplierId: supplier.id, createdById: A.owner.id,
+            poNumber: 'old-' + (++seq), status: 'RECEIVED', receivedDate: new Date('2025-06-01'),
+            items: { create: { productId: p.id, productName: p.name, quantity: 7 } },
+        } });
+        const line = product => ({ productId: product.id, productName: product.name, unitCostGhs: '1.00', quantity: 1 });
+        const po = await makePO([...Array.from({ length: 51 }, () => line(p)), line(missing), line(missing)]);
+        const omitted = po.items.filter(i => i.productId === missing.id);
+        const last = po.items.find(i => i.productId === p.id);
+        // A missing line both before and after the first 50, with the marked
+        // delivery immediately before the last missing line.
+        await db.purchaseOrderItem.update({ where: { id: omitted[0].id }, data: { createdAt: new Date('2025-01-01') } });
+        await db.purchaseOrderItem.update({ where: { id: last.id }, data: { createdAt: new Date('2099-01-01') } });
+        await db.purchaseOrderItem.update({ where: { id: omitted[1].id }, data: { createdAt: new Date('2099-01-02') } });
+        const trace = { locationId: outlet.id, batches: [{ batch: 'Last box', quantity: 1 }] };
+        const response = await api('patch', `/purchase-orders/${po.id}`, {
+            status: 'RECEIVED', came: { [omitted[0].id]: 0, [omitted[1].id]: 0 }, receiptTrace: { [last.id]: trace },
+        });
+        expect([response.status, response.body.message]).toEqual([200, undefined]);
+        expect(await stockOf(p.id)).toBe(51);
+        expect(await stockOf(missing.id)).toBe(5);
+        expect(await history(`?type=RECEIPT&productId=${missing.id}`)).toMatchObject({ movements: [], hasMore: false });
+        for (const query of ['?type=RECEIPT', `?type=RECEIPT&productId=${p.id}`]) {
+            const first = await history(query);
+            expect(first.hasMore).toBe(true);
+            expect(first.movements).toHaveLength(1);
+            expect(first.movements[0]).toMatchObject({ ref: po.poNumber, lineCount: 51 });
+            expect(first.movements[0].lines).toHaveLength(50);
+            expect(first.movements[0].lines.every(l => l.productId === p.id && l.change === 1 && !l.receiptTrace)).toBe(true);
+            const second = await history(query + '&cursor=' + first.nextCursor);
+            expect(second.movements).toHaveLength(2);
+            expect(second.movements[0].id).not.toBe(first.movements[0].id);
+            expect(second.movements[0]).toMatchObject({
+                ref: po.poNumber, lineCount: 1, documentLineCount: 51, lineOffset: 50,
+                lines: [{ change: 1, productId: p.id, receiptTrace: trace }],
+            });
+            expect(second.movements[1]).toMatchObject({ ref: older.poNumber, lines: [{ change: 7 }] });
+            expect(second.nextCursor).toBeNull();
+            as(B.owner);
+            expect((await history(query + '&cursor=' + first.nextCursor)).movements).toEqual([]);
+            as(A.owner);
+        }
+    });
+
     test('size splits must match the exact physical units, even when the grand total matches', async () => {
         const p = await addProduct(A.biz, A.owner, 4);
         const outlet = await outletFor(A.biz);

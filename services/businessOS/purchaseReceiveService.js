@@ -134,13 +134,33 @@ async function receivePurchaseOrder(tx, { businessProfileId, id, data, sizes = {
     return receiptTrace ? confirmed : undefined;
 }
 
+const PAGE = 100;
+const olderOpen = (businessProfileId, { createdAt, id }) => ({
+    businessProfileId,
+    status: { in: ['SUBMITTED', 'DRAFT'] },
+    OR: [{ createdAt: { lt: createdAt } }, { createdAt, id: { lt: id } }],
+});
+
+// Even after receipt or cancellation the page boundary stays in the same
+// position. Never use a different shop's order as a boundary.
+async function openBoundary(prisma, businessProfileId, id) {
+    const invalid = () => refuse(400, 'INVALID_OPEN_CURSOR', 'Refresh the purchase orders to continue.');
+    if (typeof id !== 'string' || !id || id.length > 160 || id.trim() !== id || /[\x00-\x1f]/.test(id)) invalid();
+    const boundary = await prisma.purchaseOrder.findFirst({
+        where: { id, businessProfileId }, select: { id: true, createdAt: true },
+    });
+    if (!boundary) invalid();
+    return boundary;
+}
+
 /**
  * The latest orders. A line of one still on its way also has the product's
  * picture and, for a product counted by size, the sizes to choose from.
  */
-async function listPurchaseOrders(prisma, businessProfileId) {
+async function listPurchaseOrders(prisma, businessProfileId, boundary) {
     const orders = await prisma.purchaseOrder.findMany({
-        where: { businessProfileId }, include: { supplier: true, items: true }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 100,
+        where: boundary ? olderOpen(businessProfileId, boundary) : { businessProfileId },
+        include: { supplier: true, items: true }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: PAGE,
     });
     const open = (order) => order.status === 'DRAFT' || order.status === 'SUBMITTED';
     const ids = [...new Set(orders.filter(open).flatMap((o) => o.items.map((i) => i.productId)).filter(Boolean))];
@@ -163,9 +183,16 @@ async function listPurchaseOrders(prisma, businessProfileId) {
 
 // The 100 most recent orders are a display limit. Older open deliveries
 // still contribute to replenishment, including partially received packs.
-async function purchaseLedger(prisma, businessProfileId) {
-    const purchaseOrders = await listPurchaseOrders(prisma, businessProfileId);
-    if (purchaseOrders.length < 100) return { purchaseOrders };
+async function purchaseLedger(prisma, businessProfileId, openBefore) {
+    const boundary = openBefore === undefined ? null : await openBoundary(prisma, businessProfileId, openBefore);
+    const purchaseOrders = await listPurchaseOrders(prisma, businessProfileId, boundary);
+    const last = purchaseOrders.at(-1);
+    const more = purchaseOrders.length === PAGE && await prisma.purchaseOrder.findFirst({
+        where: olderOpen(businessProfileId, last), select: { id: true },
+    });
+    const page = { purchaseOrders, olderOpenCursor: more ? last.id : null };
+    // Totals describe the entire ledger and travel only with the first page.
+    if (boundary || purchaseOrders.length < PAGE) return page;
     const totals = await prisma.$queryRaw`
         SELECT i."productId", SUM((i.quantity::numeric - i."receivedQty") * COALESCE(i."unitsPerPack", 1)) AS units,
             COALESCE(SUM((i.quantity::numeric - i."receivedQty") * COALESCE(i."unitsPerPack", 1))
@@ -175,11 +202,11 @@ async function purchaseLedger(prisma, businessProfileId) {
         WHERE o."businessProfileId" = ${businessProfileId} AND o.status IN ('DRAFT', 'SUBMITTED')
             AND i."productId" IS NOT NULL
         GROUP BY i."productId"`;
-    if (totals.some(t => !t.valid || !Number.isSafeInteger(Number(t.units)))) return { purchaseOrders };
+    if (totals.some(t => !t.valid || !Number.isSafeInteger(Number(t.units)))) return page;
     // Older clients include drafts. Confirmed arrivals use the same keys,
     // including an explicit zero when a product appears only on drafts.
     return {
-        purchaseOrders,
+        ...page,
         incomingUnits: Object.fromEntries(totals.map(t => [t.productId, Number(t.units)])),
         submittedUnits: Object.fromEntries(totals.map(t => [t.productId, Number(t.submitted)])),
     };

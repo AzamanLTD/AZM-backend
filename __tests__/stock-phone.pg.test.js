@@ -30,6 +30,31 @@ run('stock looked after from a phone (real PostgreSQL)', () => {
     };
     const item = (p, quantity, more = {}) => ({ productId: p.id, productName: p.name, quantity, unitCostGhs: '10.00', ...more });
 
+    test('older open pages break ties by ID, skip closed orders and survive receiving the last visible order', async () => {
+        const s = await shop();
+        const createdAt = new Date();
+        await w.db.purchaseOrder.createMany({ data: Array.from({ length: 203 }, (_, i) => ({
+            businessProfileId: s.biz.id, supplierId: s.supplier.id, createdById: s.owner.id,
+            status: i === 1 ? 'CANCELLED' : i === 2 ? 'RECEIVED' : i % 2 ? 'SUBMITTED' : 'DRAFT',
+            id: 'open-' + String(i).padStart(3, '0'), poNumber: 'same-time-' + i, createdAt,
+        })) });
+        const read = async (key) => {
+            const response = await w.call(s.owner, 'get', '/retail/purchase-orders' + (key ? '?openBefore=' + key : ''));
+            expect(response.status).toBe(200);
+            return response.body;
+        };
+        const first = await read();
+        expect(first.olderOpenCursor).toBe('open-103');
+        await w.db.purchaseOrder.update({ where: { id: first.olderOpenCursor }, data: { status: 'RECEIVED' } });
+        const second = await read(first.olderOpenCursor);
+        expect(second.purchaseOrders).toHaveLength(100);
+        expect(second.olderOpenCursor).toBe('open-003');
+        const last = await read(second.olderOpenCursor);
+        expect(last.purchaseOrders.map(o => o.id)).toEqual(['open-000']);
+        expect(last.olderOpenCursor).toBeNull();
+        expect(new Set([...first.purchaseOrders, ...second.purchaseOrders, ...last.purchaseOrders].map(o => o.id)).size).toBe(201);
+    });
+
     test('an older open pack order still counts after a hundred newer orders', async () => {
         const s = await shop();
         const rice = await s.product('Rice');
@@ -44,6 +69,18 @@ run('stock looked after from a phone (real PostgreSQL)', () => {
         const answer = await w.call(s.owner, 'get', '/retail/purchase-orders');
         expect(answer.body.purchaseOrders).toHaveLength(100);
         expect(answer.body.purchaseOrders.some(order => order.id === older.id)).toBe(false);
+        expect(answer.body.olderOpenCursor).toBe(answer.body.purchaseOrders.at(-1).id);
+        const open = await w.call(s.owner, 'get', '/retail/purchase-orders?openBefore=' + answer.body.olderOpenCursor);
+        expect(open.body.purchaseOrders.map(o => o.id)).toEqual([older.id]);
+        expect(open.body.purchaseOrders[0].items[0]).toMatchObject({ productId: rice.id, receivedQty: 1, unitsPerPack: 6 });
+        expect(open.body.olderOpenCursor).toBeNull();
+        expect(open.body).not.toHaveProperty('incomingUnits');
+        expect(open.body).not.toHaveProperty('submittedUnits');
+        for (const key of ['', 'missing', answer.body.olderOpenCursor, 'a&openBefore=b']) {
+            const denied = await w.call(other.owner, 'get', '/retail/purchase-orders?openBefore=' + key);
+            expect(denied.status).toBe(400);
+            expect(denied.body).not.toHaveProperty('purchaseOrders');
+        }
         expect(answer.body.incomingUnits).toEqual({ [rice.id]: 18 });
         expect(answer.body.submittedUnits).toEqual({ [rice.id]: 18 });
 

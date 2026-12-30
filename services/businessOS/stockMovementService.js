@@ -45,7 +45,7 @@ const { TILL_ORDER_REF_PREFIX, isTillOrder, excludingTillOrders } = require('../
 
 const DEFAULT_LIMIT = 30;
 const MAX_LIMIT = 50;
-/** A long delivery or count shows this many lines; `lineCount` is the whole. */
+// No single movement carries more than this many lines. Receipts can continue on the next page.
 const MAX_LINES = 50;
 
 const AUDIT = Object.freeze({
@@ -104,6 +104,17 @@ const ORDER_SELECT = (lineWhere) => ({
     },
 });
 
+// A short delivery records a positive receipt for at least one item. Before
+// partial deliveries were supported, quantities stayed zero on the entire
+// document. Test that exception against the full order, even in a product view.
+const receivedLines = lineWhere => ({
+    ...lineWhere,
+    OR: [
+        { receivedQty: { gt: 0 } },
+        { receivedQty: 0, purchaseOrder: { is: { items: { none: { receivedQty: { gt: 0 } } } } } },
+    ],
+});
+
 const ENDED = ['CANCELLED', 'REFUNDED'];
 
 /**
@@ -143,13 +154,13 @@ const SOURCES = [
     },
     {
         type: 'RECEIPT', model: 'purchaseOrder', time: 'receivedDate',
-        where: ({ bp, lineWhere }) => ({ businessProfileId: bp, status: 'RECEIVED', ...(lineWhere ? { items: { some: lineWhere } } : {}) }),
-        query: ({ lineWhere }) => ({ select: {
+        where: ({ bp, lineWhere }) => ({ businessProfileId: bp, status: 'RECEIVED', items: { some: receivedLines(lineWhere) } }),
+        query: ({ lineWhere }, skip = 0) => ({ select: {
             id: true, poNumber: true, receivedDate: true, supplier: { select: { name: true } },
-            _count: { select: { items: lineWhere ? { where: lineWhere } : true } },
+            _count: { select: { items: { where: receivedLines(lineWhere) } } },
             items: {
-                ...(lineWhere ? { where: lineWhere } : {}),
-                take: MAX_LINES, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+                where: receivedLines(lineWhere),
+                skip, take: MAX_LINES, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
                 select: { id: true, productId: true, productName: true, quantity: true, receivedQty: true, unitsPerPack: true },
             },
         } }),
@@ -182,16 +193,21 @@ const SOURCES = [
 
 const MOVEMENT_TYPES = [...new Set(SOURCES.map((s) => s.type))];
 
-const encodeCursor = ({ at, rank, id }) => Buffer.from(`${at.getTime()}|${rank}|${id}`).toString('base64url');
+const encodeCursor = ({ at, rank, id }, offset) =>
+    Buffer.from(`${at.getTime()}|${rank}|${id}${offset ? '|' + offset : ''}`).toString('base64url');
 
 function decodeCursor(cursor) {
     if (cursor === undefined || cursor === null || cursor === '') return null;
-    const [ms, rank, id] = Buffer.from(String(cursor), 'base64url').toString('utf8').split('|');
+    const [ms, rank, id, part, ...extra] = Buffer.from(String(cursor), 'base64url').toString('utf8').split('|');
     const at = new Date(Number(ms));
     if (!/^\d+$/.test(ms) || !/^\d$/.test(rank || '') || !SOURCES[Number(rank)] || !id || Number.isNaN(at.getTime())) {
         throw badRequest('That page of the stock history does not exist.');
     }
-    return { at, rank: Number(rank), id };
+    if (part !== undefined && (extra.length || SOURCES[Number(rank)].type !== 'RECEIPT' ||
+        !/^[1-9]\d*$/.test(part) || Number(part) > 2147483647 || Number(part) % MAX_LINES !== 0)) {
+        throw badRequest('That page of the stock history does not exist.');
+    }
+    return { at, rank: Number(rank), id, offset: Number(part || 0) };
 }
 
 /** What comes after the cursor in this source; newest first, ties by source then id. */
@@ -232,13 +248,35 @@ async function listStockMovements(prisma, { businessProfileId, productId, type, 
     }));
 
     const merged = pages.flat().sort((a, b) => (b.at - a.at) || (a.rank - b.rank) || (a.id < b.id ? 1 : -1));
-    const page = merged.slice(0, take);
+    // A receipt is immutable once received. Resume only that receipt at its
+    // next line, retaining the same shop and product filters. All other sources
+    // still start strictly after the document in the ordinary timeline.
+    if (from?.offset && (!type || type === 'RECEIPT')) {
+        const source = SOURCES[from.rank];
+        const [row] = await prisma.purchaseOrder.findMany({
+            where: { ...source.where(scope), id: from.id, receivedDate: from.at },
+            take: 1,
+            ...source.query(scope, from.offset),
+        });
+        if (row?.items.length) merged.unshift({ ...from, source, row });
+    }
+    const page = [];
+    let nextOffset = 0;
+    for (const entry of merged.slice(0, take)) {
+        page.push(entry);
+        if (entry.source.type !== 'RECEIPT') continue;
+        const seen = (entry.offset || 0) + entry.row.items.length;
+        if (seen < entry.row._count.items && entry.row.items.length === MAX_LINES) {
+            nextOffset = seen;
+            break;
+        }
+    }
     const facts = await factsFor(prisma, businessProfileId, page);
-    const hasMore = merged.length > take;
+    const hasMore = nextOffset > 0 || merged.length > page.length;
     return {
-        movements: page.map(({ source, row, at }) => source.shape(row, at, facts)),
+        movements: page.map(({ source, row, at, offset }) => source.shape(row, at, facts, offset)),
         hasMore,
-        nextCursor: hasMore ? encodeCursor(page[page.length - 1]) : null,
+        nextCursor: hasMore ? encodeCursor(page[page.length - 1], nextOffset) : null,
     };
 }
 
@@ -317,14 +355,16 @@ function shapeReturn(order, at) {
     });
 }
 
-function shapeReceipt(po, at, facts) {
+function shapeReceipt(po, at, facts, offset = 0) {
     const record = facts.records.get(po.id);
     const recorded = new Map((record?.metadata?.lines || []).map((l) => [l.itemId, l]));
     // What was ordered and did not come is not a movement.
     const absent = new Set(record?.metadata?.didNotCome || []);
     return movement({
-        id: `receipt:${po.id}`, kind: 'RECEIPT', at, ref: po.poNumber, supplier: po.supplier?.name || null,
-        by: record?.actorName || null, lineCount: po._count.items - po.items.filter((item) => absent.has(item.id)).length,
+        id: offset ? `receipt:${po.id}:${offset}` : `receipt:${po.id}`,
+        kind: 'RECEIPT', at, ref: po.poNumber, supplier: po.supplier?.name || null,
+        ...(offset ? { lineOffset: offset, documentLineCount: po._count.items } : {}),
+        by: record?.actorName || null, lineCount: po._count.items - offset - po.items.filter((item) => absent.has(item.id)).length,
         lines: po.items.filter((item) => !absent.has(item.id)).map((item) => {
             // An order received before 26 Dec 2026 does not say how much came: then all of it did.
             const quantity = item.receivedQty || item.quantity;

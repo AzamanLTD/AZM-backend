@@ -111,7 +111,11 @@ function guardOf(method, path, segment, args) {
     }
     // Store-wide stock must use the assigned business grant. Neither
     // a generic permission nor a neighboring guard proves its scope.
-    const stockRead = method === 'get' && path === '/retail/stock-overview';
+    const stockRead = method === 'get' && ['/retail/stock-overview', '/retail/stock-movements', '/retail/purchase-orders'].includes(path);
+    if ((method === 'post' && path === '/retail/purchase-orders') ||
+        (method === 'patch' && path === '/retail/purchase-orders/:id')) {
+        return /^,\s*requirePermission\(('retail\.manage'),\s*\{\s*outlet:\s*'business',\s*useAssignedRights:\s*true,?\s*\}\),/.exec(args);
+    }
     const transfer = path === '/retail/stock-transfers' || path === '/retail/stock-transfers/:id/actions';
     const lookup = method === 'get' && path === '/retail/products/lookup';
     return lookup
@@ -264,6 +268,20 @@ describe('r26/P1 — route-coverage inventory (businessOSRoutes.js)', () => {
             "requirePermission('retail.manage', { outlet: 'business', useAssignedRights: true })",
         ]) {
             const changed = "router.get('/retail/stock-overview', " + guard + ", wrap(handler));";
+            expect(classify(read(changed)).valid).toBe(false);
+        }
+    });
+
+    test.each([
+        ['get', '/retail/stock-movements', 'retail.view'],
+        ['get', '/retail/purchase-orders', 'retail.view'],
+        ['post', '/retail/purchase-orders', 'retail.manage'],
+        ['patch', '/retail/purchase-orders/:id', 'retail.manage'],
+    ])('%s %s requires assigned business stock rights', (method, path, right) => {
+        const read = source => buildInventory(source).find(r => r.path === path && r.method === method.toUpperCase());
+        expect(read(fs.readFileSync(ROUTES_FILE, 'utf8')).permission).toEqual([right]);
+        for (const options of ['', ", { outlet: 'business', useAssignedRights: false }", ", { outlet: 'body:locationId', useAssignedRights: true }"]) {
+            const changed = `router.${method}('${path}', requirePermission('${right}'${options}), wrap(handler));`;
             expect(classify(read(changed)).valid).toBe(false);
         }
     });

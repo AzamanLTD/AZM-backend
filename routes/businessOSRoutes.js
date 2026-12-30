@@ -5562,16 +5562,26 @@ router.delete('/retail/suppliers/:id', requirePermission('retail.manage'), wrap(
 // ── Purchase Orders ──────────────────────────────────────────────────────────
 
 // GET /api/business-os/retail/purchase-orders
-router.get('/retail/purchase-orders', requirePermission('retail.view'), wrap(async (req, res) => {
+router.get('/retail/purchase-orders', requirePermission('retail.view', {
+    outlet: 'business', useAssignedRights: true,
+}), wrap(async (req, res) => {
+    if (req.access && !req.access.can('retail.view', null)) {
+        return res.status(403).json({ success: false, code: 'OUTLET_FORBIDDEN', message: 'Store-wide stock access is required.' });
+    }
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
     if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
 
-    res.json({ success: true, ...await purchaseLedger(prisma, bpId) });
+    res.json({ success: true, ...await purchaseLedger(prisma, bpId, req.query.openBefore) });
 }));
 
 // POST /api/business-os/retail/purchase-orders
-router.post('/retail/purchase-orders', requirePermission('retail.manage'), wrap(async (req, res) => {
+router.post('/retail/purchase-orders', requirePermission('retail.manage', {
+    outlet: 'business', useAssignedRights: true,
+}), wrap(async (req, res) => {
+    if (req.access && !req.access.can('retail.manage', null)) {
+        return res.status(403).json({ success: false, code: 'OUTLET_FORBIDDEN', message: 'Store-wide stock access is required.' });
+    }
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
     if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
@@ -5666,7 +5676,12 @@ router.post('/retail/purchase-orders', requirePermission('retail.manage'), wrap(
 // Receiving may say what came: `came` { <line id>: n } when less than ordered
 // arrived, `sizes` { <line id>: { S: 3 } } for a product counted by size.
 // services/businessOS/purchaseReceiveService.js.
-router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage'), wrap(async (req, res) => {
+router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage', {
+    outlet: 'business', useAssignedRights: true,
+}), wrap(async (req, res) => {
+    if (req.access && !req.access.can('retail.manage', null)) {
+        return res.status(403).json({ success: false, code: 'OUTLET_FORBIDDEN', message: 'Store-wide stock access is required.' });
+    }
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
     const { id } = req.params;
@@ -5812,7 +5827,12 @@ router.post('/retail/stock-counts/:id/reconcile', requirePermission('retail.mana
 // What went out and came in for this business, newest first: till and app
 // sales, orders that came back, receipts, counts and corrections. No money and
 // no customer. services/businessOS/stockMovementService.js.
-router.get('/retail/stock-movements', requirePermission('retail.view'), wrap(async (req, res) => {
+router.get('/retail/stock-movements', requirePermission('retail.view', {
+    outlet: 'business', useAssignedRights: true,
+}), wrap(async (req, res) => {
+    if (req.access && !req.access.can('retail.view', null)) {
+        return res.status(403).json({ success: false, code: 'OUTLET_FORBIDDEN', message: 'Store-wide stock access is required.' });
+    }
     const bpId = await getBusinessProfileId(req);
     if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
     const { productId, type, limit, cursor } = req.query;
