@@ -64,4 +64,4 @@ async function previewFor(prisma, { type, content, mediaUrl, linkPreview }, serv
     }
 }
 
-module.exports = { previewFor };
+module.exports = { linkIn, previewFor };

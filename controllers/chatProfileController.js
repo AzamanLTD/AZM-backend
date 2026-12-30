@@ -24,7 +24,7 @@ const logger = require('../src/config/logger');
 
 const { teamBadgeOf } = require('../services/teamBadgeService');
 
-const VALID_MEDIA_TYPES = new Set(['IMAGE', 'VIDEO']);
+const { sharedAttachments, sharedGroupAttachments, InvalidCursor } = require('../services/chat/sharedAttachments');
 
 async function _verifyParticipant(prisma, friendshipId, userId) {
     const friendship = await prisma.friendship.findUnique({
@@ -245,177 +245,39 @@ exports.setNickname = async (req, res) => {
 };
 
 // =============================================================================
-// 3. GET MEDIA — chronological images + videos from DirectMessage AND
-//                TicketMessage (both sources of vault content for this thread).
-//
-// GET /api/friends/:friendshipId/media?type=IMAGE|VIDEO&cursor=&limit=
+// 3–4. Shared media and documents. As in message history, both friends can
+// still see past content after a contact block. A non-accepted friendship
+// cannot be used to read a vault. Receipts have their own retention policy.
 // =============================================================================
-exports.getMedia = async (req, res) => {
-    const prisma = req.app.get('prisma');
+const vault = (media, group = false) => async (req, res) => {
+    res.set('Cache-Control', 'no-store');
     try {
-        const userId = req.user.id;
-        const { friendshipId } = req.params;
-        const auth = await _verifyParticipant(prisma, friendshipId, userId);
-        if (!auth.ok) return res.status(auth.code).json({ success: false, message: auth.message });
-
-        const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
-        const typeFilter = req.query.type ? String(req.query.type).toUpperCase() : null;
-
-        let typeIn;
-        if (typeFilter && VALID_MEDIA_TYPES.has(typeFilter)) {
-            typeIn = [typeFilter];
-        } else {
-            typeIn = Array.from(VALID_MEDIA_TYPES);
+        const prisma = req.app.get('prisma');
+        if (group) {
+            const result = await sharedGroupAttachments(prisma, req.params.id, req.user.id, req.query, media);
+            if (!result) return res.status(403).json({ success: false, message: 'Group membership required.' });
+            return res.status(200).json({ success: true, ...result });
         }
-
-        // ── DirectMessage source ────────────────────────────────────────────
-        const directRows = await prisma.directMessage.findMany({
-            where: {
-                friendshipId,
-                messageType: { in: typeIn }
-            },
-            orderBy: { createdAt: 'desc' },
-            take: limit
-        });
-
-        // ── TicketMessage source ────────────────────────────────────────────
-        // All tickets under this friendship (any status — vault is historical).
-        const ticketIds = (await prisma.ticket.findMany({
-            where: { friendshipId },
-            select: { id: true }
-        })).map((t) => t.id);
-
-        const ticketRows = ticketIds.length === 0 ? [] : await prisma.ticketMessage.findMany({
-            where: {
-                ticketId: { in: ticketIds },
-                type: { in: typeIn }
-            },
-            orderBy: { createdAt: 'desc' },
-            take: limit
-        });
-
-        // ── Merge + sort by createdAt DESC ──────────────────────────────────
-        const merged = [
-            ...directRows.map((r) => ({
-                source: 'DIRECT',
-                id: r.id,
-                friendshipId,
-                ticketId: null,
-                senderId: r.senderId,
-                type: r.messageType,
-                mediaUrl: r.mediaUrl,
-                mediaType: r.mediaType,
-                mediaMimeType: r.mediaMimeType,
-                mediaSize: r.mediaSize,
-                mediaDuration: r.mediaDuration,
-                createdAt: r.createdAt
-            })),
-            ...ticketRows.map((r) => ({
-                source: 'TICKET',
-                id: r.id,
-                friendshipId,
-                ticketId: r.ticketId,
-                senderId: r.senderId,
-                type: r.type,
-                mediaUrl: r.mediaUrl,
-                mediaType: r.mediaType,
-                mediaMimeType: r.mediaMimeType,
-                mediaSize: r.mediaSize,
-                mediaDuration: r.mediaDuration,
-                createdAt: r.createdAt
-            }))
-        ]
-        .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
-        .slice(0, limit);
-
-        return res.status(200).json({
-            success: true,
-            items: merged,
-            count: merged.length
-        });
-    } catch (err) {
-        logger.error({ err: err }, '[chatProfile.getMedia] error');
-        return res.status(500).json({ success: false, message: err.message });
-    }
-};
-
-// =============================================================================
-// 4. GET DOCS & LINKS — chronological documents + link previews from both
-//                       DirectMessage AND TicketMessage.
-//
-// GET /api/friends/:friendshipId/docs-links?limit=
-// =============================================================================
-exports.getDocsAndLinks = async (req, res) => {
-    const prisma = req.app.get('prisma');
-    try {
-        const userId = req.user.id;
-        const { friendshipId } = req.params;
-        const auth = await _verifyParticipant(prisma, friendshipId, userId);
+        const auth = await _verifyParticipant(prisma, req.params.friendshipId, req.user.id);
         if (!auth.ok) return res.status(auth.code).json({ success: false, message: auth.message });
-
-        const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
-        const typeIn = ['DOCUMENT', 'LINK'];
-
-        const directRows = await prisma.directMessage.findMany({
-            where: { friendshipId, messageType: { in: typeIn } },
-            orderBy: { createdAt: 'desc' },
-            take: limit
-        });
-
-        const ticketIds = (await prisma.ticket.findMany({
-            where: { friendshipId },
-            select: { id: true }
-        })).map((t) => t.id);
-
-        const ticketRows = ticketIds.length === 0 ? [] : await prisma.ticketMessage.findMany({
-            where: { ticketId: { in: ticketIds }, type: { in: typeIn } },
-            orderBy: { createdAt: 'desc' },
-            take: limit
-        });
-
-        const merged = [
-            ...directRows.map((r) => ({
-                source: 'DIRECT',
-                id: r.id,
-                friendshipId,
-                ticketId: null,
-                senderId: r.senderId,
-                type: r.messageType,
-                content: r.content,                    // for LINK type, this is the URL
-                mediaUrl: r.mediaUrl,
-                mediaMimeType: r.mediaMimeType,
-                mediaSize: r.mediaSize,
-                linkPreview: r.linkPreview,
-                createdAt: r.createdAt
-            })),
-            ...ticketRows.map((r) => ({
-                source: 'TICKET',
-                id: r.id,
-                friendshipId,
-                ticketId: r.ticketId,
-                senderId: r.senderId,
-                type: r.type,
-                content: r.content,
-                mediaUrl: r.mediaUrl,
-                mediaMimeType: r.mediaMimeType,
-                mediaSize: r.mediaSize,
-                linkPreview: r.linkPreview,
-                createdAt: r.createdAt
-            }))
-        ]
-        .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
-        .slice(0, limit);
-
-        return res.status(200).json({
-            success: true,
-            items: merged,
-            count: merged.length
-        });
+        if (auth.friendship.status !== 'ACCEPTED') {
+            return res.status(403).json({ success: false, message: 'Shared files require an accepted friendship.' });
+        }
+        const page = await sharedAttachments(prisma, auth.friendship, req.query, media);
+        return res.status(200).json({ success: true, ...page });
     } catch (err) {
-        logger.error({ err: err }, '[chatProfile.getDocsAndLinks] error');
-        return res.status(500).json({ success: false, message: err.message });
+        if (err instanceof InvalidCursor) {
+            return res.status(400).json({ success: false, code: 'INVALID_CURSOR', message: 'Refresh the shared files list.' });
+        }
+        logger.error({ name: err.name }, '[chatProfile.vault] failed to read shared files');
+        return res.status(500).json({ success: false, message: 'Could not load shared files.' });
     }
 };
+
+exports.getMedia = vault(true);
+exports.getDocsAndLinks = vault(false);
+exports.getGroupMedia = vault(true, true);
+exports.getGroupDocsAndLinks = vault(false, true);
 
 // =============================================================================
 // 5. GET RECEIPTS — paginated PeerTransfer history between the two friends.

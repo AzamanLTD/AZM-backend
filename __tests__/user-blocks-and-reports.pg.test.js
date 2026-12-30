@@ -60,7 +60,7 @@ run('blocking and reporting (real PostgreSQL)', () => {
             const mine = { in: ids };
             await db.contentReport.deleteMany({ where: { targetId: { in: (await db.directMessage.findMany({ where: { senderId: mine }, select: { id: true } })).map((m) => m.id) } } });
             await db.contentReport.deleteMany({ where: { OR: [{ reporterId: mine }, { targetUserId: mine }] } });
-            await db.auditLog.deleteMany({ where: { actorId: mine } });
+            await db.auditLog.deleteMany({ where: { actorId: mine, actorName: { startsWith: USER } } });
             await db.notification.deleteMany({ where: { userId: mine } });
             await db.directMessage.deleteMany({ where: { OR: [{ senderId: mine }, { receiverId: mine }] } });
             await db.friendship.deleteMany({ where: { OR: [{ requesterId: mine }, { addresseeId: mine }] } });
@@ -170,18 +170,24 @@ run('blocking and reporting (real PostgreSQL)', () => {
     test('a decision is written with its audit row; a report with a newer open one is not reopened', async () => {
         const { ama, message } = await friends();
         const staff = await seedUser('staff');
+        // PostgreSQL fixtures can restart User ids while preserving the
+        // audit trail. Count every new action by this reviewer, including
+        // any misplaced or duplicate writes, but no earlier actor's rows.
+        const prior = await db.auditLog.findMany({ where: { actorId: staff.id }, select: { id: true } });
+        const newActions = { actorId: staff.id, id: { notIn: prior.map(row => row.id) } };
         const body = { targetType: 'DIRECT_MESSAGE', targetId: message.id, reason: 'SCAM' };
         const { id } = (await as(ama, 'post', '/api/reports', body)).body.report;
         const review = (status, note) => reviewReport(db, { reportId: id, actor: staff, ipAddress: null, status, note });
 
         expect(await review('ACTIONED', 'Restricted.')).toMatchObject({ id, status: 'ACTIONED', note: 'Restricted.', reviewedBy: { id: staff.id } });
-        expect(await db.auditLog.findMany({ where: { actorId: staff.id } })).toMatchObject([
-            { action: 'REVIEW_CONTENT_REPORT', targetId: id, metadata: { previousStatus: 'OPEN', newStatus: 'ACTIONED' } },
+        expect(await db.auditLog.findMany({ where: newActions })).toMatchObject([
+            { action: 'REVIEW_CONTENT_REPORT', targetType: 'CONTENT_REPORT', targetId: id,
+                actorName: staff.username, metadata: { previousStatus: 'OPEN', newStatus: 'ACTIONED' } },
         ]);
         const again = await as(ama, 'post', '/api/reports', body);
         expect(again.status).toBe(201);
         await expect(review('OPEN')).rejects.toMatchObject({ status: 409, code: 'REPORT_CHANGED' });
-        expect(await db.auditLog.count({ where: { actorId: staff.id } })).toBe(1);
+        expect(await db.auditLog.count({ where: newActions })).toBe(1);
 
         const open = await listReports(db, { status: 'OPEN' });
         expect(open.reports.map((r) => r.id)).toContain(again.body.report.id);
