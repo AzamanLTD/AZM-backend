@@ -119,6 +119,7 @@ const sql = (...parts) => fs.readFileSync(path.join(root, 'prisma', ...parts), '
     const serials = process.env.SHOP_SERIALS === '1';
     for (const [businessProfileId, hired, stockQty] of switching) {
         const locationId = businessProfileId + '-branch';
+        const paired = serials && businessProfileId === 'switch-first';
         if (serials) {
             await db.businessLocation.create({
                 data: { id: locationId, businessProfileId, label: 'Outlet ' + businessProfileId, address: 'Local lab' },
@@ -129,6 +130,7 @@ const sql = (...parts) => fs.readFileSync(path.join(root, 'prisma', ...parts), '
             data: {
                 id: businessProfileId + '-soap',
                 ...(serials ? { locationId } : {}),
+                ...(paired ? { sku: 'SOAP-A' } : {}),
                 businessProfileId,
                 name: 'Black soap 100g',
                 slug: businessProfileId + '-soap',
@@ -137,6 +139,20 @@ const sql = (...parts) => fs.readFileSync(path.join(root, 'prisma', ...parts), '
                 stockQty,
             },
         });
+        if (paired) {
+            // A second physical shelf has its own SKU, but the same item
+            // barcode. Only a confirmed receipt should increase its balance.
+            const annex = await db.businessLocation.create({
+                data: { id: 'switch-first-annex', businessProfileId, label: 'Outlet Annex', address: 'Local lab' },
+            });
+            await db.businessProduct.create({
+                data: {
+                    id: 'switch-first-annex-soap', businessProfileId, locationId: annex.id,
+                    name: 'Black soap 100g', slug: 'switch-first-annex-soap',
+                    barcode: '6034000000024', sku: 'SOAP-B', category: 'RETAIL', stockQty: 0,
+                },
+            });
+        }
     }
     // The owner's switch for the cash till has no writer in the API. The tax
     // lands between two pesewas on the first sale, so rounding is exercised.
@@ -160,12 +176,18 @@ const sql = (...parts) => fs.readFileSync(path.join(root, 'prisma', ...parts), '
     const products = '/api/business';
     app.use(products, only(/^\/(products(\/[^/]+)?|BIZ-SHOP-LAB\/products)$/), req('./routes/businessRoutes'));
     const base = '/api/business-os';
-    const serialLookup = r => serials && r.method === 'POST' && r.path === '/retail/serials/lookup';
+    const serialRoutes = r => {
+        if (!serials) return false;
+        if (r.path === '/retail/stock-transfers') return r.method === 'GET' || r.method === 'POST';
+        return r.method === 'POST' && (
+            r.path === '/retail/serials/lookup' || /^\/retail\/stock-transfers\/[^/]+\/actions$/.test(r.path)
+        );
+    };
     app.use(
         base,
         only(
             /^\/(employees\/(me|my-workplaces)|pos\/(products|settlement|order)|retail\/(suppliers|purchase-orders(\/[^/]+)?|stock-counts(\/[^/]+\/(reconcile|items\/[^/]+))?|stock-movements|stock-overview|reserved-stock|low-stock|products\/(lookup|[^/]+\/barcode)))$/,
-            serialLookup,
+            serialRoutes,
         ),
     );
     app.use(base, req('./routes/businessOSPosRoutes'));

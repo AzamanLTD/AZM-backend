@@ -60,7 +60,7 @@ The fixture replaces sign-in: it signs a short-lived local token for the test us
 
 Run the same handoff script with `-Cases serials` to start a fresh shop fixture with two outlets belonging to different businesses. This case also runs in the default sequence. It needs matching portal and Flutter checkouts. The first shop receives two numbered units through the portal serializer. The test checks the response against the entered serials. The same worker then queries the original receipt through the Flutter stock overview. Both clients switch to a different shop and must see no matching receipt. The original shop fixture and this case use the same ports in sequence.
 
-When running the clients separately, start the shop server with `SHOP_SERIALS=1` in addition to `SHOP_LAB=1`. Use portal step `serial-receive` followed by mobile step `serial-lookup` before stopping the server. The interaction covers the mobile lookup screen and the purchase order request on the web. It does not track subsequent movement, sale or return.
+When running the clients separately, start the shop server with `SHOP_SERIALS=1` in addition to `SHOP_LAB=1`. Use portal step `serial-receive` followed by mobile step `serial-lookup`, portal step `serial-dispatch` and mobile step `serial-transfer` before stopping the server. The interaction covers the mobile lookup screen and the purchase order request on the web. The web client dispatches both units. The app accepts one and rejects a second decision for that unit before sending the other one back. The final quantities must be nine and one. This exercise does not prove point-of-sale or customer return tracking.
 
 ## What it cannot prove
 

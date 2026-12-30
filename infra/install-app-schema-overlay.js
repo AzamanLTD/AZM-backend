@@ -114,6 +114,8 @@ const APP_MIGRATIONS = Object.freeze([
     // Prisma creates columns but cannot enforce the unread-ticket check.
     { name: '20270106130000_kitchen_instruction_review', created: ['KitchenOrder', 'needsInstructionReview'] },
     { name: '20270106140000_till_nearby', created: ['TillNearby'] },
+    { name: '20270106150000_shop_unit_receipts', created: ['ShopUnitReceipt'] },
+    { name: '20270106160000_shop_transfer_units', created: ['ShopTransferUnit'] },
 ]);
 
 // The transaction and the lock limit are this installer's job.

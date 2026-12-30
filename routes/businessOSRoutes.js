@@ -5964,7 +5964,9 @@ router.get('/retail/stock-overview', requirePermission('retail.view', {
     res.json({ success: true, ...await stockOverview(getPrisma(req), bpId, req.query) });
 }));
 
-const transferContext = req => ({ businessProfileId: req.businessProfileId, actor: req.user, ipAddress: req.ip });
+const transferContext = req => ({
+    businessProfileId: req.businessProfileId, actor: req.user, ipAddress: req.ip, impersonating: !mayUseSerials(req),
+});
 
 router.get('/retail/stock-transfers', requirePermission('retail.manage', {
     outlet: stockTransfers.entryOutlet, useAssignedRights: true,

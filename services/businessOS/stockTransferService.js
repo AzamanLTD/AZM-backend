@@ -7,6 +7,8 @@ const { sizesOf, sizeList, total, changeSize } = require('../sizeStock');
 const { MAX_STOCK_QTY } = require('../productStockDisplay');
 const { recordStockChange } = require('./stockMovementService');
 
+const units = require('./transferUnits');
+
 const MANAGE = 'retail.manage';
 const refuse = (statusCode, code, message) => {
     throw Object.assign(new Error(message), { statusCode, code });
@@ -63,9 +65,10 @@ function both(labels, t) {
     if (!labels.has(t.fromLocationId) || !labels.has(t.toLocationId)) forbidden();
 }
 
-function view(t, labels) {
+function view(t, labels, required = false) {
     both(labels, t);
     return {
+        ...(required ? { serialsRequired: true } : {}),
         id: t.id, productName: t.productName, barcode: t.barcode, sizeGroup: t.sizeGroup, size: t.size,
         fromLocationId: t.fromLocationId, fromLabel: labels.get(t.fromLocationId), fromProductId: t.fromProductId, fromSku: t.fromSku,
         toLocationId: t.toLocationId, toLabel: labels.get(t.toLocationId), toProductId: t.toProductId, toSku: t.toSku,
@@ -108,14 +111,17 @@ async function list(prisma, context) {
             (SELECT * FROM permitted WHERE quantity > "receivedQty" + "returnedQty" ORDER BY "updatedAt" DESC, id)
             UNION ALL
             (SELECT * FROM permitted WHERE quantity = "receivedQty" + "returnedQty" ORDER BY "updatedAt" DESC, id LIMIT 30)`;
+        const ready = await units.enabled(tx);
+        const tracked = ready ? await units.tracked(tx, businessProfileId, rows.map(t => t.id)) : new Set();
         return {
             businessProfileId,
+            ...(ready && !context.impersonating ? { serialsAllowed: true } : {}),
             products: products.filter(eligible).map(p => ({
                 id: p.id, name: p.name, sku: p.sku, barcode: p.barcode, stockQty: p.stockQty,
                 locationId: p.locationId, locationLabel: labels.get(p.locationId),
                 sizeGroup: sizesOf(p)?.group ?? null, sizes: sizeList(p),
             })),
-            transfers: rows.map(t => view(t, labels)),
+            transfers: rows.map(t => view(t, labels, tracked.has(t.id))),
         };
     }, { isolationLevel: 'RepeatableRead' });
 }
@@ -201,19 +207,28 @@ async function applyStock(tx, product, transfer, input, context) {
 async function write(prisma, context, body, transferId) {
     const { businessProfileId, actor } = context;
     const input = read(body, transferId);
+    const serials = units.keys(body);
+    if (serials.length && context.impersonating) forbidden();
     const { requestId, quantity, kind, pair, expectedRemaining } = input;
     return prisma.$transaction(async tx => {
         // Serialize even the first use, when there is no action row to lock.
         const key = 'stock-transfer:' + businessProfileId + ':' + requestId;
         await tx.$queryRaw`SELECT 1 AS held FROM pg_advisory_xact_lock(hashtext(${key}))`;
         const labels = await branches(tx, context, true);
-        const result = (transfer, replayed) => ({ businessProfileId, requestId, replayed, transfer: view(transfer, labels) });
+        const ready = await units.enabled(tx);
+        if (serials.length && !ready) {
+            refuse(503, 'SERIALS_UNAVAILABLE', 'Serial tracking is unavailable. No stock moved.');
+        }
+        const result = (transfer, replayed) => ({
+            businessProfileId, requestId, replayed, transfer: view(transfer, labels, serials.length > 0),
+        });
         const old = await tx.stockTransferAction.findFirst({
             where: { businessProfileId, requestId }, include: { transfer: true },
         });
         if (old) {
             if (old.actorId !== actor.id || old.kind !== kind || old.quantity !== quantity || old.expectedRemaining !== expectedRemaining
                 || old.transfer.businessProfileId !== businessProfileId
+                || (ready && !(await units.matches(tx, businessProfileId, requestId, serials)))
                 || (pair ? Object.keys(pair).some(k => old.transfer[k] !== pair[k]) : old.transferId !== transferId)) {
                 refuse(409, 'TRANSFER_REF_USED', 'That reference already belongs to a different stock change.');
             }
@@ -240,6 +255,7 @@ async function write(prisma, context, body, transferId) {
             transfer = await tx.stockTransfer.update({ where: { id: transferId }, data: { [field]: { increment: quantity } } });
         }
         await applyStock(tx, product, transfer, input, context);
+        if (ready) await units.record(tx, businessProfileId, transfer, input, serials);
         return result(transfer, false);
     });
 }

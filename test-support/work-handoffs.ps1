@@ -20,7 +20,7 @@ $plans = @{
     floor = @{ port = 53117; steps = 'portal.claim','app.switch','portal.return' }
     menu = @{ port = 53128; steps = 'portal.soldout','app.soldout','portal.restore','app.restore' }
     shop = @{ port = 53119; steps = 'portal.stock','app.sell','portal.count','app.correct','portal.deliver','app.restocked','portal.switch' }
-    serials = @{ fixture = 'shop'; port = 53119; steps = 'portal.serial-receive','app.serial-lookup' }
+    serials = @{ fixture = 'shop'; port = 53119; steps = 'portal.serial-receive','app.serial-lookup','portal.serial-dispatch','app.serial-transfer' }
     stay = @{ port = 53118; steps = 'portal.assign','app.finish','portal.fail','app.rework','portal.pass','app.closed','portal.switch' }
     inspection = @{ fixture = 'stay'; port = 53118; steps = 'portal.assign','app.finish','portal.fail','app.rework','app.inspect','app.closed' }
     overnight = @{ fixture = 'mobility'; port = 53120; steps = 'app.overnight' }
