@@ -1,6 +1,7 @@
 'use strict';
 
 // NOTE: prisma is passed as the first argument to render functions (req.app.get('prisma')).
+const { randomUUID } = require('node:crypto');
 const logger = require('../src/config/logger');
 const { migrateLayout } = require('./storefrontSchemaMigration');
 const storefrontService = require('./storefrontService');
@@ -10,10 +11,38 @@ const { testingTag } = require('./testingBusiness');
 // Redis cache for rendered layouts (falls back to in-memory if Redis unavailable)
 let redisClient = null;
 const memoryCache = new Map();
-// Concurrent visitors can share a snapshot until this process sees a publish
-// or another invalidation. An older read must never repopulate the cache.
+// Share a read only with visitors who observed the same cache miss.
 const pendingRenders = new Map();
 const CACHE_TTL = 200; // seconds
+const MEMORY_LIMIT = 100;
+const FALLBACK_TTL = 5; // seconds during a Redis outage
+const FILL_TTL = 30; // seconds to finish a cold read
+
+// Redis returns the existing JSON or a short-lived ticket to fill an empty
+// key. Visitors on different workers see the same ticket until a publish
+// deletes it. Expiry or eviction must also reject outstanding writes.
+// Each hit takes one round trip and creates no extra key.
+const READ_OR_RESERVE = `
+local cached = redis.call('GET', KEYS[1])
+if cached then return {cached, false} end
+local ticket = redis.call('GET', KEYS[2])
+if not ticket then
+  ticket = ARGV[1]
+  redis.call('SETEX', KEYS[2], ARGV[2], ticket)
+end
+return {false, ticket}
+`;
+const FILL_IF_CURRENT = `
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
+redis.call('SETEX', KEYS[1], ARGV[2], ARGV[3])
+redis.call('DEL', KEYS[2])
+return 1
+`;
+
+// A Redis Cluster hash tag keeps the ticket in the original payload's slot.
+function ticketKey(key) {
+  return `{${key}}:fill`;
+}
 
 // Shared cache connection (src/lib/redisConnection.js) — TLS verification is
 // never disabled, and retry is bounded backoff rather than permanent surrender.
@@ -33,54 +62,69 @@ function getCacheKey(businessProfileId) {
 }
 
 function getMemoryCached(key) {
-  const memItem = memoryCache.get(key);
-  if (memItem && memItem.expiresAt > Date.now()) return memItem.value;
+  const item = memoryCache.get(key);
+  if (!item) return null;
   memoryCache.delete(key);
-  return null;
+  if (item.expiresAt <= Date.now()) return null;
+  memoryCache.set(key, item);
+  return item.value;
 }
 
 function setMemoryCached(key, value, ttl) {
-  memoryCache.set(key, { value, expiresAt: Date.now() + ttl * 1000 });
-  if (memoryCache.size > 100) {
-    const now = Date.now();
-    for (const [k, v] of memoryCache) {
-      if (v.expiresAt <= now) memoryCache.delete(k);
-    }
-  }
+  memoryCache.delete(key);
+  if (memoryCache.size >= MEMORY_LIMIT) memoryCache.delete(memoryCache.keys().next().value);
+  const seconds = redisClient ? Math.min(ttl, FALLBACK_TTL) : ttl;
+  memoryCache.set(key, { value, expiresAt: Date.now() + seconds * 1000 });
 }
 
 async function getCached(key) {
+  // The shared client is lazy. Start it on demand without making the first
+  // visitor wait for a cold network connection or a failed connection retry.
+  if (redisClient?.status === 'wait') {
+    redisClient.connect().catch(e => logger.warn('[StorefrontRender] Redis startup failed:', e.message));
+  }
   if (isRedisReady(redisClient)) {
     try {
-      const cached = await redisClient.get(key);
-      if (cached) return JSON.parse(cached);
-      return null;
+      const [json, ticket] = await redisClient.eval(
+        READ_OR_RESERVE, 2, key, ticketKey(key), randomUUID(), FILL_TTL,
+      );
+      memoryCache.delete(key);
+      return { value: json ? JSON.parse(json) : null, ticket };
     } catch (e) {
       logger.warn('[StorefrontRender] Redis cache read failed, using in-memory fallback:', e.message);
     }
   }
-  return getMemoryCached(key);
+  return { value: getMemoryCached(key), ticket: null };
 }
 
-async function setCached(key, value, ttl, snapshot) {
-  if (isRedisReady(redisClient)) {
+async function setCached(key, value, ttl, pending) {
+  // A read started offline must never fill Redis on reconnection. A lost
+  // ticket is a normal rejection, not a reason to cache the result locally.
+  if (pending.ticket && isRedisReady(redisClient)) {
     try {
-      await redisClient.setex(key, ttl, JSON.stringify(value));
+      await redisClient.eval(
+        FILL_IF_CURRENT, 2, key, ticketKey(key), pending.ticket, ttl, JSON.stringify(value),
+      );
       return;
     } catch (e) {
       logger.warn('[StorefrontRender] Redis cache write failed, using in-memory fallback:', e.message);
     }
   }
-  // Redis can fail after a newer publish has already invalidated this read.
-  if (!snapshot || pendingRenders.get(key) === snapshot) setMemoryCached(key, value, ttl);
+  if (pendingRenders.get(key) === pending) setMemoryCached(key, value, ttl);
 }
 
 async function invalidateCache(businessProfileId) {
   const key = getCacheKey(businessProfileId);
   pendingRenders.delete(key);
   memoryCache.delete(key);
-  if (isRedisReady(redisClient)) {
-    try { await redisClient.del(key); } catch (e) { /* ignore */ }
+  // A publish may be the first request, or Redis may be reconnecting.
+  // Queue deletion through ioredis with the shared profile's bounded retries.
+  if (redisClient) {
+    try {
+      await redisClient.del(key, ticketKey(key));
+    } catch (e) {
+      logger.warn('[StorefrontRender] Redis invalidation failed:', e.message);
+    }
   }
 }
 
@@ -117,7 +161,7 @@ function withBrandAccent(tokenSet, brandAccentColor) {
  */
 async function renderStorefront(prisma, businessProfileId) {
   const cacheKey = getCacheKey(businessProfileId);
-  const cached = await getCached(cacheKey);
+  const { value: cached, ticket } = await getCached(cacheKey);
   // Another server version can fill the shared cache with a welcome that
   // this version does not support. Apply the same public read rules on hits.
   if (cached?.experience && (Object.hasOwn(cached.experience, 'welcome') || Object.hasOwn(cached.experience, 'welcomePlacement'))) {
@@ -129,11 +173,11 @@ async function renderStorefront(prisma, businessProfileId) {
   if (cached) return cached;
 
   const pending = pendingRenders.get(cacheKey);
-  if (pending) return pending;
-  const snapshot = readPublishedStorefront(prisma, businessProfileId);
+  if (pending && pending.ticket === ticket) return pending.read;
+  const snapshot = { ticket, read: readPublishedStorefront(prisma, businessProfileId) };
   pendingRenders.set(cacheKey, snapshot);
   try {
-    const result = await snapshot;
+    const result = await snapshot.read;
     if (result && pendingRenders.get(cacheKey) === snapshot) {
       await setCached(cacheKey, result, CACHE_TTL, snapshot);
     }
@@ -309,8 +353,6 @@ module.exports = {
   invalidateCache,
   _escrowProtectionAvailable,
   isRedisReady,
-  // Internal cache helpers are exported for deterministic failure-path tests.
-  _getCached: getCached,
-  _setCached: setCached,
+  // Exposed for deterministic eviction and failure-path tests.
   _memoryCache: memoryCache,
 };

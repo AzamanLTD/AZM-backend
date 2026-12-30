@@ -1038,9 +1038,9 @@ describe('optional storefront welcome', () => {
         await publishFromStudio().expect(200);
         let failWrite;
         const delayedWrite = new Promise((resolve, reject) => { failWrite = reject; });
-        const redis = { status: 'ready', get: jest.fn(async () => null), del: jest.fn(async () => 1) };
+        const redis = { status: 'ready', del: jest.fn(async () => 1) };
         const started = new Promise(resolve => {
-            redis.setex = jest.fn(() => {
+            redis.eval = jest.fn().mockResolvedValueOnce([null, 'ticket']).mockImplementationOnce(() => {
                 resolve();
                 return delayedWrite;
             });
