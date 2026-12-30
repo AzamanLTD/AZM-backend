@@ -98,6 +98,14 @@ const PRESENTATION_SELECTION_MAX = 12;
 const PRESENTATION_FIELDS = Object.freeze([
   'version', 'template', 'palette', 'heading', 'selection', 'media', 'density', 'showDescription',
 ]);
+// The welcome is independent of the page template. Artwork and brand colours
+// still come from the store's existing identity, never from this setting.
+const WELCOME_OPTIONS = Object.freeze({
+  version: Object.freeze([1]),
+  template: Object.freeze(['signature', 'curtain']),
+  palette: Object.freeze(['brand', 'logo']),
+  motion: Object.freeze(['settle', 'reveal']),
+});
 // How the chosen template is drawn: `styling`, stored beside `presentation` and
 // never inside it, because clients made before it refuse an unknown field
 // there. Optional, and meaningless without a presentation.
@@ -326,6 +334,24 @@ function readComponents(value, presentation, category) {
   return Object.fromEntries(COMPONENTS_FIELDS.map((field) => [field, value[field]]));
 }
 
+function welcomeProblem(value, category, schemaVersion = EXPERIENCE_BLUEPRINT_VERSION) {
+  if (schemaVersion !== EXPERIENCE_BLUEPRINT_VERSION) return 'Welcome requires a supported experience blueprint version.';
+  if (!Object.hasOwn(PRESENTATION_TEMPLATES, categoryKey(category))) return 'Welcome is not available for this business category.';
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 'welcome must be an object, or null to clear it.';
+  if (Object.keys(value).some((field) => !Object.hasOwn(WELCOME_OPTIONS, field))) return 'welcome has a field that is not supported.';
+  for (const [field, allowed] of Object.entries(WELCOME_OPTIONS)) {
+    if (!Object.hasOwn(value, field)) return `welcome.${field} is required.`;
+    if (!allowed.includes(value[field])) return `welcome.${field} must be one of: ${allowed.join(', ')}.`;
+  }
+  return null;
+}
+
+function readWelcome(blueprint, category) {
+  if (!Object.hasOwn(blueprint, 'welcome') || welcomeProblem(blueprint.welcome, category, blueprint.schemaVersion)) return null;
+  const { version, template, palette, motion } = blueprint.welcome;
+  return { version, template, palette, motion };
+}
+
 function invalidSave(message, code) {
   const error = new Error(message);
   error.code = code;
@@ -345,6 +371,9 @@ function invalidSave(message, code) {
  *
  * `components` follows the same rules (400 INVALID_COMPONENTS), checked against
  * the business category: no presentation means no components either.
+ *
+ * `welcome` can be used with the default storefront. Only an explicit null
+ * clears it, even if this save removes the selected presentation.
  */
 function blueprintForSave(input, stored, category) {
   const raw = asPlainObject(input);
@@ -372,7 +401,15 @@ function blueprintForSave(input, stored, category) {
   if (raw.sections != null && (!validSections(sections) || !readComponents(components, readPresentation(presentation, category), category))) {
     throw invalidSave('Sections require a valid component page and supported settings.', 'INVALID_SECTIONS');
   }
-  return normalizeExperienceBlueprint({ ...raw, presentation, styling, components, sections }, category);
+  const suppliedWelcome = Object.hasOwn(raw, 'welcome') && raw.welcome !== undefined;
+  const welcome = suppliedWelcome ? raw.welcome : readWelcome(before, category);
+  if (suppliedWelcome && welcome !== null) {
+    const problem = welcomeProblem(welcome, category, raw.schemaVersion);
+    if (problem) throw invalidSave(problem, 'INVALID_WELCOME');
+  }
+  return normalizeExperienceBlueprint({
+    ...raw, schemaVersion: EXPERIENCE_BLUEPRINT_VERSION, presentation, styling, components, sections, welcome,
+  }, category);
 }
 
 function normalizeExperienceBlueprint(input, category) {
@@ -384,6 +421,7 @@ function normalizeExperienceBlueprint(input, category) {
   const presentation = readPresentation(raw.presentation, key);
   const styling = readStyling(raw.styling, presentation);
   const components = readComponents(raw.components, presentation, key);
+  const welcome = readWelcome(raw, key);
 
   return {
     schemaVersion: EXPERIENCE_BLUEPRINT_VERSION,
@@ -423,6 +461,7 @@ function normalizeExperienceBlueprint(input, category) {
       reducedMotionSafe: true,
     },
     ...(presentation ? { presentation } : {}),
+    ...(welcome ? { welcome } : {}),
     ...(styling ? { styling } : {}),
     ...(components ? { components } : {}),
     ...(components && validSections(raw.sections) ? { sections: raw.sections } : {}),

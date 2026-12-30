@@ -13,6 +13,7 @@ const jwt = require('jsonwebtoken');
 const request = require('supertest');
 const storefrontService = require('../services/storefrontService');
 const { publishStorefrontSafely } = require('../services/storefrontSafePublishService');
+const { publishLayoutSafe } = require('../services/storefrontPublishSafeService');
 const { invalidateCache, renderStorefront } = require('../services/storefrontRenderService');
 const {
     PRESENTATION_TEMPLATES,
@@ -946,6 +947,125 @@ describe('Ordered storefront sections', () => {
             expect(res.body.code).toBe('INVALID_SECTIONS');
             expect(stored()).toEqual(before);
         });
+});
+
+describe('optional storefront welcome', () => {
+    const signature = { version: 1, template: 'signature', palette: 'brand', motion: 'settle' };
+    const curtain = { version: 1, template: 'curtain', palette: 'logo', motion: 'reveal' };
+
+    test.each(Object.keys(EXPECTED_TEMPLATES))('%s can use every welcome on the default storefront', async category => {
+        const { get, save, stored, state, publicRead, prisma } = lab({ category });
+        const initial = (await get()).body.data;
+        expect(initial.defaults).not.toHaveProperty('welcome');
+        expect(initial.blueprint).not.toHaveProperty('welcome');
+        for (const template of ['signature', 'curtain']) {
+            for (const palette of ['brand', 'logo']) {
+                for (const motion of ['settle', 'reveal']) {
+                    const welcome = { version: 1, template, palette, motion };
+                    const saved = await save({ welcome });
+                    expect(saved.status).toBe(200);
+                    expect(saved.body.data).toEqual({ ...initial.blueprint, welcome });
+                    expect(stored().welcome).toEqual(welcome);
+                }
+            }
+        }
+        expect((await publicRead()).status).toBe(404);
+        prisma.azmStake = { findMany: jest.fn(async () => []) };
+        const version = state.rows.get('DRAFT').updatedAt.toISOString();
+        await publishLayoutSafe(prisma, BIZ, OWNER, version);
+        expect(state.versions[0].layoutJson.experience.welcome).toEqual(curtain);
+        expect((await publicRead()).body.data.welcome).toEqual(curtain);
+        expect((await get()).body.data.blueprint.welcome).toEqual(curtain);
+    });
+
+    test('older clients preserve the welcome, and clearing it requires a current draft and publication', async () => {
+        const { get, save, publish, publicRead, stored, business } = lab();
+        business.businessMeta.experienceBlueprint = { welcome: curtain };
+        const saved = await save({ presentation: look(), welcome: signature });
+        await save({ presentation: null });
+        expect(stored()).not.toHaveProperty('presentation');
+        expect(stored().welcome).toEqual(signature);
+        const stale = await save({ expectedUpdatedAt: saved.body.draftUpdatedAt, welcome: null });
+        expect(stale.status).toBe(409);
+        await publish();
+        expect((await publicRead()).body.data.welcome).toEqual(signature);
+        await get();
+        expect((await save({ welcome: null })).body.data).not.toHaveProperty('welcome');
+        await save({ motion: { tempo: 'QUICK' } });
+        expect(stored()).not.toHaveProperty('welcome');
+        expect((await publicRead()).body.data.welcome).toEqual(signature);
+        await publish();
+        await invalidateCache(BIZ);
+        expect((await publicRead()).body.data).not.toHaveProperty('welcome');
+        expect((await get()).body.data.blueprint).not.toHaveProperty('welcome');
+    });
+
+    test.each([
+        ...Object.keys(signature).map(field => [`missing ${field}`, { ...signature, [field]: undefined }]),
+        ['an array', [signature]],
+        ['a scalar', 'signature'],
+        ['a version string', { ...signature, version: '1' }],
+        ['a future version', { ...signature, version: 2 }],
+        ['a custom template', { ...signature, template: 'custom' }],
+        ['a custom palette', { ...signature, palette: '#010203' }],
+        ['an animation file', { ...signature, motion: 'https://example.invalid/animation.json' }],
+        ['a script', { ...signature, script: 'run()' }],
+        ['a logo override', { ...signature, logoUrl: 'https://example.invalid/other.png' }],
+        ['a service instruction', { ...signature, serviceMode: 'DELIVERY' }],
+        ['a prototype key', { ...signature, ['__proto__']: {} }],
+    ])('refuses %s atomically and omits it on old public snapshots', async (_name, welcome) => {
+        const prior = { presentation: look(), welcome: curtain };
+        const { save, state, stored, publicRead, get } = lab({ experience: prior });
+        const response = await save({ presentation: null, welcome });
+        expect([response.status, response.body.code]).toEqual([400, 'INVALID_WELCOME']);
+        expect(state.writes).toBe(0);
+        expect(stored()).toEqual(prior);
+
+        state.rows.set('PUBLISHED', { ...state.rows.get('DRAFT'), status: 'PUBLISHED',
+            layoutJson: { tiles: [], experience: { ...prior, welcome } } });
+        const published = (await publicRead()).body.data;
+        expect(published).not.toHaveProperty('welcome');
+        expect(published.presentation).toEqual(look());
+        expect((await get()).body.data.blueprint.welcome).toEqual(curtain);
+    });
+
+    test('unsupported categories cannot opt in and a future page format cannot activate a welcome', async () => {
+        const { save, state } = lab({ category: 'OTHER' });
+        const response = await save({ welcome: signature });
+        expect([response.status, response.body.code]).toEqual([400, 'INVALID_WELCOME']);
+        expect(state.writes).toBe(0);
+        expect(normalizeExperienceBlueprint({ welcome: signature }, 'OTHER')).not.toHaveProperty('welcome');
+        const editor = lab({ experience: { welcome: curtain } });
+        const future = await editor.save({ schemaVersion: 2, welcome: signature });
+        expect([future.status, future.body.code]).toEqual([400, 'INVALID_WELCOME']);
+        expect(editor.stored().welcome).toEqual(curtain);
+        expect(normalizeExperienceBlueprint({ schemaVersion: 2, welcome: signature }, 'RETAIL')).not.toHaveProperty('welcome');
+    });
+
+    test('the profile copy follows the same write rules and leaves service settings alone', async () => {
+        const row = { id: BIZ, category: 'FUEL', businessMeta: { other: true, experienceBlueprint: { welcome: curtain } } };
+        const tx = {
+            $queryRaw: jest.fn(async () => [row]),
+            businessProfile: { update: jest.fn(async ({ data }) => Object.assign(row, data)) },
+        };
+        const prisma = { $transaction: fn => fn(tx) };
+        expect((await saveExperienceBlueprint(prisma, BIZ, {})).welcome).toEqual(curtain);
+        await expect(saveExperienceBlueprint(prisma, BIZ, { welcome: { ...signature, grade: 'PETROL' } }))
+            .rejects.toMatchObject({ code: 'INVALID_WELCOME', statusCode: 400 });
+        expect(tx.businessProfile.update).toHaveBeenCalledTimes(1);
+        expect(await saveExperienceBlueprint(prisma, BIZ, { welcome: null })).not.toHaveProperty('welcome');
+        expect(row.businessMeta.other).toBe(true);
+    });
+
+    test('an unsupported cached welcome is omitted without losing the rest of the published snapshot', async () => {
+        const { prisma, publish, publicRead } = lab({ experience: { presentation: look(), welcome: signature } });
+        await publish();
+        const cached = await renderStorefront(prisma, BIZ);
+        cached.experience.welcome.version = 42;
+        const result = await publicRead();
+        expect(result.body.data).not.toHaveProperty('welcome');
+        expect(result.body.data.presentation).toEqual(look());
+    });
 });
 
 if (process.env.STUDIO_EXPORT) {
