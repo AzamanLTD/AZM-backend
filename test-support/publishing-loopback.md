@@ -26,7 +26,9 @@ To point a client at the same server, leave out `check`. Wait for READY, use `ht
 
 ## What it covers
 
-- Stories: an uploaded picture reaches the customer's feed and the shop's stories with the same bytes, a view counts for that viewer only, nobody but the author can remove it, and removal takes it from both reads.
+- The shop and social feeds return the same media URL and expiry. The fixture compares the served PNG to the exact cleaned encoding and verifies the original pixels. A view counts only for its viewer.
+- The owner may remove a shop post, including one posted by the manager for the shop. An unrelated customer or another owner receives a refusal. The manager's personal post remains under their control. Repeating a successful removal confirms that the story is already gone.
+- A manager sets a left-aligned welcome. The customer and signed-out visitor see it only after publication. Disabling it stays private until the next publication. A refused theme change cannot bring it back.
 - Story refusals: only the shop's owner and staff holding `marketing.publish` can post in its name, a business that does not exist is refused, and a file that is not a supported photo or video is refused whatever type it claims. A refused story leaves no file. A personal story sent as `application/octet-stream`, as the app sends it, still works.
 - Storefront: only people with the storefront right reach the draft, a saved draft stays private, an old copy can be neither saved nor published, a published page is read by the customer and by a signed-out visitor, a second publish replaces the first, a theme that needs a stake is refused, and one owner cannot act for another shop.
 
