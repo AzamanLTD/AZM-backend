@@ -1,0 +1,88 @@
+'use strict';
+
+const { EventEmitter } = require('node:events');
+const { createRecentRequests } = require('../src/observability/recentRequests');
+const express = require('express');
+const request = require('supertest');
+
+let app, tracker, time, create;
+beforeEach(() => {
+  time = Date.now();
+  create = jest.fn().mockResolvedValue({ id: 7 });
+  tracker = createRecentRequests(() => time);
+  app = express();
+  app.set('prisma', { auditLog: { create } });
+  app.use((req, res, next) => {
+    req.user = { id: 42, role: 'SUPER_ADMIN' };
+    req.effectiveAdminRole = req.get('test-role');
+    next();
+  });
+  app.get('/list', tracker.getRequests);
+  app.get('/address/:id', tracker.getAddress);
+});
+function emit(statusCode, overrides = {}, duration = 10, invalidJson = false) {
+  const res = Object.assign(new EventEmitter(), {
+    statusCode, locals: { invalidJson }, writableFinished: !!statusCode,
+  });
+  tracker.observe({
+    path: '/api/auth/admin-session/login/secret', method: 'POST',
+    ip: '::ffff:192.0.2.8', headers: { authorization: 'secret' },
+    body: { password: 'secret' }, ...overrides,
+  }, res, jest.fn());
+  time += duration;
+  if (statusCode) res.emit('finish');
+  res.emit('close');
+}
+const get = (path, role = 'SUPER_ADMIN') => request(app).get(path).set('test-role', role);
+const list = async () => (await get('/list').expect(200)).body.data.events;
+
+test('only the effective super admin gets the sample and address, never via token role', async () => {
+  emit(200);
+  const [{ id }] = await list();
+  for (const role of ['', 'SUPPORT_ADMIN', 'ADMIN']) {
+    await get('/list', role).expect(403);
+    await get('/address/' + id, role).expect(403);
+  }
+  expect(create).not.toHaveBeenCalled();
+  const reveal = await get('/address/' + id).expect('Cache-Control', /no-store/).expect(200);
+  expect(reveal.body.data.address).toBe('192.0.2.8');
+  expect(create.mock.calls[0][0].data).toMatchObject({
+    actorId: 42, action: 'VIEW_REQUEST_ADDRESS', targetId: id, ipAddress: null,
+  });
+  expect(JSON.stringify(create.mock.calls)).not.toContain('192.0.2.8');
+  create.mockResolvedValueOnce(null);
+  await get('/address/' + id).expect(503);
+});
+
+test('no untrusted details, duplicate close or monitoring traffic in the sample', async () => {
+  emit(400, {}, 7, true);
+  emit(200, { path: '/api/admin/system-health/requests/secret/address' });
+  emit(200, { path: '/healthz' });
+  emit(404, { path: '/secret', method: 'secret', ip: 'secret' });
+  const result = await get('/list').expect('Cache-Control', /no-store/).expect(200);
+  expect(result.text).not.toMatch(/secret|192\.0\.2/);
+  const events = result.body.data.events;
+  expect(events).toHaveLength(2);
+  expect(events[0]).toMatchObject({ area: 'Other', method: 'OTHER', signal: 'rejected' });
+  expect(events[1]).toMatchObject({ area: 'Admin sign-in', signal: 'invalid_json', durationMs: 7 });
+  expect((await get('/address/' + events[0].id)).body.data.address).toBeNull();
+});
+
+test('issues survive normal traffic but both are bounded and expire', async () => {
+  for (let i = 0; i < 100; i++) emit(502);
+  for (let i = 0; i < 100; i++) emit(200);
+  const events = await list();
+  expect(events).toHaveLength(80);
+  expect(events.filter(e => e.signal === 'server_error')).toHaveLength(50);
+  time += 900000;
+  await get('/address/' + events[0].id).expect(404);
+  expect(await list()).toEqual([]);
+  expect(create).not.toHaveBeenCalled();
+});
+
+test('uses the final response and marks interruptions separately', async () => {
+  emit(401); emit(403); emit(429); emit(null); emit(201, {}, 1500);
+  expect((await list()).map(e => e.signal)).toEqual([
+    'slow', 'interrupted', 'rate_limited', 'denied', 'denied',
+  ]);
+});

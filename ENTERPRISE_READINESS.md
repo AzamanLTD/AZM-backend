@@ -9,7 +9,7 @@ remaining work. Treat this as an ongoing standing checklist, not a one-time pass
 |--------|------|-------|
 | ✅ | Request ID logging | `middleware/requestId.js` — assigns `req.id` + `X-Request-Id` header on every request |
 | ✅ | Structured logging | Pino with request ID, business ID, user ID on every log line |
-| ✅ | Health endpoint | `/health` returns DB + Redis status |
+| ✅ | Health endpoint | `/health` reports service status. `/readyz` checks readiness and `/healthz` checks liveness. |
 | ✅ | Centralized error tracking | `instrument.js` initializes `@sentry/node` when `SENTRY_DSN` is set; `src/middleware/errorHandler.js` mounts Sentry's Express error handler in production |
 | 🔲 | Uptime/health monitoring | External ping monitor on `/health` with alerting |
 | 🔲 | Public status page | Simple page for businesses to check during incidents |

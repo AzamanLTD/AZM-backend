@@ -4,19 +4,30 @@
 // trigger. These were inline in server.js (~120 lines) and are now a clean,
 // testable module.
 //
-// What anybody may read is short: whether the server answers, its version, and
-// the oldest app version still welcome. How it runs inside (its workers, its
-// counts, its last release) is for administrators, at
+// Public probes report only status. The app reads its update policy separately
+// before sign-in. Operational details are for administrators at
 // GET /api/admin/system-health/details.
 //
 // Exposed: mountHealthRoutes(app, deps)
-//   deps: { prisma, workerStatus, redisStatusRef, APP_VERSION, IS_PRODUCTION }
+//   deps: { prisma, workerStatus, redisStatusRef, APP_VERSION }
 // ============================================================================
 
-const logger = require('../config/logger');
 const { protect, adminOnly } = require('../../middleware/authMiddleware');
 const { requireEffectivePermission } = require('../../middleware/requireEffectivePermission');
 const { REAL_BUSINESS, OF_REAL_BUSINESS } = require('../../services/testingBusiness');
+
+async function readVersionGate(prisma) {
+  const settings = await prisma.globalSettings.findUnique({
+    where: { id: 1 },
+    select: { minAppVersion: true, forceUpdateUrl: true, updateMessage: true },
+  });
+  if (!settings) return null;
+  return {
+    minVersion: settings.minAppVersion,
+    updateUrl: settings.forceUpdateUrl,
+    message: settings.updateMessage,
+  };
+}
 
 /**
  * Mounts the health pages and POST /api/admin/susu/release onto the Express app.
@@ -26,80 +37,60 @@ const { REAL_BUSINESS, OF_REAL_BUSINESS } = require('../../services/testingBusin
  *   prisma: import('@prisma/client').PrismaClient,
  *   workerStatus: Record<string, string>,
  *   redisStatusRef: () => string,
- *   APP_VERSION: string,
- *   IS_PRODUCTION: boolean
+ *   APP_VERSION: string
  * }} deps
  */
-function mountHealthRoutes(app, { prisma, workerStatus, redisStatusRef, APP_VERSION, IS_PRODUCTION }) {
+function mountHealthRoutes(app, { prisma, workerStatus, redisStatusRef, APP_VERSION }) {
+  app.get('/.well-known/security.txt', (req, res) => {
+    res.type('text/plain').send('Contact: mailto:pyprophunt@gmail.com\nExpires: 2027-11-30T00:00:00Z\n');
+  });
+
   // GET /healthz — LIVENESS only. Never touches a dependency: a process that
   // can answer this is alive even while the database is down, so an orchestrator
   // restarts a wedged process instead of flapping on a database blip.
   app.get('/healthz', (req, res) => {
-    res.status(200).json({ status: 'ok', version: APP_VERSION });
+    res.status(200).json({ status: 'ok' });
   });
 
-  // GET /readyz — READINESS. The database is the readiness gate. Redis is
-  // reported and gates readiness only when REDIS_REQUIRED=1 (see
+  // GET /readyz — READINESS. The database is the readiness gate. Redis
+  // gates readiness only when REDIS_REQUIRED=1 (see
   // docs/DEPLOYMENT_PREREQUISITES.md); a deployment that treats Redis as
   // optional must not lose the whole fleet to a cache outage.
   app.get('/readyz', async (req, res) => {
-    const checks = {
-      database: 'unknown',
-      redis: redisStatusRef ? redisStatusRef() : 'not_configured',
-    };
     try {
       await prisma.$queryRaw`SELECT 1`;
-      checks.database = 'connected';
     } catch (_) {
-      checks.database = 'unavailable';
+      return res.status(503).json({ status: 'not_ready' });
     }
-    const redisRequired = String(process.env.REDIS_REQUIRED || '').toLowerCase() === '1';
-    const redisOk = ['connected', 'ready', 'not_configured'].includes(String(checks.redis).toLowerCase());
-    const ready = checks.database === 'connected' && (!redisRequired || redisOk);
-    res.status(ready ? 200 : 503).json({
-      status: ready ? 'ready' : 'not_ready',
-      checks,
-      version: APP_VERSION,
-    });
+    const ready = process.env.REDIS_REQUIRED !== '1' ||
+      ['connected', 'ready'].includes(redisStatusRef?.());
+    return res.status(ready ? 200 : 503).json({ status: ready ? 'ready' : 'not_ready' });
   });
 
-  // GET /health — the database answers, and which app versions are welcome.
-  // The app reads `versionGate` before anybody signs in.
+  app.get('/app-version', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      return res.json({ versionGate: await readVersionGate(prisma) });
+    } catch (_) {
+      return res.status(503).json({ versionGate: null });
+    }
+  });
+
+  // Older clients read the app update policy here. The compatibility switch
+  // is opt-in and a policy lookup failure must never fail the health probe.
   app.get('/health', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
     try {
       await prisma.$queryRaw`SELECT 1`;
-    } catch (err) {
-      return res.status(503).json({
-        status: 'unhealthy',
-        timestamp: new Date().toISOString(),
-        version: APP_VERSION,
-        database: 'disconnected',
-        error: IS_PRODUCTION ? 'Service unavailable' : err.message,
-      });
+    } catch (_) {
+      return res.status(503).json({ status: 'unhealthy' });
     }
 
-    let versionGate = null;
-    try {
-      const settings = await prisma.globalSettings.findUnique({
-        where: { id: 1 },
-        select: { minAppVersion: true, forceUpdateUrl: true, updateMessage: true },
-      });
-      if (settings) {
-        versionGate = {
-          minVersion: settings.minAppVersion,
-          updateUrl: settings.forceUpdateUrl,
-          message: settings.updateMessage,
-        };
-      }
-    } catch (_) { /* non-fatal */ }
-
-    return res.status(200).json({
-      status: 'healthy',
-      timestamp: new Date().toISOString(),
-      version: APP_VERSION,
-      database: 'connected',
-      versionGate,
-    });
+    const body = { status: 'healthy' };
+    if (process.env.LEGACY_HEALTH_VERSION_GATE === 'true') {
+      body.versionGate = await readVersionGate(prisma).catch(() => null);
+    }
+    return res.status(200).json(body);
   });
 
   // GET /api/admin/system-health/details — how the server runs inside. Each
