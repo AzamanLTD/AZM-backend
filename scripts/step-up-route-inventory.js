@@ -200,6 +200,7 @@ const REGISTRY = {
     'businessOSSpendingRoutes.js|DELETE|/finance/spending/:id': R(CLASS.NON_VALUE, "writes the opposite line for an expense written by hand; nothing is paid back"),
     'businessOSSpendingRoutes.js|POST|/finance/spending/:id/photo': R(CLASS.NON_VALUE, "keeps a private photo beside an expense"),
     'businessOSRoutes.js|DELETE|/retail/suppliers/:id': R(CLASS.NON_VALUE, NON_VALUE_REASON),
+    'businessOSRoutes.js|POST|/retail/serials/lookup': R(CLASS.NON_VALUE, 'shop inventory staff read an original receipt without changing stock, charging a customer or moving money'),
     'businessOSRoutes.js|POST|/retail/stock-transfers': R(CLASS.NON_VALUE, 'retail managers dispatch physical stock between two authorized branches without a charge'),
     'businessOSRoutes.js|POST|/retail/stock-transfers/:id/actions': R(CLASS.NON_VALUE, 'retail managers record goods received or physically returned without moving money'),
     'businessOSRoutes.js|POST|/retail/stock-counts': R(CLASS.NON_VALUE, NON_VALUE_REASON),
