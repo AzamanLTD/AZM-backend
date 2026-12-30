@@ -227,7 +227,7 @@ const REQUIRED_TIMES = new Set(['createdAt', 'updatedAt']);
  * it to one product (and to that product's lines); `type` to SALE (with the
  * orders that came back), RECEIPT or COUNT (with adjustments).
  */
-async function listStockMovements(prisma, { businessProfileId, productId, type, limit, cursor } = {}) {
+async function listStockMovements(prisma, { businessProfileId, productId, type, limit, cursor, allowSerials = false } = {}) {
     if (!businessProfileId) throw new Error('businessProfileId is required.');
     if (type !== undefined && !MOVEMENT_TYPES.includes(type)) throw badRequest(`type must be one of ${MOVEMENT_TYPES.join(', ')}.`);
     if (productId !== undefined && (typeof productId !== 'string' || !productId)) throw badRequest('productId must be one product id.');
@@ -272,6 +272,35 @@ async function listStockMovements(prisma, { businessProfileId, productId, type, 
         }
     }
     const facts = await factsFor(prisma, businessProfileId, page);
+    // Only read evidence for receipt lines visible on this page. Older
+    // deliveries never need the register, including before migration.
+    const traced = new Map();
+    for (const { source, row } of page) {
+        if (source.type !== 'RECEIPT') continue;
+        const visible = new Set(row.items.map(item => item.id));
+        for (const item of facts.records.get(row.id)?.metadata?.lines || []) {
+            const trace = item.receiptTrace;
+            if (!trace) continue;
+            delete trace.serialNumbers;
+            if (allowSerials && visible.has(item.itemId) && trace.serialCount > 0) traced.set(item.itemId, trace);
+            else delete trace.serialCount;
+        }
+    }
+    if (traced.size) {
+        const labels = await prisma.$queryRaw`
+            SELECT "purchaseOrderItemId", "serialNumber", position
+            FROM "ShopUnitReceipt" WHERE "businessProfileId" = ${businessProfileId}
+            AND "purchaseOrderItemId" IN (${Prisma.join([...traced.keys()])})
+            ORDER BY "purchaseOrderItemId", position`;
+        for (const label of labels) {
+            const trace = traced.get(label.purchaseOrderItemId);
+            if (trace) (trace.serialNumbers ??= []).push(label.serialNumber);
+        }
+        for (const trace of traced.values()) {
+            if (trace.serialNumbers?.length !== trace.serialCount) delete trace.serialNumbers;
+            delete trace.serialCount;
+        }
+    }
     const hasMore = nextOffset > 0 || merged.length > page.length;
     return {
         movements: page.map(({ source, row, at, offset }) => source.shape(row, at, facts, offset)),

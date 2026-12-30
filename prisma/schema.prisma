@@ -3334,6 +3334,7 @@ model BusinessProfile {
   teamMessages               BusinessTeamMessage[]
   suppliers                  Supplier[]
   purchaseOrders             PurchaseOrder[]
+  unitReceipts               ShopUnitReceipt[]
   stockCounts                StockCount[]
   payoutRequests             BusinessPayoutRequest[]
   shifts                     Shift[]
@@ -4084,6 +4085,26 @@ model PurchaseOrder {
   @@index([businessProfileId])
   @@index([supplierId])
   @@index([status])
+}
+
+// Immutable receiving evidence. A later sale, transfer or product rename
+// must not change where a unit was originally received.
+model ShopUnitReceipt {
+  businessProfileId   String
+  serialKey           String          @db.VarChar(64)
+  serialNumber        String          @db.VarChar(64)
+  purchaseOrderItemId String
+  position            Int
+  poNumber            String          @db.VarChar(50)
+  productId           String
+  productName         String          @db.VarChar(200)
+  locationId          String
+  locationName        String
+  receivedAt          DateTime
+  businessProfile     BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
+
+  @@id([businessProfileId, serialKey])
+  @@unique([purchaseOrderItemId, position])
 }
 
 model PurchaseOrderItem {

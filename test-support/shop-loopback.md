@@ -56,9 +56,15 @@ The cashier holds the default rights of the role; the stock keeper is also given
 
 The fixture replaces sign-in: it signs a short-lived local token for the test user named in `x-lab-user`. It opens the cash till switch and adds one tax of 2.5 percent directly in the database. It serves only the routes in this round trip, without the server's rate limits, refuses connections outside this machine and refuses to load installers.
 
+## Trace a received unit across clients
+
+Run the same handoff script with `-Cases serials` to start a fresh shop fixture with two outlets belonging to different businesses. This case also runs in the default sequence. It needs matching portal and Flutter checkouts. The first shop receives two numbered units through the portal serializer. The test checks the response against the entered serials. The same worker then queries the original receipt through the Flutter stock overview. Both clients switch to a different shop and must see no matching receipt. The original shop fixture and this case use the same ports in sequence.
+
+When running the clients separately, start the shop server with `SHOP_SERIALS=1` in addition to `SHOP_LAB=1`. Use portal step `serial-receive` followed by mobile step `serial-lookup` before stopping the server. The interaction covers the mobile lookup screen and the purchase order request on the web. It does not track subsequent movement, sale or return.
+
 ## What it cannot prove
 
-It uses one database connection, so it cannot prove that two tills selling the last item at the same moment are kept apart. Customer app orders, reserved units above zero, Mobile Money, branches, variants, offline sales, screens, live updates and real sign-in are not covered.
+It uses one database connection, so it cannot prove that two tills selling the last item at the same moment are kept apart. Customer app orders, reserved units above zero, Mobile Money, transfers between branches, variants, offline sales, full till screens, live updates and real sign-in are not covered.
 # Automated handoffs
 
 With the socket adapter below available through NODE_PATH, run from the backend in a fresh PowerShell process. Pass the paths to the two client repositories. The runner starts and stops each fixture in turn, waits for its own readiness signal and runs one Flutter process at a time.

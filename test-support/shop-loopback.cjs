@@ -114,11 +114,21 @@ const sql = (...parts) => fs.readFileSync(path.join(root, 'prisma', ...parts), '
         ['switch-first', '2026-01-05', 8],
         ['switch-second', '2026-06-01', 20],
     ];
+    // Enable only for the serial rehearsal so existing handoffs retain
+    // their branchless catalogues, including on older clients.
+    const serials = process.env.SHOP_SERIALS === '1';
     for (const [businessProfileId, hired, stockQty] of switching) {
+        const locationId = businessProfileId + '-branch';
+        if (serials) {
+            await db.businessLocation.create({
+                data: { id: locationId, businessProfileId, label: 'Outlet ' + businessProfileId, address: 'Local lab' },
+            });
+        }
         await hire(5, 'STAFF', ['retail.view', 'retail.manage'], { businessProfileId, hireDate: new Date(hired) });
         await db.businessProduct.create({
             data: {
                 id: businessProfileId + '-soap',
+                ...(serials ? { locationId } : {}),
                 businessProfileId,
                 name: 'Black soap 100g',
                 slug: businessProfileId + '-soap',
@@ -146,14 +156,16 @@ const sql = (...parts) => fs.readFileSync(path.join(root, 'prisma', ...parts), '
         next();
     });
     // Only what the round trip uses, in the order the server mounts it.
-    const only = (pattern) => (r, s, next) => (pattern.test(r.path) ? next() : s.sendStatus(404));
+    const only = (pattern, extra) => (r, s, next) => (pattern.test(r.path) || extra?.(r) ? next() : s.sendStatus(404));
     const products = '/api/business';
     app.use(products, only(/^\/(products(\/[^/]+)?|BIZ-SHOP-LAB\/products)$/), req('./routes/businessRoutes'));
     const base = '/api/business-os';
+    const serialLookup = r => serials && r.method === 'POST' && r.path === '/retail/serials/lookup';
     app.use(
         base,
         only(
             /^\/(employees\/(me|my-workplaces)|pos\/(products|settlement|order)|retail\/(suppliers|purchase-orders(\/[^/]+)?|stock-counts(\/[^/]+\/(reconcile|items\/[^/]+))?|stock-movements|stock-overview|reserved-stock|low-stock|products\/(lookup|[^/]+\/barcode)))$/,
+            serialLookup,
         ),
     );
     app.use(base, req('./routes/businessOSPosRoutes'));

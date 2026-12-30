@@ -120,7 +120,8 @@ function guardOf(method, path, segment, args) {
     }
     // Store-wide stock must use the assigned business grant. Neither
     // a generic permission nor a neighboring guard proves its scope.
-    const stockRead = method === 'get' && ['/retail/stock-overview', '/retail/stock-movements', '/retail/purchase-orders', '/retail/stock-counts'].includes(path);
+    const stockRead = (method === 'post' && path === '/retail/serials/lookup') ||
+        method === 'get' && ['/retail/stock-overview', '/retail/stock-movements', '/retail/purchase-orders', '/retail/stock-counts'].includes(path);
     if ((method === 'post' && ['/retail/purchase-orders', '/retail/stock-counts', '/retail/stock-counts/:id/reconcile'].includes(path)) ||
         (method === 'patch' && path === '/retail/stock-counts/:id/items/:itemId') ||
         (method === 'patch' && path === '/retail/purchase-orders/:id')) {
@@ -284,6 +285,7 @@ describe('r26/P1 — route-coverage inventory (businessOSRoutes.js)', () => {
 
     test.each([
         ['get', '/retail/stock-movements', 'retail.view'],
+        ['post', '/retail/serials/lookup', 'retail.view'],
         ['get', '/retail/stock-counts', 'retail.view'],
         ['post', '/retail/stock-counts', 'retail.manage'],
         ['patch', '/retail/stock-counts/:id/items/:itemId', 'retail.manage'],
