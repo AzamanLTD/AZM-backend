@@ -157,8 +157,8 @@ class TeamChatService {
         return { me, other };
     }
 
-    // Everyone the caller may reach, and whether the caller may write now.
-    async _roster(businessProfileId, userId) {
+    // Shared access rules for the team list, conversations and the badge.
+    async _reachable(businessProfileId, userId) {
         const { business, me } = await this._caller(businessProfileId, userId);
         const rows = await this.prisma.businessEmployee.findMany({
             where: { businessProfileId, status: 'ACTIVE', userId: { notIn: [userId, business.userId] } },
@@ -167,6 +167,28 @@ class TeamChatService {
         const now = this.now();
         const people = [ownerPerson(business), ...rows.map((r) => employeePerson(r, now))]
             .filter((p) => isLive(p) && canReach(me, p));
+        return { me, people };
+    }
+
+    // The badge needs one count, without reading the last message times,
+    // building colleague cards or retrieving the shifts of every colleague.
+    async _unreadAt(businessProfileId, userId) {
+        const { me, people } = await this._reachable(businessProfileId, userId);
+        const ids = people.map((p) => p.userId);
+        const [duty, unreadCount] = await Promise.all([
+            me.id === OWNER_ID ? null : this.prisma.shift.findMany({
+                where: { businessProfileId, userId, ...OPEN_SHIFT },
+                select: { userId: true }, take: 1,
+            }),
+            ids.length ? this.prisma.businessTeamMessage.count({
+                where: { businessProfileId, recipientId: userId, senderId: { in: ids }, readAt: null },
+            }) : 0,
+        ]);
+        return { canChat: me.id === OWNER_ID || duty.length > 0, unreadCount };
+    }
+
+    async _roster(businessProfileId, userId) {
+        const { me, people } = await this._reachable(businessProfileId, userId);
         const ids = people.map((p) => p.userId);
         const [shifts, sent, received, waiting] = await Promise.all([
             this.prisma.shift.findMany({
@@ -226,7 +248,7 @@ class TeamChatService {
     }
 
     // Every business the caller owns or is clocked in at, with the people they may reach there.
-    async _openPlaces(userId) {
+    async _openPlaces(userId, load = this._roster) {
         const [owned, jobs, shifts] = await Promise.all([
             this.prisma.businessProfile.findMany({ where: { userId }, select: { id: true, businessName: true } }),
             this.prisma.businessEmployee.findMany({
@@ -241,8 +263,8 @@ class TeamChatService {
 
         const open = await Promise.all([...places.values()].map(async (business) => {
             try {
-                const { canChat, entries } = await this._roster(business.id, userId);
-                return canChat ? { business, entries } : null; // null: clocked out since
+                const result = await load.call(this, business.id, userId);
+                return result.canChat ? { business, ...result } : null; // null: clocked out since
             } catch (err) {
                 if (err instanceof TeamChatError) return null; // the job ended since it was listed
                 throw err;
@@ -253,9 +275,8 @@ class TeamChatService {
 
     // How many messages wait for the caller: numbers only, nobody's name or words.
     async unreadCounts({ userId }) {
-        const businesses = (await this._openPlaces(userId)).map(({ business, entries }) => ({
-            businessId: business.id,
-            unreadCount: entries.reduce((sum, e) => sum + e.view.unreadCount, 0),
+        const businesses = (await this._openPlaces(userId, this._unreadAt)).map(({ business, unreadCount }) => ({
+            businessId: business.id, unreadCount,
         }));
         const canChat = businesses.length > 0;
         return { canChat, unreadCount: canChat ? businesses.reduce((sum, b) => sum + b.unreadCount, 0) : null, businesses };

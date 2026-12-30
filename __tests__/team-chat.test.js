@@ -400,6 +400,29 @@ describe('unread counts and saying a message was read', () => {
         await send(ESI, 'emp-ama', { text: 'third secret', requestId: 'e1' });
     });
 
+    test('the badge counts without building a roster or reading message history', async () => {
+        const result = await unread(AMA);
+        expect(result.status).toBe(200);
+        expect(result.body.unreadCount).toBe(3);
+        expect(prisma.businessTeamMessage.groupBy).not.toHaveBeenCalled();
+        expect(prisma.businessTeamMessage.findMany).not.toHaveBeenCalled();
+        expect(prisma.businessTeamMessage.count).toHaveBeenCalledWith({
+            where: expect.objectContaining({ businessProfileId: 'biz-a', recipientId: AMA, readAt: null }),
+        });
+        employee('emp-kofi').status = 'TERMINATED';
+        expect((await unread(AMA)).body.unreadCount).toBe(1);
+    });
+
+    test('clocking out while the badge loads suppresses that workplace', async () => {
+        const load = prisma.shift.findMany.getMockImplementation();
+        prisma.shift.findMany.mockImplementationOnce(async args => {
+            const initial = await load(args);
+            clockOut(AMA);
+            return initial;
+        });
+        expect((await unread(AMA)).body).toMatchObject({ canChat: false, unreadCount: null, businesses: [] });
+    });
+
     test('only messages to the caller count, and reading or answering marks nothing', async () => {
         await read(AMA, 'emp-kofi');
         await inbox(AMA);

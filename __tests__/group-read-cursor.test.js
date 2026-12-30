@@ -75,14 +75,16 @@ function store() {
                 hit.forEach((c) => Object.assign(c, data));
                 return { count: hit.length };
             }),
-            findUnique: jest.fn(async ({ where }) => cursors.find((c) => matches(c, where.groupId_userId)) || null),
-            create: jest.fn(async ({ data }) => {
-                known(data);
-                if (cursors.some((c) => c.groupId === data.groupId && c.userId === data.userId)) {
+            createMany: jest.fn(async ({ data, skipDuplicates }) => {
+                if (data.length !== 1) throw new Error('Expected one read mark');
+                const [mark] = data;
+                known(mark);
+                if (cursors.some((c) => c.groupId === mark.groupId && c.userId === mark.userId)) {
+                    if (skipDuplicates) return { count: 0 };
                     throw Object.assign(new Error('Unique constraint failed'), { code: 'P2002' });
                 }
-                cursors.push({ ...data });
-                return data;
+                cursors.push({ ...mark });
+                return { count: 1 };
             }),
             findMany: jest.fn(async ({ where, select }) => {
                 known(Object.fromEntries(Object.entries(select).filter(([k]) => k !== 'user')));
@@ -184,9 +186,9 @@ describe('the position', () => {
 
     test.each([['m1', 'm2', 2], ['m2', 'm1', 4]])('a first mark (%s) that loses the race to %s still ends at the newer one', async (mine, theirs, told) => {
         const w = connect(AMA);
-        const { create } = w.prisma.groupReadCursor;
-        const real = create.getMockImplementation();
-        create.mockImplementationOnce(async (args) => {
+        const { createMany } = w.prisma.groupReadCursor;
+        const real = createMany.getMockImplementation();
+        createMany.mockImplementationOnce(async (args) => {
             await mark(w, theirs); // the other device commits first
             return real(args);
         });
@@ -195,6 +197,31 @@ describe('the position', () => {
         expect(w.cursors[0].lastReadMsgId).toBe('m2');
         // Only a mark that moved the position is announced (two events each).
         expect(w.emitted).toHaveLength(told);
+    });
+
+    test('an older device can insert just after the newer update misses', async () => {
+        const w = connect(AMA);
+        const { updateMany } = w.prisma.groupReadCursor;
+        const real = updateMany.getMockImplementation();
+        updateMany.mockImplementationOnce(async (args) => {
+            const missed = await real(args);
+            await mark(w, 'm1');
+            return missed;
+        });
+        await mark(w, 'm2');
+        expect(w.cursors).toHaveLength(1);
+        expect(w.cursors[0].lastReadMsgId).toBe('m2');
+        expect(w.emitted.filter((e) => e.event === 'group_messages_read')
+            .map((e) => e.payload.upToMessageId)).toEqual(['m1', 'm2']);
+    });
+
+    test('the two socket protocols can race to mark the same message once', async () => {
+        const w = connect(AMA);
+        await Promise.all(WAYS.map(([event, body]) => w.fire(event, body('g', 'm2'))));
+        expect(w.cursors).toHaveLength(1);
+        expect(w.cursors[0].lastReadMsgId).toBe('m2');
+        expect(w.emitted.map((e) => e.event)).toEqual(['group_messages_read', 'group_read_cursor_updated']);
+        expect(logger.error).not.toHaveBeenCalled();
     });
 
     test('is not reset when a member leaves and is added again', async () => {

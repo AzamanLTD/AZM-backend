@@ -31,7 +31,7 @@ class GroupChatSocketService {
       try {
         const { groupId } = data || {};
         const userId = authedId;
-        if (!groupId || !userId) return;
+        if (typeof groupId !== 'string' || !groupId || !userId) return;
         const joined = await joinGroupRoom(socket, groupId, async () => Boolean(
           await this.prisma.groupMember.findFirst({
             where: { groupId, userId: parseInt(userId), removedAt: null }
@@ -50,7 +50,7 @@ class GroupChatSocketService {
     socket.on('leave_group', (data) => {
       const { groupId } = data || {};
       const userId = authedId;
-      if (!groupId) return;
+      if (typeof groupId !== 'string' || !groupId) return;
       // Only someone who was in the group's room announces leaving it.
       if (!socket.rooms || !socket.rooms.has(`group_${groupId}`)) return;
       socket.leave(`group_${groupId}`);

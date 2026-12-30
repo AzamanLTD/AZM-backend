@@ -270,6 +270,18 @@ describe('b. live posts after leaving a group', () => {
         expect(io.sockets.adapter.rooms.get(`user_${LEAVER}`).has(c.id)).toBe(true);
     });
 
+    test.each([['an object', { groupId: GROUP }], ['a bare id', GROUP]])(
+        'a join sent as %s checks membership only before and after the join',
+        async (_name, payload) => {
+            mockHoldMemberRead = jest.fn();
+            const c = await joined(MEMBER, payload);
+            expect(await until(() => mockHoldMemberRead.mock.calls.length >= 2)).toBe(true);
+            expect(mockHoldMemberRead).toHaveBeenCalledTimes(2);
+            await c.emit('leave_group', payload);
+            expect(await until(() => !inRoom(c.id))).toBe(true);
+        },
+    );
+
     // The app sends an object; older clients send the bare id, which a second
     // listener in connectionHandler.js answers.
     test.each([['an object', { groupId: GROUP }], ['a bare id', GROUP]])(

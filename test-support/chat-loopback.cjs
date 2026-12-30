@@ -360,8 +360,19 @@ async function round(db, n) {
     r = await api(AMA, 'POST', '/api/chat/upload/image', file(picture, 'image/png', 'a.png'));
     const photo = r.data;
     check('a picture uploads', r.status === 200 && photo.size === picture.length, r);
-    const back = Buffer.from(await (await fetch(photo.url)).arrayBuffer());
-    check('the picture comes back byte for byte', back.equals(picture), { bytes: back.length });
+    if (new URL(photo.url).origin !== process.env.SERVER_BASE_URL) throw new Error('Expected a local picture');
+    const response = await fetch(photo.url, { redirect: 'error' });
+    const back = Buffer.from(await response.arrayBuffer());
+    const expected = await req('./services/uploadCleaner').cleanPicture(picture);
+    check('the cleaned picture comes back byte for byte',
+        response.status === 200 && response.headers.get('content-type') === 'image/png' &&
+        back.equals(expected.buffer), { bytes: back.length });
+    const pixels = data => req('sharp')(data).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    const original = await pixels(picture);
+    const delivered = await pixels(back);
+    check('the received picture keeps every pixel of the test image',
+        original.info.width === delivered.info.width && original.info.height === delivered.info.height &&
+        original.data.equals(delivered.data));
     r = await api(AMA, 'POST', chat, { messageType: 'IMAGE', content: 'no file' });
     check('a picture message needs its file', r.status === 400, r);
     r = await api(AMA, 'POST', chat, {
@@ -507,7 +518,7 @@ async function round(db, n) {
             [400, 403, 404].includes(r.status) && !r.data.messages && !r.data.group, r);
     }
     r = await api(STRANGER, 'POST', wall, { content: 'let me in' });
-    check('a stranger cannot post to the group', r.status === 400, r);
+    check('a stranger cannot post to the group', r.status === 403 && r.data.code === 'NOT_A_MEMBER' && r.data.success === false, r);
     // The first event is the one the app sends.
     live[ESI].emit('mark_messages_read', { context: 'group', contextId: g, upToMessageId: all.id });
     live[ESI].emit('group_mark_read', { groupId: g, lastMessageId: all.id });
@@ -556,13 +567,13 @@ async function round(db, n) {
     check('an admin of another group cannot delete a post here',
         (await db.groupMessage.findUnique({ where: { id: all.id } })).deletedAt === null);
     r = await api(KOJO, 'DELETE', `/api/group-chats/${g}/members/${ESI}`, {});
-    check('an ordinary member cannot remove anyone', r.status === 400, r);
+    check('an ordinary member cannot remove anyone', r.status === 403 && r.data.code === 'ADMIN_ONLY' && r.data.success === false, r);
     r = await api(AMA, 'DELETE', `/api/group-chats/${g}/members/${ESI}`, {});
     check('the admin removes a member', r.status === 200, r);
     r = await api(ESI, 'GET', wall);
-    check('the removed member cannot read the group', r.status === 400 && !r.data.messages, r);
+    check('the removed member cannot read the group', r.status === 403 && r.data.code === 'NOT_A_MEMBER' && r.data.success === false && !r.data.messages, r);
     r = await api(ESI, 'POST', wall, { content: 'still here' });
-    check('the removed member cannot post', r.status === 400, r);
+    check('the removed member cannot post', r.status === 403 && r.data.code === 'NOT_A_MEMBER' && r.data.success === false, r);
     r = await api(AMA, 'POST', wall, { content: `after ${mark}` });
     const after = r.data.message.id;
     check('the group goes on without them', await live[KOJO].wait('new_group_message', (d) => d.id === after));

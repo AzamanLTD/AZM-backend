@@ -235,6 +235,59 @@ run('parcels (PostgreSQL)', () => {
         expect(mine.steps.at(-1)).toEqual({ step: 'TRANSFER', text: expect.any(String), at: expect.any(String) });
     });
 
+    test.each(['first transfer', 'lost receipt'])(
+        'a desk role withdrawn while locking a connection stops the %s',
+        async scenario => {
+            const { transfer, next, parcel, receiver } = await connection();
+            const staff = await w.staff(biz, ['transit.cargo.manage']);
+            const replay = scenario === 'lost receipt';
+            if (replay) {
+                const first = await transfer({}, staff);
+                expect(first.status).toBe(200);
+                expect(first.body.changed).toBe(true);
+                expect(w.toldTo(receiver)).toHaveLength(1);
+            }
+            const before = await w.db.cargoParcel.findUnique({ where: { id: parcel.id } });
+            expect(before.transitTripId).toBe(replay ? next.id : trip.id);
+            const { PrismaClient } = require('@prisma/client');
+            const second = new PrismaClient();
+            const overlay = (source, methods) => new Proxy({}, {
+                get: (_, key) => Object.hasOwn(methods, key) ? methods[key] : source[key],
+            });
+            let revoked = false;
+            try {
+                // The HTTP permission check has passed. Commit the change on
+                // another connection as the desk receives the waybill lock.
+                w.app.set('prisma', overlay(w.db, {
+                    $transaction: (work, options) => w.db.$transaction(tx => work(overlay(tx, {
+                        $queryRawUnsafe: async (sql, ...args) => {
+                            const rows = await tx.$queryRawUnsafe(sql, ...args);
+                            if (!revoked && sql.includes('FROM "CargoParcel"')) {
+                                await second.businessEmployee.update({
+                                    where: { id: staff.employee.id },
+                                    data: replay ? { status: 'SUSPENDED' } : { permissions: ['transit.cargo.view'] },
+                                });
+                                revoked = true;
+                            }
+                            return rows;
+                        },
+                    })), options),
+                }));
+                const result = await transfer({}, staff);
+                expect(revoked).toBe(true);
+                expect(await code(result)).toEqual([403, 'CARGO_ACCESS_CHANGED']);
+                expect(result.body).not.toHaveProperty('parcel');
+                expect(result.body).not.toHaveProperty('changed');
+            } finally {
+                w.app.set('prisma', w.db);
+                await second.$disconnect();
+            }
+            expect(await w.db.cargoParcel.findUnique({ where: { id: parcel.id } })).toEqual(before);
+            expect(await w.db.cargoParcelEvent.count({ where: { parcelId: parcel.id, step: 'TRANSFER' } })).toBe(replay ? 1 : 0);
+            expect(w.toldTo(receiver)).toHaveLength(replay ? 1 : 0);
+        },
+    );
+
     test('the station desk needs the exact arrival and onward departure, never a stale or foreign one', async () => {
         const { transfer, next, parcel } = await connection();
         const readOnly = await w.staff(biz, ['transit.cargo.view']);

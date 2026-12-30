@@ -3,7 +3,7 @@
 param(
     [Parameter(Mandatory)][string]$Portal,
     [Parameter(Mandatory)][string]$App,
-    [ValidateSet('floor','shop','stay','mobility','menu')][string[]]$Cases = @('floor','shop','stay','mobility'),
+    [ValidateSet('floor','shop','stay','mobility','menu','inspection','overnight')][string[]]$Cases = @('floor','shop','stay','inspection','mobility','overnight','menu'),
     [ValidateRange(1,20)][int]$Rounds = 1,
     [switch]$Trace
 )
@@ -20,11 +20,17 @@ $plans = @{
     menu = @{ port = 53128; steps = 'portal.soldout','app.soldout','portal.restore','app.restore' }
     shop = @{ port = 53119; steps = 'portal.stock','app.sell','portal.count','app.correct','portal.deliver','app.restocked','portal.switch' }
     stay = @{ port = 53118; steps = 'portal.assign','app.finish','portal.fail','app.rework','portal.pass','app.closed','portal.switch' }
+    inspection = @{ fixture = 'stay'; port = 53118; steps = 'portal.assign','app.finish','portal.fail','app.rework','app.inspect','app.closed' }
+    overnight = @{ fixture = 'mobility'; port = 53120; steps = 'app.overnight' }
     mobility = @{ port = 53120; steps = 'portal.publish','app.published','portal.finish','app.finished' }
 }
 for ($round = 1; $round -le $Rounds; $round++) {
-    foreach ($case in $Cases) {
-        $plan = $plans[$case]
+    foreach ($scenario in $Cases) {
+        $plan = $plans[$scenario]
+        $case = if ($plan.fixture) { $plan.fixture } else { $scenario }
+        if ($case -eq 'mobility') {
+            $env:MOBILITY_OVERNIGHT = if ($scenario -eq 'overnight') { '1' } else { '0' }
+        }
         $key = $case.ToUpperInvariant()
         $env:VITE_API_URL = "http://127.0.0.1:$($plan.port)"
         [Environment]::SetEnvironmentVariable("${key}_LAB", '1', 'Process')
@@ -44,7 +50,7 @@ for ($round = 1; $round -le $Rounds; $round++) {
             foreach ($item in $plan.steps) {
                 if ($server.HasExited) { throw "Fixture exited during $case" }
                 $client, $step = $item.Split('.')
-                Write-Host "Round $round - $case - $client - $step"
+                Write-Host "Round $round - $scenario - $client - $step"
                 [Environment]::SetEnvironmentVariable("${key}_STEP", $step, 'Process')
                 if ($client -eq 'portal') {
                     if ($case -eq 'floor') {
@@ -72,6 +78,7 @@ for ($round = 1; $round -le $Rounds; $round++) {
                 }
             }
         } finally {
+            if ($case -eq 'mobility') { Remove-Item Env:MOBILITY_OVERNIGHT -ErrorAction SilentlyContinue }
             if ($case -eq 'floor') { Remove-Item Env:FLOOR_RETURN -ErrorAction SilentlyContinue }
             if (!$server.HasExited) { $server.Kill(); $server.WaitForExit() }
             [Environment]::SetEnvironmentVariable("${key}_LAB", $null, 'Process')

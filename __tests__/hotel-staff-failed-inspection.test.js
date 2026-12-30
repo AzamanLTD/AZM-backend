@@ -85,6 +85,31 @@ const roomsOf = (h, userId) => staff.myRooms(h.prisma, { userId, businessProfile
 const EFUAS = { employeeId: 'emp-efua', userId: EFUA };
 const cleaned = (o = {}) => ({ id: 'back', status: 'COMPLETED', completedAt: new Date(), ...EFUAS, ...o });
 
+test('a busy hotel keeps every inspection reachable and limits only inspected history', async () => {
+    const completedAt = new Date('2026-12-01T13:00:00Z');
+    const earlier = new Date('2026-12-01T12:00:00Z');
+    const ids = Array.from({ length: 25 }, (_, i) => String(10 + i));
+    const h = hotel([
+        cleaned({ id: 'old', completedAt: earlier }),
+        cleaned({ id: 'private', businessProfileId: 'another-hotel', completedAt }),
+        ...ids.slice().reverse().flatMap(id => [
+            cleaned({ id, completedAt }),
+            cleaned({ id: 'done-' + id, status: 'INSPECTED', inspectedAt: completedAt }),
+        ]),
+        cleaned({ id: 'done-first', status: 'INSPECTED', inspectedAt: earlier }),
+    ]);
+    const board = await h.ops.getHousekeepingBoard(BIZ);
+    expect(board.completed.map(t => t.id)).toEqual([...ids, 'old']);
+    expect(board.inspected.map(t => t.id)).toEqual(ids.slice(0, 20).map(id => 'done-' + id));
+
+    await h.ops.inspectCompletedTask('old', {
+        passed: false, notes: REASON, expectedCompletedAt: earlier.toISOString(),
+    }, BIZ);
+    const after = await h.ops.getHousekeepingBoard(BIZ);
+    expect(after.completed.map(t => t.id)).toEqual(ids);
+    expect(after.inProgress).toMatchObject([{ id: 'old', inspectionNote: REASON }]);
+});
+
 describe('a clean that failed its inspection', () => {
     test('unassigned work is claimable once and the inspection note is private until claimed', async () => {
         const h = hotel([cleaned({ employeeId: null, userId: null })]);

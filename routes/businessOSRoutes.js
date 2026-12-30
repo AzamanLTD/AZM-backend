@@ -226,8 +226,11 @@ router.get('/employees/work/brief', wrap(async (req, res) => {
 
 router.get('/employees/my-workplaces', wrap(async (req, res) => {
     if (!req.user?.id) return res.status(401).json({ success: false, message: 'Authentication required.' });
-    const workplaces = await listWorkplaces(getPrisma(req), req.user.id);
-    const past = await listPastWorkplaces(getPrisma(req), req.user.id);
+    const prisma = getPrisma(req);
+    const [workplaces, past] = await Promise.all([
+        listWorkplaces(prisma, req.user.id),
+        listPastWorkplaces(prisma, req.user.id),
+    ]);
     res.set('Cache-Control', 'private, no-store');
     res.json({ success: true, workplaces, past });
 }));
