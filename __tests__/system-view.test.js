@@ -51,7 +51,7 @@ function fakePrisma({ counts = {}, broken = [] } = {}) {
         // The array form: each read runs inside the one short transaction.
         $transaction: async (reads) => reads.map((run) => run()),
     };
-    for (const name of ['businessOrder', 'reservation', 'transitBooking', 'directMessage', 'webhookDelivery', 'withdrawal', 'trade', 'escrowDispute', 'businessProfile', 'vendorApplication', 'adminWarRoomAlert', 'accountDeletionRequest']) prisma[name] = model(name);
+    for (const name of ['businessOrder', 'reservation', 'transitBooking', 'directMessage', 'webhookDelivery', 'withdrawal', 'trade', 'escrowDispute', 'supportConversation', 'businessProfile', 'vendorApplication', 'adminWarRoomAlert', 'accountDeletionRequest']) prisma[name] = model(name);
     return prisma;
 }
 
@@ -179,6 +179,58 @@ describe('GET /system-health/attention', () => {
         const finance = byKey(await get(serve(prisma), '/attention', 1));
         expect(finance.withdrawals).toMatchObject({ allowed: true, count: 1 });
         expect(finance.tradeDisputes).toMatchObject({ allowed: false, count: null });
+    });
+
+    test('uses fewer bounded transactions and reuses only permitted counts across callers', async () => {
+        const db = fakePrisma({ counts: { trade: 3, user: 2, businessProfile: 5, accountDeletionRequest: 1 } });
+        const app = serve(db);
+        const run = jest.spyOn(db, '$transaction');
+        const first = byKey(await get(app, '/attention', 4));
+        expect(first.identity.count).toBe(2);
+        expect(first.businesses.count).toBe(5);
+        expect(first.deletions).toMatchObject({ count: 1, oldestAt: OLDEST.toISOString() });
+        expect(first.tradeDisputes.count).toBe(3);
+        const sizes = run.mock.calls.map(([reads]) => reads.length - 1);
+        expect(sizes.filter(n => n > 1)).toEqual([2, 3]);
+        const readsBefore = run.mock.calls.length;
+        const next = byKey(await get(app, '/attention', 1));
+        expect(next.tradeDisputes).toMatchObject({ allowed: false, count: null });
+        expect(run.mock.calls).toHaveLength(readsBefore);
+    });
+
+    test('does not query inaccessible batch members and isolates a missing user queue', async () => {
+        const db = fakePrisma({ counts: { businessProfile: 4 }, broken: ['user'] });
+        const app = serve(db);
+        await get(app, '/attention', 1);
+        expect(db.calls.filter(row => ['user', 'businessProfile', 'accountDeletionRequest'].includes(row.name))).toEqual([]);
+        const result = byKey(await get(app, '/attention', 4));
+        expect(result.identity).toMatchObject({ count: null, reason: 'This queue could not be counted.' });
+        expect(result.businesses.count).toBe(4);
+        expect(result.deletions.count).toBe(0);
+    });
+
+    test('skips the operator breakdown and does not turn a missing result into a zero', async () => {
+        const db = fakePrisma();
+        const read = jest.spyOn(db, '$queryRawUnsafe');
+        read.mockResolvedValueOnce([]);
+        const result = byKey(await get(serve(db), '/attention', 4));
+        expect(result.reconciliation.count).toBeNull();
+        expect(read.mock.calls.some(([sql]) => /GROUP BY|QUARANTINE/.test(sql))).toBe(false);
+    });
+
+    test('does not retry individual reads after a pool timeout', async () => {
+        const db = fakePrisma();
+        const run = db.$transaction;
+        db.$transaction = jest.fn(async reads => {
+            if (reads.length > 2) throw Object.assign(new Error('pool timeout'), { code: 'P2024' });
+            return run(reads);
+        });
+        const result = byKey(await get(serve(db), '/attention', 4));
+        expect(result.tradeDisputes.count).toBeNull();
+        expect(result.businesses.count).toBeNull();
+        expect(result.identity.count).toBeNull();
+        expect(result.support.count).toBe(0);
+        expect(db.calls.some(row => ['trade', 'escrowDispute', 'businessProfile', 'user'].includes(row.name))).toBe(false);
     });
 
     test('a queue that cannot be read is unknown and the rest still answer', async () => {

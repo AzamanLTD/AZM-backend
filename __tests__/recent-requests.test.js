@@ -135,3 +135,25 @@ test('versioned requests retain their area without counting health reads or expo
   expect(JSON.stringify(data)).not.toContain('secret');
   expect(data.summary.counts).toMatchObject({denied: 0, rate_limited: 1, server_error: 1});
 });
+
+test('includes only abnormal summary reads without sampling probes, IP reveals or admin addresses', async () => {
+  const poll = (suffix, code, duration) => emit(code, {
+    path: '/api/v1/admin/system-health/' + suffix, method: 'GET',
+  }, duration);
+  poll('attention', 200, 1499);
+  poll('overview', 200, 10);
+  poll('requests', 500, 2000);
+  poll('requests/secret/address', 503, 2000);
+  poll('overview', 503, 14);
+  poll('attention/', 200, 1500);
+  const { body: { data } } = await get('/list').expect(200);
+  expect(data.events.map(row => [row.area, row.signal])).toEqual([
+    ['Admin queues', 'slow'], ['System overview', 'server_error'],
+  ]);
+  expect(data.summary.counts).toMatchObject({ slow: 1, server_error: 1, ok: 0 });
+  for (const row of data.events) {
+    expect((await get('/address/' + row.id)).body.data.address).toBeNull();
+  }
+  expect(create).not.toHaveBeenCalled();
+  expect(JSON.stringify(data)).not.toMatch(/secret|192\.0\.2/);
+});

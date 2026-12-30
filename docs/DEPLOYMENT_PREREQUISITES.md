@@ -87,7 +87,9 @@ be checked for every protected operation.
 A super administrator can open Recent requests in System. This is a sample
 from the serving process, with room for 50 issues and 30 other requests for
 up to 15 minutes. It can change on restart or between replicas. It excludes
-probes and the System polling endpoints. No request content, raw path, query
+probes, the request viewer and routine System polling. Slow or failed
+overview and queue reads appear under System overview and Admin queues.
+Those two entries have no address. No request content, raw path, query
 string, credential, or client correlation header is part of this feed.
 The duration threshold for a slow response is 1.5 seconds. A rejected request
 or a slow response does not by itself identify a malicious client.

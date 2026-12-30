@@ -144,13 +144,35 @@ async function listStuckDeposits(prisma, query = {}) {
     return { limit, offset, items: (rows || []).map(stuckDepositDto) };
 }
 
-async function summary(prisma) {
+// The System indicator needs the two totals, not the full operator
+// breakdown. Both views use the same definitions and cutoff.
+async function readCounts(prisma) {
     const [exceptions] = await prisma.$queryRawUnsafe(
         `SELECT COUNT(*) FILTER (WHERE "status" = 'OPEN') AS open,
                 COUNT(*) AS total,
                 MIN("firstSeenAt") FILTER (WHERE "status" = 'OPEN') AS oldest_open
            FROM "ReconciliationException"`,
     );
+    const [stuck] = await prisma.$queryRawUnsafe(
+        `SELECT COUNT(*)::int AS count FROM "TransactionHistory"
+          WHERE "type" = 'DEPOSIT_FIAT' AND "status" = 'PENDING'
+            AND "createdAt" <= now() - interval '1 hour'`,
+    );
+    const oldestOpen = exceptions && exceptions.oldest_open ? new Date(exceptions.oldest_open) : null;
+    if (exceptions?.open == null || stuck?.count == null) {
+        throw new Error('Reconciliation totals unavailable');
+    }
+    return {
+        openExceptions: Number(exceptions.open),
+        totalExceptions: Number(exceptions.total),
+        stuckPendingDeposits: Number(stuck.count),
+        oldestOpenCaseAt: oldestOpen,
+    };
+}
+
+async function summary(prisma) {
+    const counts = await readCounts(prisma);
+    const oldestOpen = counts.oldestOpenCaseAt;
     const byReason = await prisma.$queryRawUnsafe(
         `SELECT "reason", COUNT(*)::int AS count
            FROM "ReconciliationException"
@@ -161,18 +183,9 @@ async function summary(prisma) {
     const [quarantine] = await prisma.$queryRawUnsafe(
         `SELECT COUNT(*)::int AS count FROM "ProviderObservationClaim" WHERE "purpose" = 'QUARANTINE'`,
     );
-    const [stuck] = await prisma.$queryRawUnsafe(
-        `SELECT COUNT(*)::int AS count FROM "TransactionHistory"
-          WHERE "type" = 'DEPOSIT_FIAT' AND "status" = 'PENDING'
-            AND "createdAt" <= now() - interval '1 hour'`,
-    );
-    const oldestOpen = exceptions && exceptions.oldest_open ? new Date(exceptions.oldest_open) : null;
     return {
-        openExceptions: Number(exceptions && exceptions.open ? exceptions.open : 0),
-        totalExceptions: Number(exceptions && exceptions.total ? exceptions.total : 0),
+        ...counts,
         quarantinedObservations: Number(quarantine && quarantine.count ? quarantine.count : 0),
-        stuckPendingDeposits: Number(stuck && stuck.count ? stuck.count : 0),
-        oldestOpenCaseAt: oldestOpen,
         oldestOpenCaseAgeHours: oldestOpen ? Math.round((Date.now() - oldestOpen.getTime()) / 3600000) : null,
         openByReason: (byReason || []).map((r) => ({ reason: r.reason, count: Number(r.count) })),
     };
@@ -190,5 +203,6 @@ module.exports = {
     listExceptions,
     listQuarantined,
     listStuckDeposits,
+    readCounts,
     summary,
 };
