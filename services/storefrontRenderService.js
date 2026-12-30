@@ -115,7 +115,7 @@ async function renderStorefront(prisma, businessProfileId) {
   const cached = await getCached(cacheKey);
   // Another server version can fill the shared cache with a welcome that
   // this version does not support. Apply the same public read rules on hits.
-  if (cached?.experience && Object.hasOwn(cached.experience, 'welcome')) {
+  if (cached?.experience && (Object.hasOwn(cached.experience, 'welcome') || Object.hasOwn(cached.experience, 'welcomePlacement'))) {
     return {
       ...cached,
       experience: experienceBlueprintService.normalizeExperienceBlueprint(cached.experience, cached.business?.category),

@@ -953,6 +953,65 @@ describe('optional storefront welcome', () => {
     const signature = { version: 1, template: 'signature', palette: 'brand', motion: 'settle' };
     const curtain = { version: 1, template: 'curtain', palette: 'logo', motion: 'reveal' };
 
+    test.each(Object.keys(EXPECTED_TEMPLATES))('%s preserves placement separately from the four-field welcome', async category => {
+        const { get, save, stored, state, publish, publicRead } = lab({ category });
+        const first = await save({ welcome: signature });
+        expect(first.body.data).not.toHaveProperty('welcomePlacement');
+        const left = await save({ welcomePlacement: 'left' });
+        expect(left.body.data.welcome).toEqual(signature);
+        expect(left.body.data.welcomePlacement).toBe('left');
+        await save({ welcome: curtain });
+        await save({ motion: { tempo: 'RELAXED' } });
+        expect(stored().welcome).toEqual(curtain);
+        expect(stored().welcomePlacement).toBe('left');
+        await publish();
+        expect(state.versions[0].layoutJson.experience.welcomePlacement).toBe('left');
+        expect((await publicRead()).body.data).toMatchObject({ welcome: curtain, welcomePlacement: 'left' });
+        expect((await get()).body.data.blueprint.welcomePlacement).toBe('left');
+
+        const center = await save({ welcomePlacement: 'center' });
+        expect(center.body.data.welcomePlacement).toBe('center');
+        expect((await publicRead()).body.data.welcomePlacement).toBe('left');
+        await publish();
+        await invalidateCache(BIZ);
+        expect((await publicRead()).body.data.welcomePlacement).toBe('center');
+    });
+
+    test('clearing the welcome removes placement and cannot leave a choice for a later welcome', async () => {
+        const { save, stored } = lab({ experience: { welcome: signature, welcomePlacement: 'left' } });
+        const cleared = await save({ welcome: null });
+        expect(cleared.body.data).not.toHaveProperty('welcome');
+        expect(cleared.body.data).not.toHaveProperty('welcomePlacement');
+        await save({ welcomePlacement: 'left' });
+        expect(stored()).not.toHaveProperty('welcomePlacement');
+        await save({ welcome: curtain });
+        expect(stored()).not.toHaveProperty('welcomePlacement');
+    });
+
+    test.each(['right', 'left ', 'CENTER', false, 1, ['left'], { position: 'left' }].map(value => [value]))(
+        'refuses invalid placement %j atomically and drops only the bad setting on read', async welcomePlacement => {
+            const before = { welcome: signature, welcomePlacement: 'left' };
+            const { save, state, stored } = lab({ experience: before });
+            const result = await save({ welcome: curtain, welcomePlacement });
+            expect([result.status, result.body.code]).toEqual([400, 'INVALID_WELCOME']);
+            expect(state.writes).toBe(0);
+            expect(stored()).toEqual(before);
+            const read = normalizeExperienceBlueprint({ welcome: signature, welcomePlacement }, 'RETAIL');
+            expect(read.welcome).toEqual(signature);
+            expect(read).not.toHaveProperty('welcomePlacement');
+        },
+    );
+
+    test('cached orphan placement cannot activate a header', async () => {
+        const { prisma, publish, publicRead } = lab();
+        await publish();
+        const cached = await renderStorefront(prisma, BIZ);
+        cached.experience.welcomePlacement = 'left';
+        const data = (await publicRead()).body.data;
+        expect(data).not.toHaveProperty('welcome');
+        expect(data).not.toHaveProperty('welcomePlacement');
+    });
+
     test.each(Object.keys(EXPECTED_TEMPLATES))('%s can use every welcome on the default storefront', async category => {
         const { get, save, stored, state, publicRead, prisma } = lab({ category });
         const initial = (await get()).body.data;
@@ -1007,6 +1066,7 @@ describe('optional storefront welcome', () => {
         ['a version string', { ...signature, version: '1' }],
         ['a future version', { ...signature, version: 2 }],
         ['a custom template', { ...signature, template: 'custom' }],
+        ['placement inside the legacy welcome', { ...signature, placement: 'left' }],
         ['a custom palette', { ...signature, palette: '#010203' }],
         ['an animation file', { ...signature, motion: 'https://example.invalid/animation.json' }],
         ['a script', { ...signature, script: 'run()' }],

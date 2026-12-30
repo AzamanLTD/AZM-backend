@@ -106,6 +106,9 @@ const WELCOME_OPTIONS = Object.freeze({
   palette: Object.freeze(['brand', 'logo']),
   motion: Object.freeze(['settle', 'reveal']),
 });
+// Older clients require exactly four fields in welcome. A sibling keeps that
+// contract intact. With no saved placement the header uses the centre.
+const WELCOME_PLACEMENTS = Object.freeze(['center', 'left']);
 // How the chosen template is drawn: `styling`, stored beside `presentation` and
 // never inside it, because clients made before it refuse an unknown field
 // there. Optional, and meaningless without a presentation.
@@ -373,7 +376,8 @@ function invalidSave(message, code) {
  * the business category: no presentation means no components either.
  *
  * `welcome` can be used with the default storefront. Only an explicit null
- * clears it, even if this save removes the selected presentation.
+ * clears it, even if this save removes the selected presentation. A legacy
+ * editor can change the welcome without losing the logo placement.
  */
 function blueprintForSave(input, stored, category) {
   const raw = asPlainObject(input);
@@ -402,13 +406,19 @@ function blueprintForSave(input, stored, category) {
     throw invalidSave('Sections require a valid component page and supported settings.', 'INVALID_SECTIONS');
   }
   const suppliedWelcome = Object.hasOwn(raw, 'welcome') && raw.welcome !== undefined;
-  const welcome = suppliedWelcome ? raw.welcome : readWelcome(before, category);
+  const previousWelcome = readWelcome(before, category);
+  const welcome = suppliedWelcome ? raw.welcome : previousWelcome;
   if (suppliedWelcome && welcome !== null) {
     const problem = welcomeProblem(welcome, category, raw.schemaVersion);
     if (problem) throw invalidSave(problem, 'INVALID_WELCOME');
   }
+  if (raw.welcomePlacement != null && !WELCOME_PLACEMENTS.includes(raw.welcomePlacement)) {
+    throw invalidSave('welcomePlacement must be center or left.', 'INVALID_WELCOME');
+  }
+  const welcomePlacement = raw.welcomePlacement === undefined && previousWelcome
+    ? before.welcomePlacement : raw.welcomePlacement;
   return normalizeExperienceBlueprint({
-    ...raw, schemaVersion: EXPERIENCE_BLUEPRINT_VERSION, presentation, styling, components, sections, welcome,
+    ...raw, schemaVersion: EXPERIENCE_BLUEPRINT_VERSION, presentation, styling, components, sections, welcome, welcomePlacement,
   }, category);
 }
 
@@ -462,6 +472,7 @@ function normalizeExperienceBlueprint(input, category) {
     },
     ...(presentation ? { presentation } : {}),
     ...(welcome ? { welcome } : {}),
+    ...(welcome && WELCOME_PLACEMENTS.includes(raw.welcomePlacement) ? { welcomePlacement: raw.welcomePlacement } : {}),
     ...(styling ? { styling } : {}),
     ...(components ? { components } : {}),
     ...(components && validSections(raw.sections) ? { sections: raw.sections } : {}),
