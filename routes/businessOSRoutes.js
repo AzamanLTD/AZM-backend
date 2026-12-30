@@ -70,6 +70,7 @@ const retailCost = require('../services/retailCostService');
 const stockMovements = require('../services/businessOS/stockMovementService');
 const stockCounts = require('../services/businessOS/stockCountService');
 const invoiceDesk = require('../services/businessOS/invoiceDesk');
+const { lockWorkAuthority } = require('../services/access/lockWorkAuthority');
 const { receivePurchaseOrder, purchaseLedger } = require('../services/businessOS/purchaseReceiveService');
 const suppliers = require('../services/businessOS/supplierService');
 const { withPapers } = require('../services/businessOS/spendingService');
@@ -5622,7 +5623,7 @@ router.delete('/retail/suppliers/:id', requirePermission('retail.manage'), wrap(
 
 // GET /api/business-os/retail/purchase-orders
 router.get('/retail/purchase-orders', requirePermission('retail.view', {
-    outlet: 'business', useAssignedRights: true,
+    outlet: 'business', useAssignedRights: true, strictAssignments: true,
 }), wrap(async (req, res) => {
     if (req.access && !req.access.can('retail.view', null)) {
         return res.status(403).json({ success: false, code: 'OUTLET_FORBIDDEN', message: 'Store-wide stock access is required.' });
@@ -5634,9 +5635,16 @@ router.get('/retail/purchase-orders', requirePermission('retail.view', {
     res.json({ success: true, ...await purchaseLedger(prisma, bpId, req.query.openBefore) });
 }));
 
+function checkStockAuthority(tx, req, businessProfileId) {
+    return lockWorkAuthority(tx, {
+        actor: req.user, context: req.businessContext, businessProfileId,
+        right: 'retail.manage', locationId: null, method: req.method,
+    });
+}
+
 // POST /api/business-os/retail/purchase-orders
 router.post('/retail/purchase-orders', requirePermission('retail.manage', {
-    outlet: 'business', useAssignedRights: true,
+    outlet: 'business', useAssignedRights: true, strictAssignments: true,
 }), wrap(async (req, res) => {
     if (req.access && !req.access.can('retail.manage', null)) {
         return res.status(403).json({ success: false, code: 'OUTLET_FORBIDDEN', message: 'Store-wide stock access is required.' });
@@ -5702,6 +5710,7 @@ router.post('/retail/purchase-orders', requirePermission('retail.manage', {
     // composite unique index (businessProfileId, poNumber) is the backstop.
     const po = await prisma.$transaction(async (tx) => {
         const poNumber = await nextDocumentNumber(tx, bpId, 'PURCHASE_ORDER');
+        await checkStockAuthority(tx, req, bpId);
         return tx.purchaseOrder.create({
             data: {
                 businessProfileId: bpId,
@@ -5736,7 +5745,7 @@ router.post('/retail/purchase-orders', requirePermission('retail.manage', {
 // arrived, `sizes` { <line id>: { S: 3 } } for a product counted by size.
 // services/businessOS/purchaseReceiveService.js.
 router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage', {
-    outlet: 'business', useAssignedRights: true,
+    outlet: 'business', useAssignedRights: true, strictAssignments: true,
 }), wrap(async (req, res) => {
     if (req.access && !req.access.can('retail.manage', null)) {
         return res.status(403).json({ success: false, code: 'OUTLET_FORBIDDEN', message: 'Store-wide stock access is required.' });
@@ -5784,7 +5793,7 @@ router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage', {
     const result = await prisma.$transaction(async (tx) => {
         let savedTrace;
         if (status === 'RECEIVED') {
-            savedTrace = await receivePurchaseOrder(tx, { businessProfileId: bpId, receiptTrace, supplierId: existing.supplierId, id, data: updateData, sizes: req.body.sizes, came: req.body.came, actor: req.user, ipAddress: req.ip });
+            savedTrace = await receivePurchaseOrder(tx, { context: req.businessContext, businessProfileId: bpId, receiptTrace, supplierId: existing.supplierId, id, data: updateData, sizes: req.body.sizes, came: req.body.came, actor: req.user, ipAddress: req.ip });
         } else {
             // Conditional on the status checked above: a cancellation or a note
             // that arrives late can never reopen or overwrite a received order,
@@ -5793,6 +5802,7 @@ router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage', {
                 where: { id, businessProfileId: bpId, status: existing.status }, data: updateData,
             });
             if (changed.count !== 1) throw new Error('Purchase order was changed by someone else. Open it again.');
+            await checkStockAuthority(tx, req, bpId);
         }
 
         const purchaseOrder = await tx.purchaseOrder.findUnique({ where: { id }, include: { supplier: true, items: true } });
@@ -5805,7 +5815,9 @@ router.patch('/retail/purchase-orders/:id', requirePermission('retail.manage', {
 // ── Stock Counts ─────────────────────────────────────────────────────────────
 
 // GET /api/business-os/retail/stock-counts
-router.get('/retail/stock-counts', requirePermission('retail.view'), wrap(async (req, res) => {
+router.get('/retail/stock-counts', requirePermission('retail.view', {
+    outlet: 'business', useAssignedRights: true, strictAssignments: true,
+}), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
     if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
@@ -5814,7 +5826,9 @@ router.get('/retail/stock-counts', requirePermission('retail.view'), wrap(async 
 }));
 
 // POST /api/business-os/retail/stock-counts — create a new count with all products
-router.post('/retail/stock-counts', requirePermission('retail.manage'), wrap(async (req, res) => {
+router.post('/retail/stock-counts', requirePermission('retail.manage', {
+    outlet: 'business', useAssignedRights: true, strictAssignments: true,
+}), wrap(async (req, res) => {
     const prisma = getPrisma(req);
     const bpId = await getBusinessProfileId(req);
     if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
@@ -5832,6 +5846,7 @@ router.post('/retail/stock-counts', requirePermission('retail.manage'), wrap(asy
     // sequence INSIDE the creation transaction (see PurchaseOrder).
     const stockCount = await prisma.$transaction(async (tx) => {
         const countNumber = await nextDocumentNumber(tx, bpId, 'STOCK_COUNT');
+        await checkStockAuthority(tx, req, bpId);
         return tx.stockCount.create({
             data: {
                 businessProfileId: bpId,
@@ -5856,12 +5871,14 @@ router.post('/retail/stock-counts', requirePermission('retail.manage'), wrap(asy
 // { countedQty, systemQty?, notes? }: systemQty is the figure the person was
 // shown when counting. 409 STOCK_COUNT_CHANGED when the product no longer has
 // it; send the new count with the new figure. services/businessOS/stockCountService.js.
-router.patch('/retail/stock-counts/:id/items/:itemId', requirePermission('retail.manage'), wrap(async (req, res) => {
+router.patch('/retail/stock-counts/:id/items/:itemId', requirePermission('retail.manage', {
+    outlet: 'business', useAssignedRights: true, strictAssignments: true,
+}), wrap(async (req, res) => {
     const bpId = await getBusinessProfileId(req);
     if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
     const { countedQty, systemQty, notes } = req.body;
     const item = await stockCounts.recordCountLine(getPrisma(req), {
-        businessProfileId: bpId, countId: req.params.id, itemId: req.params.itemId,
+        context: req.businessContext, businessProfileId: bpId, countId: req.params.id, itemId: req.params.itemId,
         countedQty, systemQty, expectedCountedQty: req.body.expectedCountedQty, notes, actor: req.user, ipAddress: req.ip,
     });
     res.json({ success: true, item });
@@ -5870,12 +5887,14 @@ router.patch('/retail/stock-counts/:id/items/:itemId', requirePermission('retail
 // POST /api/business-os/retail/stock-counts/:id/reconcile — apply the counted figures, all or none, once.
 // 409 STOCK_COUNT_CHANGED when stock moved after a line was counted; the count
 // stays open, and GET names the lines to count again (stockState).
-router.post('/retail/stock-counts/:id/reconcile', requirePermission('retail.manage'), wrap(async (req, res) => {
+router.post('/retail/stock-counts/:id/reconcile', requirePermission('retail.manage', {
+    outlet: 'business', useAssignedRights: true, strictAssignments: true,
+}), wrap(async (req, res) => {
     const bpId = await getBusinessProfileId(req);
     if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });
     const stockCount = await stockCounts.reconcileStockCount(getPrisma(req), {
         expectedLines: req.body?.expectedLines,
-        businessProfileId: bpId, countId: req.params.id, actor: req.user, ipAddress: req.ip,
+        context: req.businessContext, businessProfileId: bpId, countId: req.params.id, actor: req.user, ipAddress: req.ip,
     });
     res.json({ success: true, stockCount });
 }));
@@ -5887,7 +5906,7 @@ router.post('/retail/stock-counts/:id/reconcile', requirePermission('retail.mana
 // sales, orders that came back, receipts, counts and corrections. No money and
 // no customer. services/businessOS/stockMovementService.js.
 router.get('/retail/stock-movements', requirePermission('retail.view', {
-    outlet: 'business', useAssignedRights: true,
+    outlet: 'business', useAssignedRights: true, strictAssignments: true,
 }), wrap(async (req, res) => {
     if (req.access && !req.access.can('retail.view', null)) {
         return res.status(403).json({ success: false, code: 'OUTLET_FORBIDDEN', message: 'Store-wide stock access is required.' });
@@ -5903,7 +5922,7 @@ router.get('/retail/stock-movements', requirePermission('retail.view', {
 
 // This is a whole-store inventory. Outlet-only grants do not confer access.
 router.get('/retail/stock-overview', requirePermission('retail.view', {
-    outlet: 'business', useAssignedRights: true,
+    outlet: 'business', useAssignedRights: true, strictAssignments: true,
 }), wrap(async (req, res) => {
     const bpId = await getBusinessProfileId(req);
     if (!bpId) return res.status(404).json({ success: false, message: 'No business profile found.' });

@@ -299,6 +299,10 @@ run('shop stock movements (PostgreSQL)', () => {
         const product = await addProduct(A.biz, A.owner, 4);
         const items = [{ productId: product.id, productName: product.name, quantity: 3, unitCostGhs: '2.00' }];
         const pending = await makePO(items);
+        const { stockCount } = (await api('post', '/stock-counts', {})).body;
+        const line = stockCount.items.find(i => i.productId === product.id);
+        const edit = () => api('patch', `/stock-counts/${stockCount.id}/items/${line.id}`, { countedQty: 4 });
+        const close = () => api('post', `/stock-counts/${stockCount.id}/reconcile`);
         const outlet = await outletFor(A.biz);
         const clerk = await seedUser(db);
         const permissions = ['retail.view', 'retail.manage'];
@@ -317,6 +321,10 @@ run('shop stock movements (PostgreSQL)', () => {
             as(clerk);
             expect((await api('get', '/stock-movements')).status).toBe(403);
             expect((await api('get', '/purchase-orders')).status).toBe(403);
+            expect((await api('get', '/stock-counts')).status).toBe(403);
+            expect((await api('post', '/stock-counts', {})).status).toBe(403);
+            expect((await edit()).status).toBe(403);
+            expect((await close()).status).toBe(403);
             expect((await api('post', '/purchase-orders', { supplierId: supplier.id, items })).status).toBe(403);
             expect((await setPO(pending.id, 'RECEIVED')).status).toBe(403);
             expect(await db.purchaseOrder.count({ where: { businessProfileId } })).toBe(1);
@@ -325,6 +333,9 @@ run('shop stock movements (PostgreSQL)', () => {
             await db.employeeRoleAssignment.update({ where: { id: grant.id }, data: { locationId: null } });
             expect((await api('get', '/purchase-orders')).body.purchaseOrders).toMatchObject([{ id: pending.id }]);
             expect((await makePO(items)).id).not.toBe(pending.id);
+            expect((await api('get', '/stock-counts')).status).toBe(200);
+            expect((await edit()).status).toBe(200);
+            expect((await close()).status).toBe(200);
             expect((await setPO(pending.id, 'RECEIVED')).status).toBe(200);
             expect(await stockOf(product.id)).toBe(7);
             expect((await history('?type=RECEIPT')).movements).toMatchObject([{ ref: pending.poNumber, by: clerk.username }]);

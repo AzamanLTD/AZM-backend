@@ -23,6 +23,7 @@
 // change while its count is being applied, and a count is applied once.
 // =============================================================================
 
+const { lockWorkAuthority } = require('../access/lockWorkAuthority');
 const stockMovements = require('./stockMovementService');
 const { reservedLookup } = require('./stockReservationService');
 const { MAX_STOCK_QTY } = require('../productStockDisplay');
@@ -93,7 +94,7 @@ async function listStockCounts(prisma, businessProfileId) {
 }
 
 /** Records, replaces or (with a null `countedQty`) takes back one line's count. */
-async function recordCountLine(prisma, { businessProfileId, countId, itemId, countedQty, systemQty, expectedCountedQty, notes, actor, ipAddress }) {
+async function recordCountLine(prisma, { businessProfileId, countId, itemId, countedQty, systemQty, expectedCountedQty, notes, actor, context, ipAddress }) {
     const counted = countedQty === null || countedQty === undefined ? null : wholeUnits(countedQty, 'countedQty');
     const seen = systemQty === null || systemQty === undefined ? null : wholeUnits(systemQty, 'systemQty');
 
@@ -105,6 +106,9 @@ async function recordCountLine(prisma, { businessProfileId, countId, itemId, cou
         // afterwards would diverge from the stock that was applied.
         if (count.status === 'RECONCILED') throw refusal(400, 'This stock count has already been reconciled.');
         if (expectedCountedQty !== undefined && item.countedQty !== expectedCountedQty) throw reviewChanged();
+        // Follow the transfer lock order. The document is held first,
+        // then the current grants, and only then the affected products.
+        await lockWorkAuthority(tx, { actor, context, businessProfileId, locationId: null, right: 'retail.manage', method: 'PATCH' });
         // A line edit invalidates offers made against an earlier count.
         // The parent row is already locked and both changes commit together.
         await tx.stockCount.updateMany({
@@ -143,7 +147,7 @@ async function recordCountLine(prisma, { businessProfileId, countId, itemId, cou
 }
 
 /** Writes every counted figure to the products and closes the count: all of them, once, or none. */
-async function reconcileStockCount(prisma, { businessProfileId, countId, expectedLines, actor, ipAddress }) {
+async function reconcileStockCount(prisma, { businessProfileId, countId, expectedLines, actor, context, ipAddress }) {
     await prisma.$transaction(async (tx) => {
         // A second reconcile waits here, then finds the count closed.
         const count = await lockCount(tx, businessProfileId, countId);
@@ -162,6 +166,7 @@ async function reconcileStockCount(prisma, { businessProfileId, countId, expecte
                 remaining.delete(line.id);
             }
         }
+        await lockWorkAuthority(tx, { actor, context, businessProfileId, locationId: null, right: 'retail.manage', method: 'POST' });
         const held = await stockMovements.lockProducts(tx, businessProfileId, items.map((i) => i.productId));
         held.forEach(refuseOneFigure);
         stockMovements.assertCurrentCount(items, held);

@@ -30,6 +30,62 @@ run('stock looked after from a phone (real PostgreSQL)', () => {
     };
     const item = (p, quantity, more = {}) => ({ productId: p.id, productName: p.name, quantity, unitCostGhs: '10.00', ...more });
 
+    async function revokeWhileQueued(worker, update, hold) {
+        let pending;
+        await w.db.$transaction(async tx => {
+            await hold(tx);
+            pending = Promise.resolve(update());
+            const deadline = Date.now() + 6000;
+            for (;;) {
+                const [state] = await tx.$queryRaw`
+                    SELECT EXISTS (
+                        SELECT 1 FROM pg_locks
+                        WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                    ) AS blocked`;
+                if (state.blocked) break;
+                if (Date.now() > deadline) throw new Error('The stock write did not wait for its document.');
+                await new Promise(resolve => setTimeout(resolve, 15));
+            }
+            await tx.businessEmployee.update({ where: { id: worker.row.id }, data: { permissions: ['retail.view'] } });
+        }, { timeout: 10000 });
+        expect(await pending).toMatchObject({ status: 403, body: { code: 'WORK_ACCESS_CHANGED' } });
+    }
+
+    test.each(['clear', 'recount', 'reconcile'])('a queued %s cannot change a count after permission loss', async action => {
+        const s = await shop();
+        const p = await s.product('Flour');
+        const worker = await w.staff(s.biz, 'MANAGER', { permissions: ['retail.manage', 'retail.view'] });
+        const { stockCount } = (await w.call(s.owner, 'post', '/retail/stock-counts', {})).body;
+        const line = stockCount.items.find(item => item.productId === p.id);
+        const path = `/retail/stock-counts/${stockCount.id}`;
+        const edit = countedQty => w.call(worker, 'patch', `${path}/items/${line.id}`, { countedQty });
+        expect((await edit(7)).status).toBe(200);
+        const update = () => action === 'reconcile' ? w.call(worker, 'post', `${path}/reconcile`, {}) : edit(action === 'clear' ? null : 9);
+        const read = () => w.db.stockCount.findUnique({ where: { id: stockCount.id }, include: { items: true } });
+        const before = await read();
+        await revokeWhileQueued(worker, update, tx => tx.$queryRaw`SELECT id FROM "StockCount" WHERE id = ${stockCount.id} FOR UPDATE`);
+        expect(await read()).toEqual(before);
+        expect(await s.stock(p)).toBe(4);
+    }, 20000);
+
+    test.each(['RECEIVED', 'CANCELLED'])('a queued %s change rolls back when stock management is revoked', async (status) => {
+        const s = await shop();
+        const p = await s.product('Coffee');
+        const worker = await w.staff(s.biz, 'MANAGER', { permissions: ['retail.manage', 'retail.view'] });
+        const po = await s.order([item(p, 5)]);
+        const path = `/retail/purchase-orders/${po.id}`;
+        const update = () => w.call(worker, 'patch', path, { status });
+        await revokeWhileQueued(worker, update, tx => tx.$queryRaw`SELECT id FROM "PurchaseOrder" WHERE id = ${po.id} FOR UPDATE`);
+        expect((await update()).status).toBe(403);
+        expect(await s.stock(p)).toBe(4);
+        expect(await w.db.purchaseOrder.findUnique({ where: { id: po.id } })).toMatchObject({
+            status: 'SUBMITTED', receivedDate: null,
+        });
+        // An authorized member can still finish the untouched order exactly once.
+        expect((await s.receive(po)).status).toBe(200);
+        expect(await s.stock(p)).toBe(9);
+    }, 20000);
+
     test('older open pages break ties by ID, skip closed orders and survive receiving the last visible order', async () => {
         const s = await shop();
         const createdAt = new Date();
