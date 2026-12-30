@@ -39,7 +39,7 @@ function hotel(taskOver = {}, roomOver = {}) {
         { id: 'emp-efua', userId: EFUA, role: 'HOUSEKEEPER', permissions: ['hotel.housekeeping.manage'] },
         { id: 'emp-yaw', userId: YAW, role: 'HOUSEKEEPER', permissions: ['hotel.housekeeping.manage'] },
         { id: 'emp-ins', userId: INSPECTOR, role: 'SUPERVISOR', permissions: ['hotel.housekeeping.manage', 'hotel.housekeeping.inspect'] },
-    ].map((e) => ({ businessProfileId: BIZ, status: 'ACTIVE', ...e }));
+    ].map((e) => ({ businessProfileId: BIZ, status: 'ACTIVE', roleAssignments: [], ...e }));
     const same = (a, b) => (a instanceof Date && b instanceof Date ? a.getTime() === b.getTime() : a === b);
     const matches = (row, where = {}) => Object.entries(where).every(([k, v]) => {
         if (k === 'OR') return v.some((w) => matches(row, w));
@@ -62,6 +62,21 @@ function hotel(taskOver = {}, roomOver = {}) {
         }),
     });
     const prisma = {
+        // Mirror the rows selected by the room and authority locks. Actual
+        // contention is exercised in housekeeping-inspection-room.pg.test.js.
+        $queryRaw: async (sql, business, id) => {
+            const query = sql.join('?');
+            if (query.includes('FROM "BusinessProfile"')) return business === BIZ ? [{ userId: OWNER }] : [];
+            if (query.includes('FROM "BusinessEmployee"')) {
+                return employees.filter(e => e.businessProfileId === business && e.userId === id && e.status === 'ACTIVE');
+            }
+            if (query.includes('FROM "EmployeeRoleAssignment"')) return [];
+            if (query.includes('FROM "HotelRoom"') || query.includes('FROM "HotelHousekeepingTask"')) {
+                if (task.businessProfileId !== business || task.id !== id || task.roomId !== room.id) return [];
+                return [{ id: room.id, updatedAt: DONE_AT }];
+            }
+            throw new Error('Unexpected housekeeping lock');
+        },
         hotelRoom: table([room]),
         hotelHousekeepingTask: table([task]),
         businessEmployee: table(employees, { businessProfile: { id: BIZ } }),

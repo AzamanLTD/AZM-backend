@@ -93,6 +93,7 @@ run('the waiter\'s floor (real PostgreSQL)', () => {
             await db.kitchenControl.deleteMany({ where: { businessProfileId: { in: ids } } });
             await db.shift.deleteMany({ where: { businessProfileId: { in: ids } } });
             await db.businessEmployee.deleteMany({ where: { businessProfileId: { in: ids } } });
+            await db.businessRole.deleteMany({ where: { businessProfileId: { in: ids }, key: 'KDS_TIMING_TEST' } });
             await db.businessTable.deleteMany({ where: { location: { businessProfileId: { in: ids } } } });
             await db.businessPrice.deleteMany({ where: { businessProduct: { businessProfileId: { in: ids } } } }).catch(() => null);
             await db.businessProduct.deleteMany({ where: { businessProfileId: { in: ids } } });
@@ -242,6 +243,57 @@ run('the waiter\'s floor (real PostgreSQL)', () => {
         expect(floor.body.alerts).toMatchObject([{ tabId, kind: 'READY', ticketId: ticket.id }]);
         expect((await api.table(tabId)).body.table.lines[0].estimatedReadyAt).toBeNull();
     });
+
+    test('an outlet chef losing permission during a ticket wait cannot send a second estimate', async () => {
+        const r = await seedRestaurant();
+        const businessProfileId = r.profile.id;
+        const locationId = r.location.id;
+        const right = 'restaurant.kitchen.manage';
+        const chef = await db.businessEmployee.findFirstOrThrow({ where: { businessProfileId, userId: r.chef.id } });
+        const role = await db.businessRole.create({ data: {
+            businessProfileId, key: 'KDS_TIMING_TEST', label: 'Kitchen', permissions: [right],
+        } });
+        const grant = await db.employeeRoleAssignment.create({ data: {
+            businessProfileId, locationId, employeeId: chef.id, roleId: role.id,
+        } });
+        asUser(r.waiter);
+        const { tabId } = (await api.open({ tableId: r.t4.id, customerAzamanId: r.customer.azamanId })).body.table;
+        expect((await api.add(tabId, { productId: r.jollof.id, quantity: 1 })).status).toBe(201);
+        expect((await api.confirm(tabId)).status).toBe(200);
+        const [ticket] = await ticketsOf(tabId);
+        asUser(r.chef);
+        const revise = (minutesFromNow, expectedUpdatedAt) => request(app)
+            .patch(`/api/business-os/restaurant/kds/${ticket.id}/estimate`)
+            .send({ locationId, minutesFromNow, expectedUpdatedAt });
+        const first = await revise(5, ticket.updatedAt.toISOString());
+        expect(first.status).toBe(200);
+        const [accepted] = await ticketsOf(tabId);
+        const notices = () => io.sent.filter(e => e.event === 'waiter_estimate_changed');
+        expect(notices()).toHaveLength(1);
+        let pending;
+        await db.$transaction(async tx => {
+            await tx.$queryRaw`SELECT id FROM "KitchenOrder" WHERE id = ${ticket.id} FOR UPDATE`;
+            pending = Promise.resolve(revise(20, accepted.updatedAt.toISOString()));
+            // Wait for the actual HTTP write to contend for this ticket,
+            // then change the role before letting the request proceed.
+            const deadline = Date.now() + 6000;
+            for (;;) {
+                const [state] = await tx.$queryRaw`
+                    SELECT EXISTS (
+                        SELECT 1 FROM pg_locks
+                        WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                    ) AS blocked`;
+                if (state.blocked) break;
+                if (Date.now() > deadline) throw new Error('Estimate did not contend for the ticket');
+                await new Promise(resolve => setTimeout(resolve, 15));
+            }
+            await tx.employeeRoleAssignment.update({ where: { id: grant.id }, data: { revokes: [right] } });
+        }, { timeout: 10000 });
+        expect(await pending).toMatchObject({ status: 403, body: { success: false, code: 'WORK_ACCESS_CHANGED' } });
+        expect((await revise(20, accepted.updatedAt.toISOString())).status).toBe(403);
+        expect((await ticketsOf(tabId))[0]).toEqual(accepted);
+        expect(notices()).toHaveLength(1);
+    }, 15000);
 
     test('a held course loses its previous kitchen estimate when sent again', async () => {
         const r = await seedRestaurant();

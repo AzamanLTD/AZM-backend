@@ -11,6 +11,7 @@ const { notOver, shownStatus } = require('../tableState');
 const { personName } = require('../names/personName');
 const { employeeRights } = require('../access/effectiveRights');
 const { scopeOf } = require('../access/outletScope');
+const { lockWorkAuthority } = require('../access/lockWorkAuthority');
 
 // Serializable-conflict retry policy (shared with the feedback aggregate
 // recompute pattern): concurrent KDS item mutations must converge on ONE
@@ -514,7 +515,7 @@ class RestaurantOpsService {
 
     // The board counts from sentAt, while a cook estimates time remaining.
     // Keep one clock for the board and floor, including on overdue tickets.
-    async reviseEstimate(id, businessProfileId, input) {
+    async reviseEstimate(id, businessProfileId, input, authority) {
         const { locationId, expectedUpdatedAt, minutesFromNow } = input || {};
         if (!Number.isInteger(minutesFromNow) || minutesFromNow < 1 || minutesFromNow > 180) {
             throw ticketFail('INVALID_INPUT', 'Choose a whole number of minutes from 1 to 180.');
@@ -533,17 +534,27 @@ class RestaurantOpsService {
             dineInTab: { is: { businessProfileId, locationId, status: 'OPEN' } },
         };
         const changed = () => ticketFail('TICKET_CHANGED', 'Check the latest ticket and try again.', 409);
-        const ticket = await this.prisma.kitchenOrder.findFirst({ where, select: { sentAt: true } });
-        const now = Date.now();
-        if (!ticket || ticket.sentAt > now) throw changed();
-        // Round up to the first whole prep minute that leaves the cook enough time.
-        const prepTimeMinutes = Math.ceil((now - ticket.sentAt) / 60000) + minutesFromNow;
-        const updatedAt = new Date(Math.max(now, +reviewed + 1));
-        const saved = await this.prisma.kitchenOrder.updateMany({
-            where: { ...where, sentAt: ticket.sentAt },
-            data: { prepTimeMinutes, updatedAt },
+        const { prepTimeMinutes, updatedAt } = await this.prisma.$transaction(async tx => {
+            const [held] = await tx.$queryRaw`
+                SELECT id FROM "KitchenOrder" WHERE id = ${id} AND "businessProfileId" = ${businessProfileId}
+                AND "locationId" IS NOT DISTINCT FROM ${locationId} FOR UPDATE`;
+            if (!held) throw changed();
+            const ticket = await tx.kitchenOrder.findFirst({ where, select: { sentAt: true } });
+            if (!ticket) throw changed();
+            await lockWorkAuthority(tx, {
+                ...authority, businessProfileId, locationId, right: 'restaurant.kitchen.manage', method: 'PATCH',
+            });
+            const now = Date.now();
+            if (ticket.sentAt > now) throw changed();
+            // Count from the end of the wait, rounding up to the next prep minute.
+            const data = {
+                prepTimeMinutes: Math.ceil((now - ticket.sentAt) / 60000) + minutesFromNow,
+                updatedAt: new Date(Math.max(now, +reviewed + 1)),
+            };
+            const saved = await tx.kitchenOrder.updateMany({ where: { ...where, sentAt: ticket.sentAt }, data });
+            if (saved.count !== 1) throw changed();
+            return data;
         });
-        if (saved.count !== 1) throw changed();
         await routing().announce(this.prisma, [id]);
         await require('../dineInWaiterBuzz').estimateChanged(this.prisma, {
             id, businessProfileId, locationId, updatedAt,

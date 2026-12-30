@@ -4,6 +4,8 @@
 // read of a friend or group chat.
 // =============================================================================
 
+const transactionRecords = require('./transactionRecords');
+
 // What is still sent of a message its author deleted: enough to hold its place
 // in the chat. A list of what may leave, so a column added later stays private.
 const DELETED_MESSAGE_FIELDS = [
@@ -20,6 +22,12 @@ function visibleMessage(message) {
         return { ...Object.fromEntries(kept.map((field) => [field, message[field]])), content: '' };
     }
     const { editedContent, ...visible } = message;
+    // The expiry worker preserves financial records. Older clients still hide
+    // them if we send a legacy timer, including on the Transactions page.
+    if (transactionRecords.isRecord(message)) {
+        visible.expiresAt = null;
+        visible.disappearAfterSeconds = null;
+    }
     return visible;
 }
 
