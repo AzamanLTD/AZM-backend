@@ -73,7 +73,7 @@ const { execFileSync } = require('node:child_process');
     }
     const restaurant = (id, userId, bizId) =>
         db.businessProfile.create({
-            data: { id, userId, bizId, businessName: 'Local ' + id, category: 'FOOD_BEVERAGE', kybStatus: 'VERIFIED' },
+            data: { id, userId, bizId, businessName: 'Local ' + id, category: 'FOOD_BEVERAGE', selfServiceDineIn: id === 'menu-lab', kybStatus: 'VERIFIED' },
         });
     await restaurant('menu-lab', 1, 'BIZ-MENU-LAB');
     await restaurant('other-menu-lab', 4, 'BIZ-OTHER-MENU-LAB');
@@ -143,9 +143,12 @@ const { execFileSync } = require('node:child_process');
     );
     app.use(
         '/api/business-os',
-        only(/^(GET \/restaurant\/86ed-items|POST \/restaurant\/toggle-86)$/),
+        only(/^(GET \/restaurant\/86ed-items|POST \/restaurant\/toggle-86|(GET|PATCH) \/shop\/fulfilment-settings)$/),
+        req('./routes/shopFulfilmentRoutes').staffRouter,
         req('./routes/businessOSRoutes'),
     );
+    const fulfilment = req('./routes/shopFulfilmentRoutes');
+    app.use('/api/storefront', only(/^GET \/menu-lab\/fulfilment-options$/), fulfilment.publicRouter);
     if (process.argv[2] === 'live-check') {
         const assert = require('node:assert/strict');
         const { once } = require('node:events');

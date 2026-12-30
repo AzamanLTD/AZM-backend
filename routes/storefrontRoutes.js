@@ -904,6 +904,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     // the ticket, escrow or order is written.
     const refusal = await findOrderRefusalLocked(tx, { businessProfileId, productIds, lock: 'UPDATE' });
     if (refusal) throw refusal;
+    await shopFulfilment.confirmFoodFulfilment(tx, business, fulfilmentFields.fulfilment);
 
     // For ESCROW mode, create a Ticket (communication channel) + SmartEscrow
     // and link the order to the escrow. This follows the same pattern as
@@ -1059,7 +1060,7 @@ router.post('/:businessProfileId/checkout', protect, protectActive, wrap(async (
     // The same holds when the menu check refused: the winner may have been
     // written just before the dish sold out, and its retry gets that order.
     const isUniqueViolation = err?.code === 'P2002' || /unique constraint/i.test(err?.message || '');
-    const isMenuRefusal = err instanceof OrderAvailabilityError;
+    const isMenuRefusal = err instanceof OrderAvailabilityError || err instanceof shopFulfilment.ShopFulfilmentError;
     if ((isUniqueViolation || isMenuRefusal || privatePrice) && idempotencyKey) {
       const winner = await prisma.businessOrder.findFirst({
         where: { businessProfileId, customerId: userId, idempotencyKey },
@@ -1302,6 +1303,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
       // As at the cart checkout: the dish may have sold out since the checks above.
       const refusal = await findOrderRefusalLocked(tx, { businessProfileId, productIds: [productId], lock: 'UPDATE' });
       if (refusal) throw refusal;
+      await shopFulfilment.confirmFoodFulfilment(tx, business, fulfilmentFields.fulfilment);
       // The price the product shows: its own offer, if one runs.
       const offered = moneyFields.currency === 'GHS'
         ? await promotions.priceOffersForNewOrder(tx, { businessProfileId, items: [{ productId, unitPrice: lineMoney.unitPriceGhs, quantity: qty }] })
@@ -1359,7 +1361,7 @@ router.post('/:businessProfileId/order', protect, protectActive, wrap(async (req
     // closed with 409, never a silent convergence onto the wrong order.
     // A menu refusal looks for that winner too, as at the cart checkout.
     const isUniqueViolation = err?.code === 'P2002' || /unique constraint/i.test(err?.message || '');
-    const isMenuRefusal = err instanceof OrderAvailabilityError;
+    const isMenuRefusal = err instanceof OrderAvailabilityError || err instanceof shopFulfilment.ShopFulfilmentError;
     if ((isUniqueViolation || isMenuRefusal) && idempotencyKey) {
       const winner = await prisma.businessOrder.findFirst({
         where: { businessProfileId, customerId: userId, idempotencyKey },
