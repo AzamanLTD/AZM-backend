@@ -92,6 +92,20 @@ const offersIn = async (id) => {
     return res.body.groups.flatMap((g) => g.stories).find((s) => s.id === id).offers;
 };
 
+test('an open feed can retire each story at its own server deadline', async () => {
+    const current = await sold();
+    const ended = await sold();
+    await db.story.update({ where: { id: current }, data: { expiresAt: FAR } });
+    await db.story.update({ where: { id: ended }, data: { expiresAt: PAST } });
+
+    const feed = await request(app).get('/api/stories/feed').set('x-user', String(FAN)).expect(200);
+    expect(feed.body.groups.flatMap((group) => group.stories)).toEqual([
+        expect.objectContaining({ id: current, expiresAt: FAR.toISOString() }),
+    ]);
+    const profile = await getBusinessStories(db, { businessProfileId: 'shop', viewerId: FAN });
+    expect(profile.map((story) => [story.id, story.expiresAt])).toEqual([[current, FAR]]);
+});
+
 describe('posting', () => {
     test('a product\'s own picture is the story, with nothing uploaded', async () => {
         const res = await post(of('mug', 'cap'), { caption: 'New in' });
