@@ -153,7 +153,7 @@ const sql = (...parts) => fs.readFileSync(path.join(root, 'prisma', ...parts), '
     app.use(
         base,
         only(
-            /^\/(employees\/(me|my-workplaces)|pos\/(products|settlement|order)|retail\/(suppliers|purchase-orders(\/[^/]+)?|stock-counts(\/[^/]+\/(reconcile|items\/[^/]+))?|stock-movements|reserved-stock|low-stock|products\/(lookup|[^/]+\/barcode)))$/,
+            /^\/(employees\/(me|my-workplaces)|pos\/(products|settlement|order)|retail\/(suppliers|purchase-orders(\/[^/]+)?|stock-counts(\/[^/]+\/(reconcile|items\/[^/]+))?|stock-movements|stock-overview|reserved-stock|low-stock|products\/(lookup|[^/]+\/barcode)))$/,
         ),
     );
     app.use(base, req('./routes/businessOSPosRoutes'));
