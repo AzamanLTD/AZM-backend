@@ -10,6 +10,9 @@ const { testingTag } = require('./testingBusiness');
 // Redis cache for rendered layouts (falls back to in-memory if Redis unavailable)
 let redisClient = null;
 const memoryCache = new Map();
+// Concurrent visitors can share a snapshot until this process sees a publish
+// or another invalidation. An older read must never repopulate the cache.
+const pendingRenders = new Map();
 const CACHE_TTL = 200; // seconds
 
 // Shared cache connection (src/lib/redisConnection.js) — TLS verification is
@@ -59,7 +62,7 @@ async function getCached(key) {
   return getMemoryCached(key);
 }
 
-async function setCached(key, value, ttl) {
+async function setCached(key, value, ttl, snapshot) {
   if (isRedisReady(redisClient)) {
     try {
       await redisClient.setex(key, ttl, JSON.stringify(value));
@@ -68,15 +71,17 @@ async function setCached(key, value, ttl) {
       logger.warn('[StorefrontRender] Redis cache write failed, using in-memory fallback:', e.message);
     }
   }
-  setMemoryCached(key, value, ttl);
+  // Redis can fail after a newer publish has already invalidated this read.
+  if (!snapshot || pendingRenders.get(key) === snapshot) setMemoryCached(key, value, ttl);
 }
 
 async function invalidateCache(businessProfileId) {
   const key = getCacheKey(businessProfileId);
+  pendingRenders.delete(key);
+  memoryCache.delete(key);
   if (isRedisReady(redisClient)) {
     try { await redisClient.del(key); } catch (e) { /* ignore */ }
   }
-  memoryCache.delete(key);
 }
 
 /**
@@ -123,6 +128,22 @@ async function renderStorefront(prisma, businessProfileId) {
   }
   if (cached) return cached;
 
+  const pending = pendingRenders.get(cacheKey);
+  if (pending) return pending;
+  const snapshot = readPublishedStorefront(prisma, businessProfileId);
+  pendingRenders.set(cacheKey, snapshot);
+  try {
+    const result = await snapshot;
+    if (result && pendingRenders.get(cacheKey) === snapshot) {
+      await setCached(cacheKey, result, CACHE_TTL, snapshot);
+    }
+    return result;
+  } finally {
+    if (pendingRenders.get(cacheKey) === snapshot) pendingRenders.delete(cacheKey);
+  }
+}
+
+async function readPublishedStorefront(prisma, businessProfileId) {
   const layout = await prisma.businessStorefrontLayout.findUnique({
     where: { businessProfileId_status: { businessProfileId, status: 'PUBLISHED' } },
     include: { theme: true },
@@ -251,7 +272,6 @@ async function renderStorefront(prisma, businessProfileId) {
     publishedAt: layout.publishedAt,
   };
 
-  await setCached(cacheKey, result, CACHE_TTL);
   return result;
 }
 
