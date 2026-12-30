@@ -40,7 +40,7 @@ suite('First approval across two PostgreSQL sessions', () => {
         await owner.query(sql('test-support/friend-approval-fixture.sql'));
         await owner.query(sql('prisma/migrations/20270106113000_friend_encryption_consent/migration.sql'));
         initial = await check();
-        await owner.query('CREATE UNIQUE INDEX one_active ON "E2EEDevice" ("userId") WHERE "isActive"');
+        await owner.query('CREATE UNIQUE INDEX "E2EEDevice_one_active_per_user" ON "E2EEDevice" ("userId") WHERE "isActive"');
         await owner.query(sql('prisma/migrations/20270106120000_friend_first_approval/migration.sql'));
     }, 30000);
 
@@ -95,6 +95,28 @@ suite('First approval across two PostgreSQL sessions', () => {
         await owner.query('ALTER TABLE "DirectMessage" DISABLE TRIGGER direct_message_private_guard');
         expect((await check()).direct_message_private_guard).toBe(false);
         await owner.query('ROLLBACK');
+    });
+
+    test.each([
+        ['a different name alone', null],
+        ['an ordinary non-unique index', 'INDEX ON "E2EEDevice" ("userId") WHERE "isActive"'],
+        ['an unfiltered unique index', 'UNIQUE INDEX ON "E2EEDevice" ("userId")'],
+        ['an inverted predicate', 'UNIQUE INDEX ON "E2EEDevice" ("userId") WHERE NOT "isActive"'],
+        ['the wrong key', 'UNIQUE INDEX ON "E2EEDevice" ("deviceId") WHERE "isActive"'],
+        ['a composite key', 'UNIQUE INDEX ON "E2EEDevice" ("userId", "deviceId") WHERE "isActive"'],
+        ['another table', 'UNIQUE INDEX ON "Friendship" (id)'],
+    ])('the active-device check refuses %s even when a different index enforces uniqueness', async (_, definition) => {
+        await owner.query('BEGIN');
+        try {
+            await owner.query('ALTER INDEX "E2EEDevice_one_active_per_user" RENAME TO alternate_device_guard');
+            if (definition) {
+                await owner.query('CREATE ' + definition.replace('INDEX ON', 'INDEX "E2EEDevice_one_active_per_user" ON'));
+            }
+            expect((await check()).one_active_device).toBe(false);
+        } finally {
+            await owner.query('ROLLBACK');
+        }
+        expect((await check()).one_active_device).toBe(true);
     });
 
     test.each([1, 2])('sender %i cannot finish a pending plain write after approval commits', async sender => {
