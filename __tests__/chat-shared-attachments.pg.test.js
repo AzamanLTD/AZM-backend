@@ -34,7 +34,17 @@ run('shared chat attachments (PostgreSQL)', () => {
     const previousKey = process.env.ENCRYPTION_KEY;
     beforeAll(() => {
         process.env.ENCRYPTION_KEY = 'ab'.repeat(32);
-        app.set('prisma', db);
+        // The consent guard only permits new encrypted TEXT messages.
+        // Simulate a historical attachment envelope on read. PostgreSQL
+        // still performs the real scope, projection, ordering and paging.
+        app.set('prisma', db.$extends({ query: { directMessage: {
+            async findMany({ args, query }) {
+                const rows = await query(args);
+                return rows.map(row => row.metadata?.legacyEnvelope
+                    ? { ...row, metadata: { e2ee: row.metadata.legacyEnvelope } }
+                    : row);
+            },
+        } } }));
         app.use((req, _res, next) => { req.user = { id: Number(req.headers['x-test-user']) }; next(); });
         app.get('/friends/:friendshipId/media', getMedia);
         app.get('/friends/:friendshipId/docs-links', getDocsAndLinks);
@@ -62,15 +72,18 @@ run('shared chat attachments (PostgreSQL)', () => {
             expiresAt, metadata: { hidden: 'private' }, editedContent: 'private', replyToText: 'private',
         }) });
         const order = await db.ticketMessage.create({ data: viaTicket(type) });
+        const envelope = { secret: 'private' };
         const bad = [
-            { deletedAt: new Date() }, { metadata: { e2ee: { secret: 'private' } } },
+            { deletedAt: new Date() },
             { mediaUrl: 'https://tracker.invalid/picture' }, { senderId: other.id },
         ];
         await db.directMessage.createMany({ data: [
+            direct(type, { metadata: { legacyEnvelope: envelope } }),
             ...bad.map(row => direct(type, row)), direct(type, { receiverId: other.id }),
             direct(type, { expiresAt: new Date(0) }),
         ] });
         await db.ticketMessage.createMany({ data: [
+            viaTicket(type, { metadata: { e2ee: envelope } }),
             ...bad.map(row => viaTicket(type, row)), viaTicket(type, { ticketId: wrong.id }),
         ] });
         for (const viewer of [me, friend]) {
@@ -160,7 +173,7 @@ run('shared chat attachments (PostgreSQL)', () => {
         const prefix = randomUUID();
         await db.directMessage.createMany({ data: [
             ...Array.from({ length: 64 }, (_, n) => direct('DOCUMENT', {
-                id: prefix + n, metadata: { e2ee: true }, createdAt: stamp,
+                id: prefix + n, metadata: { legacyEnvelope: true }, createdAt: stamp,
             })),
             direct('DOCUMENT', { content: 'Directions', createdAt: new Date(stamp.getTime() - 1) }),
         ] });
