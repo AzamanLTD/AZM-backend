@@ -96,9 +96,10 @@ function setupSocketHandlers(io, deps) {
             }
         });
 
-        // Master Sprint: Group chat & Susu rooms
+        // Only legacy clients pass a bare group id. GroupChatSocketService
+        // handles the object payload without a second membership query here.
         socket.on('join_group', async (groupId) => {
-            if (!groupId) return;
+            if (typeof groupId !== 'string' || !groupId) return;
             try {
                 await joinGroupRoom(socket, groupId, async () => {
                     const member = await prisma.groupMember.findUnique({
@@ -109,7 +110,7 @@ function setupSocketHandlers(io, deps) {
             } catch (_) { /* swallow */ }
         });
         socket.on('leave_group', (groupId) => {
-            if (groupId) socket.leave(`group_${groupId}`);
+            if (typeof groupId === 'string' && groupId) socket.leave(`group_${groupId}`);
         });
 
         socket.on('join_susu', async (susuGroupId) => {

@@ -173,12 +173,11 @@ run('station amount requests (PostgreSQL)', () => {
         expect(await queue()).toEqual([]);
     });
 
-    test('cancellation cannot backdate its result when the request expires waiting for a row lock', async () => {
-        const request = saved(await ask());
+    async function whileBlocked(request, action, change) {
         let pending;
         await w.db.$transaction(async tx => {
             await tx.$queryRaw`SELECT id FROM "FuelRequest" WHERE id = ${request.id} FOR UPDATE`;
-            pending = Promise.resolve(cancel(request));
+            pending = Promise.resolve(action());
             // Wait for the actual competing statement, without relying on HTTP timing.
             const deadline = Date.now() + 6000;
             for (;;) {
@@ -188,15 +187,53 @@ run('station amount requests (PostgreSQL)', () => {
                         WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))
                     ) AS blocked`;
                 if (state.blocked) break;
-                if (Date.now() > deadline) throw new Error('Cancellation did not contend for the request');
+                if (Date.now() > deadline) throw new Error('The action did not contend for the request');
                 await new Promise(resolve => setTimeout(resolve, 15));
             }
+            await change(tx);
+        }, { timeout: 10000 });
+        return pending;
+    }
+
+    test.each(['expire', 'revoke'])('an attendant cannot confirm after a change during the wait (%s)', async change => {
+        const { person, assignment } = await attendant(north);
+        const previous = saved(await ask());
+        expect(saved(await acknowledge(previous, person)).status).toBe('ACKNOWLEDGED');
+        expect(notifyCustomer).toHaveBeenCalledTimes(1);
+        notifyCustomer.mockClear();
+        const request = saved(await ask());
+        expect(await queue(person)).toEqual([request]);
+        const answer = await whileBlocked(request, () => acknowledge(request, person), async tx => {
+            if (change === 'expire') {
+                const end = Date.now();
+                await tx.fuelRequest.update({
+                    where: { id: request.id }, data: { createdAt: new Date(end - 600000), expiresAt: new Date(end) },
+                });
+            } else {
+                await tx.employeeRoleAssignment.update({ where: { id: assignment.id }, data: { revokes: [right] } });
+            }
+        });
+        if (change === 'revoke') {
+            expect(answer).toMatchObject({ status: 403, body: { code: 'OUTLET_FORBIDDEN' } });
+            expect((await acknowledge(previous, person)).status).toBe(403);
+            expect(await queue()).toEqual([request]);
+        } else {
+            expect(answer).toMatchObject({ status: 409, body: { code: 'REQUEST_CHANGED' } });
+            expect(await queue()).toEqual([]);
+        }
+        expect(await record(request)).toMatchObject({ cancelledAt: null, acknowledgedAt: null, acknowledgedBy: null });
+        expect(notifyCustomer).not.toHaveBeenCalled();
+    }, 15000);
+
+    test('cancellation cannot backdate its result when the request expires waiting for a row lock', async () => {
+        const request = saved(await ask());
+        const pending = whileBlocked(request, () => cancel(request), async tx => {
             // Move the ten-minute window to end during the wait.
             const end = Date.now();
             await tx.fuelRequest.update({
                 where: { id: request.id }, data: { createdAt: new Date(end - 600000), expiresAt: new Date(end) },
             });
-        }, { timeout: 10000 });
+        });
         expect(await pending).toMatchObject({ status: 409, body: { code: 'REQUEST_CHANGED' } });
         expect(await record(request)).toMatchObject({ cancelledAt: null, acknowledgedAt: null });
         expect(await current()).toBeNull();

@@ -48,18 +48,20 @@ function lateness(startTime, now) {
 const CLOCK_REASON_MAX = 200;
 const SHIFTS_AT_ONCE = 200;
 
+// Attendance decisions use the worker and times reviewed before the write.
+// A concurrent reassignment or time edit must cancel that decision.
+function reviewedPlan(shift, businessProfileId) {
+    return {
+        id: shift.id, businessProfileId, status: 'SCHEDULED',
+        employeeId: shift.employeeId, startTime: shift.startTime, endTime: shift.endTime,
+    };
+}
+
 /** The one way a shift is started. False when it was no longer waiting to start. */
 async function startShift(tx, shift, { businessProfileId, now }) {
     const { isLate, lateMinutes } = lateness(shift.startTime, now);
     const started = await tx.shift.updateMany({
-        where: {
-            id: shift.id,
-            businessProfileId,
-            // Still the worker read before: an approved swap may have handed
-            // the shift to someone else in between.
-            employeeId: shift.employeeId,
-            status: 'SCHEDULED',
-        },
+        where: reviewedPlan(shift, businessProfileId),
         data: { status: isLate ? 'LATE' : 'CLOCKED_IN', clockInTime: now, isLate, lateMinutes },
     });
     if (started.count !== 1) return false;
@@ -129,6 +131,34 @@ const refuseBadTimes = (start, end) => {
     if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) throw swapRefusal(400, 'INVALID_TIME', 'Choose a start and an end time.');
     if (end <= start) throw swapRefusal(400, 'INVALID_TIME', 'The end must be after the start.');
 };
+
+function scheduledTime(value) {
+    const time = typeof value === 'string' || value instanceof Date ? new Date(value) : null;
+    if (!time || Number.isNaN(time.getTime())) {
+        throw swapRefusal(400, 'INVALID_TIME', 'Choose a valid date and time.');
+    }
+    return time;
+}
+
+// Older rotations may have midnight in shiftDate, and a moved shift may
+// still carry its original pay date. List it once, on the day it starts.
+function scheduleWindow(startDate, endDate) {
+    if (startDate == null && endDate == null) return {};
+    const startTime = {};
+    if (startDate != null) startTime.gte = scheduledTime(startDate);
+    if (endDate != null) {
+        const last = scheduledTime(endDate);
+        // A calendar date includes the whole final day in Ghana. Keep an
+        // explicit timestamp (including midnight) as the exact cutoff.
+        if (typeof endDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+            last.setUTCDate(last.getUTCDate() + 1);
+            startTime.lt = last;
+        } else {
+            startTime.lte = last;
+        }
+    }
+    return { startTime };
+}
 
 // A planned shift of somebody who has left is open: nobody is coming unless a
 // colleague takes it or a manager gives it to someone.
@@ -238,7 +268,7 @@ class ShiftService {
     }
 
     // ── Create Shift ───────────────────────────────────────────────────────
-    async createShift({ businessProfileId, employeeId, shiftDate, startTime, endTime, locationId, breakMinutes = 30, shiftLabel, rotationId, notes }) {
+    async createShift({ businessProfileId, employeeId, startTime, endTime, locationId, breakMinutes = 30, shiftLabel, rotationId, notes }) {
         const employee = await this.prisma.businessEmployee.findUnique({
             where: { id: employeeId },
         });
@@ -254,7 +284,9 @@ class ShiftService {
             });
             if (!own) throw swapRefusal(404, 'BRANCH_NOT_FOUND', 'Location not found for this business.');
         }
-        refuseBadTimes(new Date(startTime), new Date(endTime));
+        const start = scheduledTime(startTime);
+        const end = scheduledTime(endTime);
+        refuseBadTimes(start, end);
 
         // Conflict check + insert in ONE serialized transaction. The
         // read-then-write shape below could race two concurrent createShift
@@ -270,14 +302,14 @@ class ShiftService {
                     businessProfileId,
                     employeeId,
                     status: { in: ['SCHEDULED', 'CLOCKED_IN', 'LATE'] },
-                    startTime: { lt: new Date(endTime) },
-                    endTime: { gt: new Date(startTime) },
+                    startTime: { lt: end },
+                    endTime: { gt: start },
                 },
             });
             if (existing) {
                 throw swapRefusal(409, 'SHIFT_OVERLAP', 'Employee already has a conflicting shift at this time.');
             }
-            await this._assertNotOnLeave(tx, { businessProfileId, employeeId, start: new Date(startTime), end: new Date(endTime) });
+            await this._assertNotOnLeave(tx, { businessProfileId, employeeId, start, end });
 
             return tx.shift.create({
                 data: {
@@ -285,9 +317,10 @@ class ShiftService {
                     employeeId,
                     userId: employee.userId,
                     locationId,
-                    shiftDate: new Date(shiftDate),
-                    startTime: new Date(startTime),
-                    endTime: new Date(endTime),
+                    // Payroll uses shiftDate, including for overnight work.
+                    shiftDate: start,
+                    startTime: start,
+                    endTime: end,
                     breakMinutes,
                     shiftLabel,
                     rotationId,
@@ -320,7 +353,6 @@ class ShiftService {
                 shifts.push(await this.createShift({
                     businessProfileId,
                     employeeId: pattern?.employeeId,
-                    shiftDate: pattern?.date,
                     startTime: pattern?.startTime,
                     endTime: pattern?.endTime,
                     locationId: pattern?.locationId ?? locationId,
@@ -368,7 +400,14 @@ class ShiftService {
                 if (open) throw swapRefusal(409, 'ALREADY_ON_SHIFT', 'Already clocked in. End the open shift first.');
             }
             if (!(await startShift(tx, shift, { businessProfileId: context.businessProfileId, now }))) {
-                throw new Error('Shift was already resolved or clocked in.');
+                // The initial read may have preceded a committed deletion.
+                // Check only after a failed conditional write, within this business.
+                const remaining = await tx.shift.findFirst({
+                    where: { id: shiftId, businessProfileId: context.businessProfileId },
+                    select: { id: true },
+                });
+                if (!remaining) throw swapRefusal(404, 'SHIFT_NOT_FOUND', 'Shift not found.');
+                throw swapRefusal(409, 'SHIFT_CHANGED', 'Check for a changed schedule or a shift already resolved or clocked in.');
             }
 
             return tx.shift.findUnique({ where: { id: shiftId } });
@@ -550,10 +589,10 @@ class ShiftService {
             if (new Date() < new Date(shift.endTime)) throw new Error('Cannot mark no-show before shift ends.');
 
             const updated = await tx.shift.updateMany({
-                where: { id: shiftId, businessProfileId: context.businessProfileId, status: 'SCHEDULED' },
+                where: reviewedPlan(shift, context.businessProfileId),
                 data: { status: 'NO_SHOW' },
             });
-            if (updated.count !== 1) throw new Error('Shift was already resolved.');
+            if (updated.count !== 1) throw swapRefusal(409, 'SHIFT_CHANGED', 'Shift was already resolved or changed. Check the current schedule.');
 
             await tx.businessEmployee.update({
                 where: { id: shift.employeeId },
@@ -571,10 +610,7 @@ class ShiftService {
     }
 
     async getShifts(businessProfileId, { startDate, endDate, employeeId, status, locationId } = {}) {
-        const where = { businessProfileId };
-        if (startDate && endDate) {
-            where.shiftDate = { gte: new Date(startDate), lte: new Date(endDate) };
-        }
+        const where = { businessProfileId, ...scheduleWindow(startDate, endDate) };
         if (employeeId) where.employeeId = employeeId;
         if (status) where.status = status;
         if (locationId) where.locationId = locationId;
@@ -590,20 +626,14 @@ class ShiftService {
     }
 
     async getEmployeeSchedule(employeeId, { startDate, endDate } = {}) {
-        const where = { employeeId };
-        if (startDate && endDate) {
-            where.shiftDate = { gte: new Date(startDate), lte: new Date(endDate) };
-        }
+        const where = { employeeId, ...scheduleWindow(startDate, endDate) };
         return this.prisma.shift.findMany({ where, orderBy: { startTime: 'asc' } });
     }
 
     async getUserSchedule(userId, { startDate, endDate, businessProfileId } = {}) {
         // The planned shifts of a job that ended are open, not theirs.
-        const where = { userId, NOT: { status: 'SCHEDULED', employee: { status: 'TERMINATED' } } };
+        const where = { userId, NOT: { status: 'SCHEDULED', employee: { status: 'TERMINATED' } }, ...scheduleWindow(startDate, endDate) };
         if (businessProfileId) where.businessProfileId = businessProfileId;
-        if (startDate && endDate) {
-            where.shiftDate = { gte: new Date(startDate), lte: new Date(endDate) };
-        }
         return this.prisma.shift.findMany({
             where,
             include: {
@@ -638,7 +668,7 @@ class ShiftService {
             where: {
                 businessProfileId,
                 status: 'SCHEDULED',
-                shiftDate: { gte: now },
+                startTime: { gte: now },
                 employee: { status: { not: 'TERMINATED' } },
             },
             include: {
@@ -660,9 +690,7 @@ class ShiftService {
         const data = {};
         for (const key of allowed) {
             if (key in updates) {
-                data[key] = updates[key] instanceof Date || typeof updates[key] === 'string'
-                    ? (key === 'startTime' || key === 'endTime' ? new Date(updates[key]) : updates[key])
-                    : updates[key];
+                data[key] = key === 'startTime' || key === 'endTime' ? scheduledTime(updates[key]) : updates[key];
             }
         }
         return this.prisma.$transaction(async (tx) => {
@@ -703,17 +731,21 @@ class ShiftService {
                 // read the wrong worker's schedule.
                 const current = await tx.shift.findFirst({
                     where: { id: shiftId, businessProfileId: context.businessProfileId },
-                    select: { employeeId: true, startTime: true, endTime: true },
+                    select: { employeeId: true, startTime: true, endTime: true, status: true },
                 });
                 if (!current || current.employeeId !== existing.employeeId) {
                     throw swapRefusal(409, 'SHIFT_CHANGED', 'This shift was just given to someone else. Check it and try again.');
                 }
-                existing.startTime = current.startTime;
-                existing.endTime = current.endTime;
+                if (current.status !== 'SCHEDULED') {
+                    throw swapRefusal(409, 'SHIFT_NOT_SCHEDULED', 'Only a planned shift can be rescheduled.');
+                }
+                before.startTime = current.startTime;
+                before.endTime = current.endTime;
 
-                const candidateStart = data.startTime instanceof Date ? data.startTime : existing.startTime;
-                const candidateEnd   = data.endTime   instanceof Date ? data.endTime   : existing.endTime;
+                const candidateStart = data.startTime ?? current.startTime;
+                const candidateEnd = data.endTime ?? current.endTime;
                 refuseBadTimes(new Date(candidateStart), new Date(candidateEnd));
+                if (data.startTime) data.shiftDate = data.startTime;
                 const workerId = worker ? worker.id : existing.employeeId;
 
                 const conflict = await tx.shift.findFirst({
@@ -749,7 +781,17 @@ class ShiftService {
                 if (moved.count !== 1) throw swapRefusal(409, 'SHIFT_CHANGED', 'This shift was just changed. Check it and try again.');
             }
 
-            const shift = await tx.shift.update({ where: { id: shiftId }, data });
+            // A clock-in can race even after the schedule lock. Keep a time
+            // edit from moving an attended shift into another payroll period.
+            const where = { id: shiftId, businessProfileId: context.businessProfileId };
+            if (changesTime) where.status = 'SCHEDULED';
+            let shift;
+            try {
+                shift = await tx.shift.update({ where, data });
+            } catch (error) {
+                if (error.code !== 'P2025') throw error;
+                throw swapRefusal(409, 'SHIFT_CHANGED', 'This shift was just changed. Check it and try again.');
+            }
             return detail ? { shift, before, closedSwaps } : shift;
         });
     }

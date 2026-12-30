@@ -164,6 +164,18 @@ const jwt = req('jsonwebtoken');
     const app = express();
     app.set('prisma', db);
     app.use(express.json());
+    // The seeded coach always leaves at 23:00 UTC. Exercise real check-in
+    // and arrival guards at explicit service times, even on a morning CI run.
+    // Only this standalone process sees the clock. Timers and I/O stay real.
+    if (process.env.MOBILITY_OVERNIGHT !== '1') {
+        const { timers } = require('node:test').mock;
+        timers.enable({ apis: ['Date'], now: at(22).getTime() });
+        app.post('/api/business-os/transit/trips/trip-kumasi/status', (r, _s, next) => {
+            if (r.body.status === 'DEPARTED') timers.setTime(at(23).getTime());
+            if (r.body.status === 'ARRIVED') timers.setTime(at(23.5).getTime());
+            next();
+        });
+    }
     const publicStations = /^\/api\/business\/[^/]+\/locations$/;
     app.use((r, s, next) => {
         delete r.headers.authorization;
@@ -178,6 +190,7 @@ const jwt = req('jsonwebtoken');
     });
     // Only what the handoff uses.
     const used = [
+        /^\/api\/business-os\/transit\/trips\/trip-kumasi\/status$/,
         /^\/api\/business-os\/employees(\/me)?$/,
         /^\/api\/business-os\/transit\/drivers(\/(assign|my-schedule|[^/]+\/status))?$/,
         /^\/api\/business-os\/locations\/[^/]+\/hours-exceptions(\/[^/]+)?$/,

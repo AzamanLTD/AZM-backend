@@ -70,19 +70,14 @@ async function advance(prisma, { groupId, userId, message, readAt }) {
     };
 
     if (await forward()) return true;
-    const stored = await prisma.groupReadCursor.findUnique({
-        where: { groupId_userId: { groupId, userId } },
-        select: { userId: true },
+    // A second device can insert an older first mark after the update
+    // missed. An existence check would lose this newer read. Let the unique
+    // key arbitrate the insert, then compare against the winner in SQL.
+    const inserted = await prisma.groupReadCursor.createMany({
+        data: [{ groupId, userId, ...position }],
+        skipDuplicates: true,
     });
-    if (stored) return false;
-    try {
-        await prisma.groupReadCursor.create({ data: { groupId, userId, ...position } });
-        return true;
-    } catch (err) {
-        // Another device stored the first mark in between; compare with that one.
-        if (err && err.code === 'P2002') return forward();
-        throw err;
-    }
+    return inserted.count === 1 || forward();
 }
 
 const activeMemberIds = async (prisma, groupId) => (await prisma.groupMember.findMany({

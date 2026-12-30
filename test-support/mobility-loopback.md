@@ -35,7 +35,7 @@ flutter test --no-pub --dart-define=MOBILITY_LAB=true --dart-define=MOBILITY_STE
 
 The passenger has no workplace. The second test finds tomorrow's Accra to Tamale departure, then checks that the result disappears when restricted to the other operator.
 
-3. Portal: complete the duty and remove the holiday.
+3. The portal checks the driver in, starts the duty and confirms that early completion is refused. It records departure and arrival through the trip status route before finishing the duty and removing the holiday. To keep a 23:00 UTC trip deterministic, this standalone Node 24 process sets its date to 22:00, then 23:00 for departure and 23:30 for arrival. Real timers, authentication checks and database writes still run. The separate overnight fixture uses the normal clock.
 
 ~~~powershell
 $env:MOBILITY_STEP = 'finish'

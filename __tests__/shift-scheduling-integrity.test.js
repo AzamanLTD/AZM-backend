@@ -72,6 +72,29 @@ describeOrSkip('Shift scheduling/state integrity (real PostgreSQL)', () => {
         ...extra,
     });
 
+    test('a move across weeks has one start date on all calendars and in the stored row', async () => {
+        const { biz, employee, empUser } = await seedBizWithEmployee();
+        const shift = await ownerCtx(biz.id, () => svc.createShift(mkShiftArgs(
+            biz, employee, '2027-01-31T20:00:00Z', '2027-02-01T02:00:00Z',
+        )));
+        const startTime = '2027-02-02T22:00:00Z';
+        await ownerCtx(biz.id, () => svc.updateShift(shift.id, {
+            startTime, endTime: '2027-02-03T02:00:00Z',
+        }));
+        const day = { startDate: '2027-02-02', endDate: '2027-02-02' };
+        const stored = await prisma.shift.findUniqueOrThrow({ where: { id: shift.id } });
+        expect(stored.shiftDate).toEqual(new Date(startTime));
+        for (const calendar of [
+            range => svc.getEmployeeSchedule(employee.id, range),
+            range => svc.getShifts(biz.id, range),
+            range => svc.getUserSchedule(empUser.id, range),
+        ]) {
+            expect((await calendar(day)).map(row => row.id)).toEqual([shift.id]);
+            expect(await calendar({ endDate: '2027-01-31' })).toEqual([]);
+            expect(await calendar({ startDate: '2027-02-03' })).toEqual([]);
+        }
+    });
+
     test('1. concurrent createShift for the same employee + overlapping interval: exactly one succeeds', async () => {
         const { biz, employee } = await seedBizWithEmployee();
 

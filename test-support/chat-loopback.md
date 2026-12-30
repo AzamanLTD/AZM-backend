@@ -34,13 +34,13 @@ To keep the server up for a client instead, set `$env:CHAT_STEP = 'serve'`, wait
 
 - Friend request, acceptance and refusal of messages before acceptance.
 - Direct and group text over REST and over sockets, replies, unread counts and direct read receipts.
-- Picture, voice note and document uploads. A picture is sent in both kinds of chat and read back byte for byte. The voice note is sent in a direct chat; the document is uploaded but not sent.
+- Picture, voice note and document uploads. A picture is sent in both kinds of chat. The fixture checks the sanitized image size, file type and decoded pixels because the upload service can re-encode the source. The voice note is sent in a direct chat; the document is uploaded but not sent.
 - Direct edits over REST and sockets, group edits over sockets, the fifteen-minute limit on direct edits, and deletion of direct messages.
 - Forwarding between direct and group chats, and what must not be forwarded.
 - Opening a socket: no token, a forged or superseded token, and a banned or deleted account are refused.
 - Isolation: reading, writing, live rooms, search, stars, mutes, other groups' admins and removed members. A sender named in the request is ignored.
 
-Read marks are checked over both socket protocols and REST. Each participant can independently star the same message. These checks require the group read cursor and message star models in the generated client.
+The two socket protocols request the same first read mark together. Only one update per protocol should arrive, and REST must return that saved position. Each participant can independently star the same message. These checks require the group read cursor and message star models in the generated client.
 
 ## How it stays local
 

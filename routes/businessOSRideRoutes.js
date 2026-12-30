@@ -189,7 +189,7 @@ module.exports = function register(router, requirePermission, getBusinessProfile
     router.post('/transit/cargo/:id/transfer', runCargo, route(async (req, { prisma, businessProfileId }) => {
         req.res.set('Cache-Control', 'private, no-store');
         return saved(req, await cargo.transferParcel(prisma, {
-            businessProfileId, parcelId: req.params.id, body: req.body || {}, actor: req.user,
+            businessProfileId, parcelId: req.params.id, body: req.body || {}, actor: req.user, context: req.businessContext,
         }), 'TRANSFER');
     }));
     router.post('/transit/cargo', runCargo, route(async (req, { prisma, businessProfileId }) => {

@@ -338,7 +338,8 @@ const atStation = (parcel, trip, event) => parcel.status === 'IN_TRANSIT' &&
 /** Record the receiving desk's acknowledgement for a connecting departure.
  * Both trips belong to this operator. This changes neither the recipient nor
  * the code and is never a delivery to the customer. */
-async function transferParcel(prisma, { businessProfileId, parcelId, body, actor }) {
+async function transferParcel(prisma, input) {
+    const { businessProfileId, body, actor } = input;
     const { fromTripId, tripId, arrivalId, origin, destination, departureAt, receivedAtStation } = body;
     if (receivedAtStation !== true || ![fromTripId, tripId, arrivalId].every(x => typeof x === 'string' && x.trim()) ||
         fromTripId === tripId || !terminal(origin) || !terminal(destination) || typeof departureAt !== 'string') {
@@ -351,7 +352,9 @@ async function transferParcel(prisma, { businessProfileId, parcelId, body, actor
         const from = trips.find(t => t.id === fromTripId);
         const to = trips.find(t => t.id === tripId);
         if (!from || !to) throw refusal(404, 'TRIP_NOT_FOUND', 'Trip not found');
-        const parcel = await held(tx, { businessProfileId, parcelId });
+        // Waiting for either departure or the waybill can outlast the desk
+        // grant. Recheck it before both a new transfer and a receipt replay.
+        const parcel = await heldForDesk(tx, input);
         const arrival = await tx.cargoParcelEvent.findFirst({
             where: { parcelId: parcel.id, tripId: from.id, step: 'ARRIVED', status: 'IN_TRANSIT' },
             orderBy: { at: 'desc' },

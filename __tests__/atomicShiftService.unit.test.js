@@ -49,6 +49,7 @@ describe('ShiftService atomic state transitions', () => {
     test('clock-in race loss does not increment lateCount', async () => {
         const tx = {
             shift: {
+                findFirst: jest.fn().mockResolvedValue({ id: 'shift-race' }),
                 updateMany: jest.fn().mockResolvedValue({ count: 0 }),
                 findUnique: jest.fn(),
             },
@@ -67,6 +68,9 @@ describe('ShiftService atomic state transitions', () => {
 
         await expect(withContext(() => new ShiftService(prisma).clockIn('shift-race')))
             .rejects.toThrow(/already resolved|clocked in/i);
+        expect(tx.shift.findFirst).toHaveBeenCalledWith({
+            where: { id: 'shift-race', businessProfileId: 'biz-1' }, select: { id: true },
+        });
         expect(tx.businessEmployee.update).not.toHaveBeenCalled();
     });
 

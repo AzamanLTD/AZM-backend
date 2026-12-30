@@ -512,13 +512,14 @@ class HotelOpsService {
             this.prisma.hotelHousekeepingTask.findMany({
                 where: { businessProfileId, status: 'COMPLETED' },
                 include: { room: true, employee: { select: EMPLOYEE_PEER_SELECT } },
-                orderBy: { completedAt: 'desc' },
-                take: 20,
+                // Completing a clean puts it in the inspector's active queue.
+                // Only an inspection moves it into the limited history below.
+                orderBy: [{ completedAt: 'desc' }, { id: 'asc' }],
             }),
             this.prisma.hotelHousekeepingTask.findMany({
                 where: { businessProfileId, status: 'INSPECTED' },
                 include: { room: true },
-                orderBy: { inspectedAt: 'desc' },
+                orderBy: [{ inspectedAt: 'desc' }, { id: 'asc' }],
                 take: 20,
             }),
             this.prisma.hotelHousekeepingTask.findMany({
