@@ -99,13 +99,19 @@ async function create(db, app, userId, body) {
 }
 
 async function cancel(db, userId, id) {
-    const now = new Date();
-    const match = { id, userId };
-    await db.fuelRequest.updateMany({ where: { ...match, ...pending(now) }, data: { cancelledAt: now } });
-    const row = await db.fuelRequest.findFirst({ where: match, include });
-    if (!row) throw absent();
-    if (!row.cancelledAt) throw changed();
-    return { request: view(row) };
+    return db.$transaction(async tx => {
+        // An attendant may still hold this row. Only time after the wait
+        // counts, even when the driver tapped before the deadline.
+        const [locked] = await tx.$queryRaw`
+            SELECT id FROM "FuelRequest" WHERE id = ${id} AND "userId" = ${userId} FOR UPDATE`;
+        if (!locked) throw absent();
+        const now = new Date();
+        const match = { id, userId };
+        await tx.fuelRequest.updateMany({ where: { ...match, ...pending(now) }, data: { cancelledAt: now } });
+        const row = await tx.fuelRequest.findFirst({ where: match, include });
+        if (!row?.cancelledAt) throw changed();
+        return { request: view(row) };
+    });
 }
 
 async function queue(db, { businessProfileId, actor }, req) {

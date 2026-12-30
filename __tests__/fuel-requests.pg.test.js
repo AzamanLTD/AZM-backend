@@ -148,6 +148,9 @@ run('station amount requests (PostgreSQL)', () => {
         expect((await cancel(request, other)).status).toBe(404);
         expect(await current()).toEqual(request);
         expect(saved(await cancel(request))).toMatchObject({ id: request.id, status: 'CANCELLED' });
+        const firstCancellation = (await record(request)).cancelledAt;
+        expect(saved(await cancel(request)).status).toBe('CANCELLED');
+        expect((await record(request)).cancelledAt).toEqual(firstCancellation);
         expect(await current()).toBeNull();
         expect(await queue()).toEqual([]);
         expect((await acknowledge(request)).status).toBe(409);
@@ -168,6 +171,37 @@ run('station amount requests (PostgreSQL)', () => {
         expect(winner.status).toBe(row.cancelledAt ? 'CANCELLED' : 'ACKNOWLEDGED');
         expect(notifyCustomer).toHaveBeenCalledTimes(row.cancelledAt ? 0 : 1);
         expect(await queue()).toEqual([]);
+    });
+
+    test('cancellation cannot backdate its result when the request expires waiting for a row lock', async () => {
+        const request = saved(await ask());
+        let pending;
+        await w.db.$transaction(async tx => {
+            await tx.$queryRaw`SELECT id FROM "FuelRequest" WHERE id = ${request.id} FOR UPDATE`;
+            pending = Promise.resolve(cancel(request));
+            // Wait for the actual competing statement, without relying on HTTP timing.
+            const deadline = Date.now() + 6000;
+            for (;;) {
+                const [state] = await tx.$queryRaw`
+                    SELECT EXISTS (
+                        SELECT 1 FROM pg_stat_activity
+                        WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                    ) AS blocked`;
+                if (state.blocked) break;
+                if (Date.now() > deadline) throw new Error('Cancellation did not contend for the request');
+                await new Promise(resolve => setTimeout(resolve, 15));
+            }
+            // Move the ten-minute window to end during the wait.
+            const end = Date.now();
+            await tx.fuelRequest.update({
+                where: { id: request.id }, data: { createdAt: new Date(end - 600000), expiresAt: new Date(end) },
+            });
+        }, { timeout: 10000 });
+        expect(await pending).toMatchObject({ status: 409, body: { code: 'REQUEST_CHANGED' } });
+        expect(await record(request)).toMatchObject({ cancelledAt: null, acknowledgedAt: null });
+        expect(await current()).toBeNull();
+        expect(await queue()).toEqual([]);
+        expect(notifyCustomer).not.toHaveBeenCalled();
     });
 
     test('expiry removes a request from the station and permits another request without acknowledging it', async () => {
