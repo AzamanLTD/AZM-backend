@@ -11,8 +11,23 @@ function kitchen() {
         findFirst: jest.fn(async () => ({ sentAt })),
         updateMany: jest.fn(async () => ({ count: 1 })),
     };
-    const service = new RestaurantOpsService({ kitchenOrder });
-    return { kitchenOrder, save: (body = edit) => service.reviseEstimate('k', 'eat', body) };
+    const db = {
+        kitchenOrder, $transaction: fn => fn(db),
+        $queryRaw: jest.fn(async ([sql]) => {
+            if (sql.includes('FROM "KitchenOrder"')) return [{ id: 'k' }];
+            if (sql.includes('FROM "BusinessProfile"')) return [{ userId: 7, isSuspended: false }];
+            if (sql.includes('FROM "BusinessEmployee"')) return [{ id: 'chef' }];
+            if (sql.includes('FROM "EmployeeRoleAssignment"')) return [{ id: 'assignment' }];
+            throw new Error('Unexpected lock');
+        }),
+        businessEmployee: { findUnique: jest.fn() },
+    };
+    const service = new RestaurantOpsService(db);
+    return {
+        db, kitchenOrder,
+        save: (body = edit, actor = { id: 7 }) =>
+            service.reviseEstimate('k', 'eat', body, { actor, context: { businessProfileId: 'eat' } }),
+    };
 }
 afterEach(() => jest.restoreAllMocks());
 
@@ -29,6 +44,34 @@ test('the ticket and the open tab must still match the reviewed workplace and ou
         },
         data: { prepTimeMinutes: 31, updatedAt: new Date(Date.now()) },
     });
+});
+
+test.each([
+    ['expired', { expiresAt: new Date(0) }],
+    ['moved', { locationId: 'south' }],
+    ['revoked', { revokes: ['restaurant.kitchen.manage'] }],
+    ['another employer', { businessProfileId: 'other' }],
+])('a grant that is %s cannot be replaced by an older stored right', async (_, change) => {
+    const { db, kitchenOrder, save } = kitchen();
+    const permissions = ['restaurant.kitchen.manage'];
+    db.businessEmployee.findUnique.mockResolvedValue({
+        id: 'chef', businessProfileId: 'eat', status: 'ACTIVE', permissions,
+        roleAssignments: [{
+            businessProfileId: 'eat', locationId: 'north',
+            role: { businessProfileId: 'eat', permissions }, ...change,
+        }],
+    });
+    await expect(save({ ...edit, actor: { id: 7 } }, { id: 9 }))
+        .rejects.toMatchObject({ statusCode: 403, code: 'WORK_ACCESS_CHANGED' });
+    expect(kitchenOrder.updateMany).not.toHaveBeenCalled();
+});
+
+test('only the server can supply the actor and an absent ticket is never written', async () => {
+    const { db, kitchenOrder, save } = kitchen();
+    await expect(save({ ...edit, actor: { id: 7 } }, null)).rejects.toMatchObject({ statusCode: 403 });
+    db.$queryRaw.mockResolvedValueOnce([]);
+    await expect(save()).rejects.toMatchObject({ statusCode: 409, code: 'TICKET_CHANGED' });
+    expect(kitchenOrder.updateMany).not.toHaveBeenCalled();
 });
 
 test('an obsolete board cannot confirm a change even if another edit wins during the write', async () => {

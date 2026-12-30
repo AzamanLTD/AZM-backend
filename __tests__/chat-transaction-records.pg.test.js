@@ -53,6 +53,18 @@ suite('Shared transaction records', () => {
         expect((await call(group.getGroupMessagesPaginated, other, { groupId })).status).toBe(403);
     });
 
+    test('a former member loses access to both the feed and the financial history', async () => {
+        const member = await db.groupMember.create({ data: { groupId, userId: other.id } });
+        const before = await call(group.getGroupMessagesPaginated, other, { groupId });
+        expect(before.data).toMatchObject({ view: 'transactions', messages: [{ id: gm.id }] });
+        await db.groupMember.update({ where: { id: member.id }, data: { removedAt: new Date() } });
+        for (const query of [{}, { view: 'transactions' }]) {
+            const denied = await call(group.getGroupMessagesPaginated, other, { groupId }, query);
+            expect(denied.status).toBe(403);
+            expect(denied.data).not.toHaveProperty('messages');
+        }
+    });
+
     test('neither a sender nor a group admin can erase a financial record', async () => {
         expect((await call(direct.deleteMessage, a, { id: dm.id })).status).toBe(409);
         for (const [context, msg] of [['friend', dm], ['group', gm]]) {
@@ -65,7 +77,15 @@ suite('Shared transaction records', () => {
     });
 
     test('expiry removes ordinary rows while retaining financial records even with a stale timer', async () => {
-        const data = { expiresAt: new Date(Date.now() - 60000) };
+        const timer = { expiresAt: new Date(Date.now() + 86400000), disappearAfterSeconds: 86400 };
+        await db.directMessage.updateMany({ where: { friendshipId }, data: timer });
+        await db.groupMessage.updateMany({ where: { groupId }, data: timer });
+        const personalFeed = await call(direct.getMessages, b, { friendshipId }, {});
+        const groupFeed = await call(group.getGroupMessagesPaginated, a, { groupId }, {});
+        expect(personalFeed.data.messages).toContainEqual(expect.objectContaining({ messageType: 'TEXT', ...timer }));
+        expect(groupFeed.data.messages).toContainEqual(expect.objectContaining({ type: 'TEXT', ...timer }));
+
+        const data = { ...timer, expiresAt: new Date(Date.now() - 60000) };
         await db.directMessage.updateMany({ where: { friendshipId }, data });
         await db.groupMessage.updateMany({ where: { groupId }, data });
         // Exercise the worker's actual expiration predicates only on our fixtures.
@@ -74,8 +94,22 @@ suite('Shared transaction records', () => {
             directMessage: { deleteMany: ({ where }) => db.directMessage.deleteMany({ where: { ...where, friendshipId } }) },
             groupMessage: { deleteMany: ({ where }) => db.groupMessage.deleteMany({ where: { ...where, groupId } }) },
         })._tick();
-        expect(await db.directMessage.findMany({ where: { friendshipId } })).toMatchObject([{ id: dm.id }]);
-        expect(await db.groupMessage.findMany({ where: { groupId } })).toMatchObject([{ id: gm.id }]);
+        expect(await db.directMessage.findMany({ where: { friendshipId } })).toMatchObject([{ id: dm.id, ...data }]);
+        expect(await db.groupMessage.findMany({ where: { groupId } })).toMatchObject([{ id: gm.id, ...data }]);
+
+        for (const query of [{}, { view: 'transactions' }]) {
+            const personal = await call(direct.getMessages, b, { friendshipId }, query);
+            const shared = await call(group.getGroupMessagesPaginated, a, { groupId }, query);
+            const durable = { expiresAt: null, disappearAfterSeconds: null };
+            expect(personal.data).toMatchObject({
+                ...query, success: true, total: 1, hasMore: false,
+                messages: [{ id: dm.id, messageType: 'TRANSFER_REQUEST', ...durable }],
+            });
+            expect(shared.data).toMatchObject({
+                ...query, success: true, nextCursor: null,
+                messages: [{ id: gm.id, type: 'SUSU_EVENT', ...durable }],
+            });
+        }
     });
 
     test('a label in ordinary text cannot pin a message', () => {

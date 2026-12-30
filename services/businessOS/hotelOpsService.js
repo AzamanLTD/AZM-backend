@@ -8,6 +8,7 @@
 const { EMPLOYEE_PEER_SELECT } = require('./employeeFields');
 const { withTaskRoom } = require('../housekeepingWrite');
 const { employeeRights } = require('../access/effectiveRights');
+const { lockWorkAuthority } = require('../access/lockWorkAuthority');
 const { scopeOf, resolveOutletScope } = require('../access/outletScope');
 const roomAvailability = require('../hotelRoomAvailability');
 const hotelRooms = require('../hotelRooms');
@@ -402,7 +403,7 @@ class HotelOpsService {
      * inspected, once per clean, and failing it needs a reason for whoever
      * must do it again.
      */
-    async inspectCompletedTask(taskId, { passed, notes, expectedCompletedAt } = {}, businessProfileId) {
+    async inspectCompletedTask(taskId, { passed, notes, expectedCompletedAt } = {}, businessProfileId, authority) {
         if (!businessProfileId) throw new Error('Business profile context is required.');
         if (typeof passed !== 'boolean') throw refusal(400, 'INSPECTION_RESULT_REQUIRED', 'Say whether the task passed or failed.');
         if (notes != null && typeof notes !== 'string') throw refusal(400, 'INVALID_NOTE', 'The inspection note must be text.');
@@ -410,13 +411,25 @@ class HotelOpsService {
         if (!passed && !reason) throw refusal(400, 'REASON_REQUIRED', 'Say why it failed, so it can be put right.');
         if (reason.length > MAX_INSPECTION_NOTE) throw refusal(400, 'NOTE_TOO_LONG', `Keep it under ${MAX_INSPECTION_NOTE} characters.`);
         return withTaskRoom(this.prisma, taskId, businessProfileId, tx =>
-            new HotelOpsService(tx)._inspectCompletedTask(taskId, { passed, reason, expectedCompletedAt }, businessProfileId));
+            new HotelOpsService(tx)._inspectCompletedTask(taskId, { passed, reason, expectedCompletedAt }, businessProfileId, authority));
     }
 
-    async _inspectCompletedTask(taskId, { passed, reason, expectedCompletedAt }, businessProfileId) {
+    async _inspectCompletedTask(taskId, { passed, reason, expectedCompletedAt }, businessProfileId, authority) {
         const where = { id: String(taskId), businessProfileId };
-        const task = await this.prisma.hotelHousekeepingTask.findFirst({ where });
+        const task = await this.prisma.hotelHousekeepingTask.findFirst({
+            where, include: { room: { select: { locationId: true, location: { select: { businessProfileId: true, isActive: true } } } } },
+        });
         if (!task) throw refusal(404, 'TASK_NOT_FOUND', 'Task not found.');
+        // A supervisor can lose this room while the inspection waits for
+        // its lock. Read the outlet from the locked room and check again.
+        const locationId = task.room?.locationId ?? null;
+        if (locationId && (task.room.location?.businessProfileId !== businessProfileId || !task.room.location.isActive)) {
+            throw refusal(409, 'HOUSEKEEPING_CHANGED', 'The room changed. Refresh your rooms.');
+        }
+        await lockWorkAuthority(this.prisma, {
+            ...authority, businessProfileId, locationId,
+            right: 'hotel.housekeeping.inspect', method: 'POST', requireStored: true,
+        });
         const notReady = () => refusal(409, 'NOT_READY_TO_INSPECT', 'Only a finished task that has not been inspected yet can be inspected.');
         if (task.status !== 'COMPLETED') throw notReady();
         // Older clients omit this. A review opened before rework must not

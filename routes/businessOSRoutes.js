@@ -1192,7 +1192,9 @@ router.post('/hotel/housekeeping/:id/complete', requirePermission('hotel.houseke
 router.post('/hotel/housekeeping/:id/inspect', requirePermission('hotel.housekeeping.inspect'), wrap(async (req, res) => {
     const svc = getServices(req);
     const bpId = await getBusinessProfileId(req);
-    const task = await svc.hotelOpsService.inspectCompletedTask(req.params.id, req.body, bpId);
+    const task = await svc.hotelOpsService.inspectCompletedTask(req.params.id, req.body, bpId, {
+        actor: req.user, context: req.businessContext,
+    });
     res.json({ success: true, task });
 }));
 
@@ -1423,6 +1425,7 @@ router.patch('/restaurant/kds/:id/estimate', requirePermission('restaurant.kitch
 }), wrap(async (req, res) => {
     const order = await getServices(req).restaurantOpsService.reviseEstimate(
         req.params.id, await getBusinessProfileId(req), req.body,
+        { actor: req.user, context: req.businessContext },
     );
     res.json({ success: true, order });
 }));

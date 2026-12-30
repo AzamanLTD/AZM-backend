@@ -102,9 +102,13 @@ test('a busy hotel keeps every inspection reachable and limits only inspected hi
     expect(board.completed.map(t => t.id)).toEqual([...ids, 'old']);
     expect(board.inspected.map(t => t.id)).toEqual(ids.slice(0, 20).map(id => 'done-' + id));
 
+    h.prisma.$queryRaw = async sql => {
+        if (sql.join('?').includes('FROM "BusinessProfile"')) return [{ userId: OWNER }];
+        return [{ id: 'room-204', updatedAt: earlier }];
+    };
     await h.ops.inspectCompletedTask('old', {
         passed: false, notes: REASON, expectedCompletedAt: earlier.toISOString(),
-    }, BIZ);
+    }, BIZ, { actor: { id: OWNER } });
     const after = await h.ops.getHousekeepingBoard(BIZ);
     expect(after.completed.map(t => t.id)).toEqual(ids);
     expect(after.inProgress).toMatchObject([{ id: 'old', inspectionNote: REASON }]);

@@ -34,6 +34,7 @@ run('a failed inspection and the room it cleaned (PostgreSQL)', () => {
         return { biz, room, task, svc: new HotelOpsService(prisma) };
     }
     const roomNow = (id) => prisma.hotelRoom.findUnique({ where: { id } });
+    const asOwner = biz => ({ actor: { id: biz.userId } });
     const fail = (svc, task, biz) => svc.inspectHousekeeping(task.id, { passed: false, inspectorId: null, notes: 'dust' }, biz.id);
 
     async function assignedClean() {
@@ -108,7 +109,7 @@ run('a failed inspection and the room it cleaned (PostgreSQL)', () => {
             expect(freed.status).toBe('AVAILABLE');
             const result = await svc.inspectCompletedTask(task.id, {
                 passed: false, notes: 'Replace the towels', expectedCompletedAt: freed.updatedAt.toISOString(),
-            }, biz.id);
+            }, biz.id, asOwner(biz));
             expect(review).toHaveBeenCalledTimes(1);
             expect(result).toMatchObject({ status: 'IN_PROGRESS', inspectionPassed: false, userId: biz.userId });
             expect((await roomNow(room.id)).status).toBe('CLEANING');
@@ -135,7 +136,7 @@ run('a failed inspection and the room it cleaned (PostgreSQL)', () => {
         try {
             await expect(svc.inspectCompletedTask(task.id, {
                 passed: false, notes: 'Dust', expectedCompletedAt: done.completedAt.toISOString(),
-            }, biz.id)).rejects.toThrow('withdrawal failed');
+            }, biz.id, asOwner(biz))).rejects.toThrow('withdrawal failed');
         } finally {
             review.mockRestore();
         }
@@ -149,7 +150,7 @@ run('a failed inspection and the room it cleaned (PostgreSQL)', () => {
         const done = await staff.completeTask(prisma, input);
         const inspect = passed => svc.inspectCompletedTask(task.id, {
             passed, notes: passed ? 'Ready' : 'Dust', expectedCompletedAt: done.completedAt.toISOString(),
-        }, biz.id);
+        }, biz.id, asOwner(biz));
         const outcomes = await Promise.allSettled([inspect(true), inspect(false)]);
         expect(outcomes.filter(r => r.status === 'fulfilled')).toHaveLength(1);
         expect(outcomes.find(r => r.status === 'rejected').reason.statusCode).toBe(409);
@@ -202,4 +203,85 @@ run('a failed inspection and the room it cleaned (PostgreSQL)', () => {
         await fail(svc, task, biz);
         expect((await roomNow(room.id)).status).toBe('AVAILABLE');
     });
+});
+
+run('a supervisor loses inspection authority while waiting for the room (PostgreSQL)', () => {
+    const w = require('./helpers/ride').rideWorld();
+    const inspect = 'hotel.housekeeping.inspect';
+    const manage = 'hotel.housekeeping.manage';
+    beforeAll(async () => {
+        process.env.DATABASE_URL = url;
+        await w.start();
+    }, 120000);
+    afterAll(w.stop, 30000);
+
+    test.each([
+        ['suspension', true],
+        ['permission removal', false],
+        ['assignment revocation', false],
+    ])('%s leaves the completed clean and room untouched', async (change, passed) => {
+        const { biz } = await w.company('Hill Lodge');
+        await w.db.businessProfile.update({ where: { id: biz.id }, data: { category: 'HOSPITALITY' } });
+        const supervisor = () => w.staff(biz, [manage, inspect], { role: 'SUPERVISOR' });
+        const first = await supervisor();
+        const second = await supervisor();
+        const completedAt = new Date();
+        const room = await w.db.hotelRoom.create({
+            data: {
+                businessProfileId: biz.id, roomNumber: '410', roomType: 'STANDARD',
+                basePriceUsdc: 60, status: 'AVAILABLE', updatedAt: completedAt,
+            },
+        });
+        const task = await w.db.hotelHousekeepingTask.create({
+            data: { businessProfileId: biz.id, roomId: room.id, taskType: 'CHECKOUT_CLEAN',
+                status: 'COMPLETED', completedAt, userId: biz.userId },
+        });
+        let assignment;
+        if (change === 'assignment revocation') {
+            const role = await w.db.businessRole.create({
+                data: { businessProfileId: biz.id, key: 'ROOM_INSPECTOR', label: 'Inspector', permissions: [manage, inspect] },
+            });
+            assignment = await w.db.employeeRoleAssignment.create({
+                data: { employeeId: first.employee.id, businessProfileId: biz.id, roleId: role.id },
+            });
+        }
+        const decide = user => w.post(user, `/hotel/housekeeping/${task.id}/inspect`, {
+            passed, notes: passed ? 'Ready' : 'Dust', expectedCompletedAt: completedAt.toISOString(),
+        });
+        let pending;
+        await w.db.$transaction(async tx => {
+            await tx.$queryRaw`SELECT id FROM "HotelRoom" WHERE id = ${room.id} FOR UPDATE`;
+            pending = Promise.resolve(decide(first));
+            // Use live lock state. The first request can open a connection
+            // after this transaction's first snapshot of pg_stat_activity.
+            const deadline = Date.now() + 6000;
+            for (;;) {
+                const [state] = await tx.$queryRaw`
+                    SELECT EXISTS (
+                        SELECT 1 FROM pg_locks
+                        WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                    ) AS blocked`;
+                if (state.blocked) break;
+                if (Date.now() > deadline) throw new Error('Inspection did not contend for the room');
+                await new Promise(resolve => setTimeout(resolve, 15));
+            }
+            if (assignment) {
+                await tx.employeeRoleAssignment.update({ where: { id: assignment.id }, data: { revokes: [inspect] } });
+            } else {
+                await tx.businessEmployee.update({
+                    where: { id: first.employee.id },
+                    data: change === 'suspension' ? { status: 'SUSPENDED' } : { permissions: [manage] },
+                });
+            }
+        }, { timeout: 10000 });
+        expect(await pending).toMatchObject({ status: 403, body: { success: false, code: 'WORK_ACCESS_CHANGED' } });
+        expect(await w.db.hotelHousekeepingTask.findUnique({ where: { id: task.id } })).toEqual(task);
+        expect(await w.db.hotelRoom.findUnique({ where: { id: room.id } })).toEqual(room);
+
+        expect(await decide(second)).toMatchObject({ status: 200, body: { success: true,
+            task: { status: passed ? 'INSPECTED' : 'IN_PROGRESS', inspectionPassed: passed },
+        } });
+        expect(await w.db.hotelRoom.findUnique({ where: { id: room.id } }))
+            .toMatchObject({ status: passed ? 'AVAILABLE' : 'CLEANING' });
+    }, 20000);
 });
