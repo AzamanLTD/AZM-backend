@@ -7564,6 +7564,14 @@ model KitchenOrder {
   allergyAlerts       String[] // ["PEANUT", "GLUTEN", "SHELLFISH"]
   specialInstructions String?  @db.VarChar(500)
 
+  // Later instructions pause the ticket until the kitchen reads the change.
+  // Acknowledgement records a handoff, never a guarantee about ingredients.
+  needsInstructionReview      Boolean   @default(false)
+  instructionChangedAt        DateTime?
+  instructionChangedById      Int?
+  instructionAcknowledgedAt   DateTime?
+  instructionAcknowledgedById Int?
+
   // Priority
   isRush Boolean @default(false)
 

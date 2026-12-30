@@ -11,6 +11,7 @@ function fixture(tabs, shifts = [1, 2, 3].map(shift), bills = []) {
     return {
         shift: { findMany: jest.fn(async () => shifts) },
         dineInTab: { findMany: jest.fn(async () => tabs) },
+        kitchenOrderItem: { findMany: jest.fn(async () => []) },
         businessNotification: { findMany: jest.fn(async () => bills) },
     };
 }
@@ -61,8 +62,34 @@ test('only the assigned waiter on this shift sees kitchen estimates alongside ur
         estimates: [{ tabId: 'a', tableName: 'Table a', ticketId: 'k', ticketNumber: 4, readyBy: new Date(+start + 840000) }],
     });
     expect((await read(db, 2)).estimates).toBeUndefined();
+    expect(db.kitchenOrderItem.findMany).toHaveBeenCalledTimes(1);
     for (const change of [{ waiterUserId: null }, { waiterUserId: 1, locationId: 'south' }]) {
         const other = fixture([{ ...tab('b'), kitchenOrders: [{ ...ticket, locationId: change.locationId || 'north' }], ...change }]);
         expect((await read(other, 1)).estimates).toBeUndefined();
+        expect(other.kitchenOrderItem.findMany).not.toHaveBeenCalled();
     }
+});
+
+test('one scoped dish read separates estimates at the same table and leaves out private ticket fields', async () => {
+    const ticket = { status: 'PREPARING', locationId: 'north', sentAt: start, prepTimeMinutes: 12 };
+    const kitchenOrders = [{ ...ticket, id: 'k1' }, { ...ticket, id: 'k2' }];
+    const db = fixture([{ ...tab('a'), kitchenOrders, waiterUserId: 1 },
+        { ...tab('b'), kitchenOrders: [{ ...ticket, id: 'elsewhere' }], waiterUserId: 2 }]);
+    db.kitchenOrderItem.findMany.mockResolvedValue([
+        { kitchenOrderId: 'k1', name: ' Jollof ', quantity: 2, modifiers: ['Private'] },
+        { kitchenOrderId: 'k2', name: 'Suya', quantity: 1 },
+        { kitchenOrderId: 'k1', name: 'Kelewele', quantity: 1 },
+        { kitchenOrderId: 'k2', name: '  ', quantity: 2 },
+        { kitchenOrderId: 'k2', name: 'Invalid', quantity: 0 },
+    ]);
+    const result = await read(db, 1);
+    expect(db.kitchenOrderItem.findMany).toHaveBeenCalledTimes(1);
+    expect(db.kitchenOrderItem.findMany.mock.calls[0][0].where).toMatchObject({
+        kitchenOrderId: { in: ['k1', 'k2'] },
+        kitchenOrder: { is: { businessProfileId: 'eat', dineInTab: { is: { waiterUserId: 1, status: 'OPEN' } } } },
+    });
+    expect(result.estimates.map(e => e.dishes)).toEqual([
+        [{ name: 'Jollof', quantity: 2 }, { name: 'Kelewele', quantity: 1 }],
+        [{ name: 'Suya', quantity: 1 }],
+    ]);
 });

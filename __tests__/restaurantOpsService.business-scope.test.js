@@ -118,7 +118,7 @@ describe('RestaurantOpsService business scoping', () => {
             .rejects.toThrow('Kitchen order not found.');
         expect(prisma.kitchenOrder.findFirst).toHaveBeenCalledWith({
             where: { id: 'order-b', businessProfileId: bpA },
-            select: { id: true, status: true, startedAt: true, locationId: true, employeeId: true, updatedAt: true },
+            select: { id: true, status: true, startedAt: true, locationId: true, employeeId: true, updatedAt: true, needsInstructionReview: true },
         });
         expect(prisma.kitchenOrder.update).not.toHaveBeenCalled();
     });
@@ -143,7 +143,7 @@ describe('RestaurantOpsService business scoping', () => {
         expect(prisma.kitchenOrder.update).toHaveBeenCalledWith({
             where: {
                 id: 'order-a', businessProfileId: bpA, status: 'NEW',
-                employeeId: null, locationId: 'east', updatedAt: new Date(100),
+                employeeId: null, locationId: 'east', updatedAt: new Date(100), needsInstructionReview: false,
             },
             data: expect.objectContaining({ employeeId: 'employee-a', status: 'PREPARING' }),
         });

@@ -75,6 +75,31 @@ function estimateFor(tab, ticket) {
     return new Date(+ticket.sentAt + ticket.prepTimeMinutes * 60000);
 }
 
+// Load only tickets this waiter may see, in one read. A ticket can have
+// several dishes at different stages. Leave out dishes already on the pass
+// and never forward customer notes, choices or allergy details in an alert.
+async function addEstimateDishes(db, businessProfileId, userId, estimates) {
+    if (!estimates.length) return;
+    const byTicket = new Map(estimates.map(estimate => [estimate.ticketId, estimate]));
+    const lines = await db.kitchenOrderItem.findMany({
+        where: {
+            kitchenOrderId: { in: [...byTicket.keys()] },
+            status: { in: ['NEW', 'PREPARING'] },
+            kitchenOrder: { is: {
+                businessProfileId, status: { in: ['NEW', 'PREPARING'] },
+                dineInTab: { is: { businessProfileId, status: 'OPEN', waiterUserId: userId } },
+            } },
+        },
+        select: { kitchenOrderId: true, name: true, quantity: true },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
+    for (const { kitchenOrderId, name, quantity } of lines) {
+        const estimate = byTicket.get(kitchenOrderId);
+        if (!estimate || !name.trim() || !Number.isInteger(quantity) || quantity < 1) continue;
+        (estimate.dishes ??= []).push({ name: name.trim(), quantity });
+    }
+}
+
 async function attention(db, businessProfileId, userId, now = new Date()) {
     const staff = await staffOnDuty(db, businessProfileId, now);
     if (!staff.some(s => s.userId === userId)) return { onDuty: false, alerts: [] };
@@ -110,6 +135,7 @@ async function attention(db, businessProfileId, userId, now = new Date()) {
             });
         }
     }
+    await addEstimateDishes(db, businessProfileId, userId, estimates);
     return { onDuty: true, alerts, ...(estimates.length ? { estimates } : {}) };
 }
 

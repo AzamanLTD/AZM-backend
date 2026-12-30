@@ -88,6 +88,8 @@ function dutyPermissions(src) {
 // ticket's actual outlet, even if the body claims a different one.
 const ticketWrites = new Set([
     'patch /restaurant/kds/:id/status',
+    'patch /restaurant/kds/:id/instructions',
+    'patch /restaurant/kds/:id/instructions/acknowledge',
     'patch /restaurant/kds/:id/item-status',
     'post /restaurant/kds/:id/bump',
     'post /restaurant/kds/:id/assign-chef',
