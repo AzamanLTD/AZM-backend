@@ -9,7 +9,7 @@
 // seat can never be sold twice, at the counter or in the app:
 //   • UNIQUE (tripId, seatId) on TransitBookingSeat is the backstop;
 //   • a seat with a live hold by anyone else is refused;
-//   • the conditional capacity update takes the trip row, so holds, app
+//   • the trip row is locked before checking capacity, so holds, app
 //     bookings and counter sales on one trip go one at a time.
 //
 // Two ways to pay:
@@ -39,7 +39,8 @@ const crypto = require('crypto');
 const fares = require('./transitFares');
 const { newBillNumber } = require('./billNumber');
 const seatHolds = require('./transitSeatHoldService');
-const { bookableSeatIds } = require('./transitSeatLayout');
+const { bookableSeats } = require('./transitSeatLayout');
+const { lockWorkAuthority } = require('./access/lockWorkAuthority');
 const { normalizeAzamanId } = require('./transitBoardingService');
 const { TRANSIT_WINDOW_MS } = require('./qrCheckInService');
 
@@ -114,7 +115,7 @@ const _assertSellable = (trip, now) => {
 const _seatList = (seatIds) => {
     if (!Array.isArray(seatIds) || seatIds.length === 0) throw _err('BAD_REQUEST', 'Pick at least one seat.');
     if (seatIds.some((s) => typeof s !== 'string' || !s.trim())) throw _err('BAD_REQUEST', 'Seat ids must be text.');
-    if (new Set(seatIds).size !== seatIds.length) throw _err('DUPLICATE_SEATS', 'Each seat can be chosen once.');
+    if (new Set(seatIds.map((s) => s.trim())).size !== seatIds.length) throw _err('DUPLICATE_SEATS', 'Each seat can be chosen once.');
     if (seatIds.length > MAX_SEATS_PER_SALE) {
         throw _err('TOO_MANY_SEATS', `At most ${MAX_SEATS_PER_SALE} seats can be sold at once.`);
     }
@@ -257,13 +258,74 @@ const _smsText = (ticket) => {
 // Selling for cash
 // =============================================================================
 
+const tripChanged = () => _err('TRIP_CHANGED', 'The departure or vehicle changed. Check the trip again.', 409);
+const cellsOf = (trip) => new Map(bookableSeats(trip.vehicle?.seatMap?.layout).map((cell) => [cell.seatId, cell]));
+
+// A departure is the exact UTC timestamp returned by the counter. Only
+// omission means that an older client did not send a review.
+function checkDeparture(trip, expectedDepartureAt, expectedVehicleId) {
+    if (expectedDepartureAt !== undefined) {
+        const date = new Date(typeof expectedDepartureAt === 'string' ? expectedDepartureAt : NaN);
+        if (!Number.isFinite(+date) || date.toISOString() !== expectedDepartureAt) {
+            throw _err('BAD_REQUEST', 'Send the reviewed departure time.');
+        }
+    }
+    if (expectedVehicleId !== undefined && (typeof expectedVehicleId !== 'string'
+        || !expectedVehicleId || expectedVehicleId.trim() !== expectedVehicleId)) {
+        throw _err('BAD_REQUEST', 'Send the reviewed vehicle ID.');
+    }
+    if ((expectedDepartureAt !== undefined && expectedDepartureAt !== trip.departureAt.toISOString())
+        || (expectedVehicleId !== undefined && expectedVehicleId !== trip.vehicleId)) throw tripChanged();
+}
+
+function checkSeatQuote(trip, seats, reviewed, quote) {
+    if (quote === undefined) return;
+    const invalid = () => _err('BAD_REQUEST', 'Send the reviewed seats and fares.');
+    if (!Array.isArray(quote) || quote.length !== seats.length) throw invalid();
+    const remaining = new Set(seats);
+    for (const line of quote) {
+        if (!line || !remaining.delete(line.seatId)
+            || !Number.isInteger(line.row) || !Number.isInteger(line.col)
+            || typeof line.fareGhs !== 'string' || !/^\d{1,12}\.\d{2}$/.test(line.fareGhs)) throw invalid();
+        const cell = reviewed.get(line.seatId);
+        if (cell.row !== line.row || cell.col !== line.col) {
+            throw _err('SEAT_MAP_CHANGED', 'A seat moved. Check the seat map again.', 409);
+        }
+        if (!fares.seatFareGhs(trip, cell).equals(line.fareGhs)) {
+            throw _err('PRICE_CHANGED', 'A seat fare changed. Check the fares again.', 409);
+        }
+    }
+}
+
+function checkSale(trip, current, seats, reviewed) {
+    if (trip.vehicleId !== current.vehicleId || +trip.departureAt !== +current.departureAt
+        || trip.origin !== current.origin || trip.destination !== current.destination) throw tripChanged();
+    if (!fares.isCediTrip(current)) {
+        throw _err('CEDI_FARE_REQUIRED', 'Set a cedi fare on this trip before selling it at the counter.', 409);
+    }
+    const cells = cellsOf(current);
+    for (const id of seats) {
+        const before = reviewed.get(id);
+        const after = cells.get(id);
+        if (!after || before.row !== after.row || before.col !== after.col
+            || before.tier !== after.tier || before.type !== after.type) {
+            throw _err('SEAT_MAP_CHANGED', 'The seat map just changed. Pick the seats again.', 409);
+        }
+    }
+    // Two tier prices can move in opposite directions without changing the total.
+    if (seats.some((id) => !fares.seatFareGhs(trip, reviewed.get(id)).equals(fares.seatFareGhs(current, cells.get(id))))) {
+        throw _err('PRICE_CHANGED', 'The fare changed. Check the seats and fares again.', 409,
+            { totalGhs: fares.priceSeatsGhs(current, seats).toFixed(2) });
+    }
+}
+
 /**
  * Sells seats for cash. The agent's own counter hold on these seats (if any)
  * is used up. Returns { booking, ticket, sms }.
  */
 const sellForCash = async (prisma, {
     tripId, businessProfileId, sellerUserId, seatIds, passengerNames = [], buyerName, buyerPhone,
-    sendSms = false, expectedTotalGhs = null, now = () => new Date(),
+    sendSms = false, expectedTotalGhs = null, expectedDepartureAt, expectedVehicleId, expectedSeats, authority, now = () => new Date(),
 }) => {
     if (!sellerUserId) throw _err('BAD_REQUEST', 'The seller is required.');
     const seats = _seatList(seatIds);
@@ -277,14 +339,15 @@ const sellForCash = async (prisma, {
     const names = seats.map((_, i) => _text((passengerNames || [])[i], 120) || null);
 
     const trip = await _ownTrip(prisma, { tripId, businessProfileId });
-    const at = now();
-    _assertSellable(trip, at.getTime());
+    checkDeparture(trip, expectedDepartureAt, expectedVehicleId);
+    _assertSellable(trip, now().getTime());
     if (!fares.isCediTrip(trip)) {
         throw _err('CEDI_FARE_REQUIRED', 'Set a cedi fare on this trip before selling it at the counter.', 409);
     }
-    const valid = bookableSeatIds(trip.vehicle && trip.vehicle.seatMap ? trip.vehicle.seatMap.layout : null);
-    const invalid = seats.filter((s) => !valid.has(s));
+    const reviewed = cellsOf(trip);
+    const invalid = seats.filter((s) => !reviewed.has(s));
     if (invalid.length) throw _err('BAD_SEATS', `Not seats on this coach: ${invalid.join(', ')}.`, 400, { seats: invalid });
+    checkSeatQuote(trip, seats, reviewed, expectedSeats);
     const fareGhs = fares.priceSeatsGhs(trip, seats);
     // The agent told the buyer a total: if the fare changed since the seat
     // map was read, refuse instead of selling at another price.
@@ -301,8 +364,21 @@ const sellForCash = async (prisma, {
     let out;
     try {
         out = await prisma.$transaction(async (tx) => {
-            // The trip row first: holds, app bookings and counter sales on this
-            // trip go one at a time from here.
+            // Use the editor's lock order. A queued sale must still match the
+            // trip, cells, fares and seller after waiting for those rows.
+            await tx.$executeRaw`SELECT id FROM "TransitTrip" WHERE id = ${trip.id} FOR UPDATE`;
+            await tx.$executeRaw`SELECT id FROM "TransitSeatMap" WHERE "vehicleId" = ${trip.vehicleId} FOR SHARE`;
+            // HTTP sales always carry the authority established by middleware.
+            if (authority) {
+                await lockWorkAuthority(tx, {
+                    actor: { id: sellerUserId, role: authority.role }, context: authority.context,
+                    businessProfileId, locationId: null, method: 'POST', right: 'transit.counter.sell', requireStored: true,
+                });
+            }
+            const current = await _ownTrip(tx, { tripId: trip.id, businessProfileId });
+            const at = now();
+            _assertSellable(current, at.getTime());
+            checkSale(trip, current, seats, reviewed);
             const capacity = await tx.transitTrip.updateMany({
                 where: {
                     id: trip.id,
@@ -314,11 +390,6 @@ const sellForCash = async (prisma, {
             });
             if (capacity.count !== 1) {
                 throw _err('TRIP_UNAVAILABLE', 'This trip is no longer taking bookings, or the seats are gone.', 409);
-            }
-            const mapNow = await tx.transitSeatMap.findUnique({ where: { vehicleId: trip.vehicleId }, select: { layout: true } });
-            const stillValid = bookableSeatIds(mapNow ? mapNow.layout : null);
-            if (seats.some((id) => !stillValid.has(id))) {
-                throw _err('SEAT_MAP_CHANGED', 'The seat map just changed. Pick the seats again.', 409);
             }
             const taken = await tx.transitBookingSeat.findMany({ where: { tripId: trip.id, seatId: { in: seats } }, select: { seatId: true } });
             if (taken.length) {
