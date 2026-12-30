@@ -14,6 +14,8 @@
 // what came goes on the shelf.
 // =============================================================================
 
+const { Prisma } = require('@prisma/client');
+const { validateReceiptTrace } = require('./receiptTrace');
 const stockMovements = require('./stockMovementService');
 const { unitsOf } = require('../retailCostService');
 const { sizesOf, sizeList, changeSize } = require('../sizeStock');
@@ -47,7 +49,27 @@ function whatCame(items, sent) {
     return came;
 }
 
-async function receivePurchaseOrder(tx, { businessProfileId, id, data, sizes = {}, came: said, actor, ipAddress }) {
+// Capture the outlet as it was at receipt. A catalogue shared across outlets
+// does not identify a physical location and must not receive invented batches.
+async function receiptLocations(tx, businessProfileId, trace, cameOf) {
+    if (trace === undefined) return new Map();
+    if (!trace || typeof trace !== 'object' || Array.isArray(trace) ||
+        !Object.keys(trace).length || Object.keys(trace).some(id => !cameOf.get(id))) {
+        refuse(400, 'INVALID_RECEIPT_TRACE', 'Add batch details only to lines that arrived.');
+    }
+    const ids = [...new Set(Object.values(trace).map(row => row?.locationId))];
+    if (ids.some(id => typeof id !== 'string' || !id || id.length > 128)) {
+        refuse(400, 'INVALID_RECEIPT_TRACE', 'Choose the receiving outlet again.');
+    }
+    const rows = await tx.$queryRaw`
+        SELECT id, label FROM "BusinessLocation"
+        WHERE "businessProfileId" = ${businessProfileId} AND "isActive" AND id IN (${Prisma.join(ids)})
+        ORDER BY id FOR SHARE`;
+    if (rows.length !== ids.length) refuse(409, 'RECEIPT_CHANGED', 'Check the receiving outlet again.');
+    return new Map(rows.map(row => [row.id, row.label]));
+}
+
+async function receivePurchaseOrder(tx, { businessProfileId, id, data, sizes = {}, came: said, receiptTrace, supplierId, actor, ipAddress }) {
     // CAS: only the first receiver flips an open PO to RECEIVED. Open
     // only, so a receive can never overtake a cancellation that landed
     // after the caller's own check.
@@ -60,6 +82,8 @@ async function receivePurchaseOrder(tx, { businessProfileId, id, data, sizes = {
     }
     const items = await tx.purchaseOrderItem.findMany({ where: { purchaseOrderId: id } });
     const cameOf = whatCame(items, said);
+    const labels = await receiptLocations(tx, businessProfileId, receiptTrace, cameOf);
+    const confirmed = {};
     const held = await stockMovements.lockProducts(tx, businessProfileId, items.map((i) => i.productId));
     const received = [];
     const didNotCome = items.filter((item) => cameOf.get(item.id) === 0).map((item) => item.id);
@@ -67,10 +91,24 @@ async function receivePurchaseOrder(tx, { businessProfileId, id, data, sizes = {
         const quantity = cameOf.get(item.id);
         await tx.purchaseOrderItem.update({ where: { id: item.id }, data: { receivedQty: quantity } });
         const product = item.productId ? held.get(item.productId) : null;
+        const traced = receiptTrace && Object.hasOwn(receiptTrace, item.id);
+        if (traced && (!product?.locationId || product.locationId !== receiptTrace[item.id].locationId)) {
+            refuse(409, 'RECEIPT_CHANGED', 'The product or its outlet changed. Open the order again.');
+        }
         if (!product || quantity === 0) continue;
         // A line ordered in packs adds packs x units per pack.
         const units = unitsOf({ ...item, quantity });
         const came = sizesOf(product) ? sizesOfLine(product, units, sizes?.[item.id]) : null;
+        if (traced) {
+            try {
+                confirmed[item.id] = validateReceiptTrace({
+                    trace: receiptTrace[item.id], locationId: product.locationId, units,
+                    sizes: came ? Object.fromEntries(came) : null,
+                });
+            } catch (err) {
+                refuse(400, 'INVALID_RECEIPT_TRACE', err.message);
+            }
+        }
         if (came) {
             for (const [size, n] of came) await changeSize(tx, { productId: product.id, size, units: n });
         } else {
@@ -86,10 +124,14 @@ async function receivePurchaseOrder(tx, { businessProfileId, id, data, sizes = {
             ...(item.unitsPerPack ? { packs: quantity, unitsPerPack: item.unitsPerPack } : {}),
             ...(quantity < item.quantity ? { ordered: item.quantity } : {}),
             ...(came ? { sizes: Object.fromEntries(came) } : {}),
+            ...(traced ? { receiptTrace: {
+                ...confirmed[item.id], locationName: labels.get(product.locationId), supplierId,
+            } } : {}),
             before, after: product.stockQty,
         });
     }
     await stockMovements.recordStockChange(tx, 'RECEIPT', { businessProfileId, actor, targetId: id, ipAddress, metadata: { lines: received, ...(didNotCome.length ? { didNotCome } : {}) } });
+    return receiptTrace ? confirmed : undefined;
 }
 
 /**
@@ -104,13 +146,17 @@ async function listPurchaseOrders(prisma, businessProfileId) {
     const ids = [...new Set(orders.filter(open).flatMap((o) => o.items.map((i) => i.productId)).filter(Boolean))];
     if (ids.length === 0) return orders;
     const products = new Map((await prisma.businessProduct.findMany({
-        where: { businessProfileId, id: { in: ids } }, select: { id: true, imageUrls: true, stockQty: true, sizeStock: true, variants: true },
+        where: { businessProfileId, id: { in: ids } }, select: { id: true, imageUrls: true, stockQty: true, sizeStock: true, variants: true,
+            location: { select: { businessProfileId: true, id: true, label: true, isActive: true } } },
     })).map((p) => [p.id, p]));
     return orders.map((order) => (!open(order) ? order : {
         ...order,
         items: order.items.map((item) => {
             const product = products.get(item.productId);
-            return { ...item, photoUrl: stockMovements.photoOf(product), sizes: sizeList(product)?.map((s) => s.name) ?? null };
+            const outlet = product?.location;
+            const trace = outlet?.isActive && outlet.businessProfileId === businessProfileId
+                ? { receiptTrace: { locationId: outlet.id, locationName: outlet.label } } : {};
+            return { ...item, ...trace, photoUrl: stockMovements.photoOf(product), sizes: sizeList(product)?.map((s) => s.name) ?? null };
         }),
     }));
 }

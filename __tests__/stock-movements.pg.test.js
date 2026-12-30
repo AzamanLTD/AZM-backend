@@ -265,6 +265,82 @@ run('shop stock movements (PostgreSQL)', () => {
         expect([bad.status, bad.body.code]).toEqual([400, 'INVALID_PO_PACK']);
     });
 
+    const outletFor = biz => db.businessLocation.create({ data: {
+        businessProfileId: biz.id, label: 'Osu', address: 'Main Street',
+    } });
+
+    test('a partial pack receipt keeps its original outlet and splits without rewriting old history', async () => {
+        const p = await addProduct(A.biz, A.owner, 4);
+        const outlet = await outletFor(A.biz);
+        await db.businessProduct.update({ where: { id: p.id }, data: { locationId: outlet.id } });
+        const po = await makePO([{ productId: p.id, productName: p.name, unitCostGhs: '10.00', quantity: 4, unitsPerPack: 6 }]);
+        const item = po.items[0].id;
+        const listed = await api('get', '/purchase-orders');
+        expect(listed.body.purchaseOrders[0].items[0].receiptTrace).toEqual({ locationId: outlet.id, locationName: outlet.label });
+        const trace = { locationId: outlet.id, batches: [
+            { quantity: 5, batch: 'A-123', bestBefore: '2028-01-02' },
+            { quantity: 7, batch: 'B-456' },
+        ] };
+        const body = { status: 'RECEIVED', came: { [item]: 2 }, receiptTrace: { [item]: trace } };
+        const path = `/purchase-orders/${po.id}`;
+        const saved = await api('patch', path, body);
+        expect([saved.status, saved.body.receiptTrace]).toEqual([200, body.receiptTrace]);
+        expect((await api('patch', path, body)).status).toBe(400);
+        expect(await stockOf(p.id)).toBe(16);
+        await db.businessLocation.update({ where: { id: outlet.id }, data: { label: 'Renamed' } });
+        const { movements } = await history('?type=RECEIPT');
+        expect(movements[0].lines[0]).toMatchObject({
+            change: 12, receiptTrace: { ...trace, locationName: 'Osu', supplierId: supplier.id },
+        });
+    });
+
+    test('size splits must match the exact physical units, even when the grand total matches', async () => {
+        const p = await addProduct(A.biz, A.owner, 4);
+        const outlet = await outletFor(A.biz);
+        await db.businessProduct.update({ where: { id: p.id }, data: {
+            locationId: outlet.id, variants: [{ name: 'S' }, { name: 'M' }],
+            sizeStock: { group: 'Size', left: { S: 3, M: 1 } },
+        } });
+        const po = await makePO([{ productId: p.id, productName: p.name, unitCostGhs: '10.00', quantity: 3 }]);
+        const item = po.items[0].id;
+        const receive = small => api('patch', `/purchase-orders/${po.id}`, {
+            status: 'RECEIVED', sizes: { [item]: { S: 2, M: 1 } },
+            receiptTrace: { [item]: { locationId: outlet.id, batches: [
+                { size: 'S', quantity: small, batch: 'S-1' },
+                { size: 'M', quantity: 3 - small, batch: 'M-1' },
+            ] } },
+        });
+        expect((await receive(1)).status).toBe(400);
+        expect(await stockOf(p.id)).toBe(4);
+        expect((await receive(2)).status).toBe(200);
+        const saved = await db.businessProduct.findUnique({ where: { id: p.id } });
+        expect(saved.sizeStock.left).toEqual({ S: 5, M: 2 });
+        expect(saved.stockQty).toBe(7);
+    });
+
+    test('unmatched quantities, foreign outlets and reassigned lines roll back the entire receipt', async () => {
+        const p = await addProduct(A.biz, A.owner, 5);
+        const outlet = await outletFor(A.biz);
+        const foreign = await outletFor(B.biz);
+        const po = await makePO([{ productId: p.id, productName: p.name, unitCostGhs: '10.00', quantity: 2 }]);
+        const item = po.items[0].id;
+        const path = `/purchase-orders/${po.id}`;
+        const receive = (locationId, quantity, line = item) => api('patch', path, {
+            status: 'RECEIVED', receiptTrace: { [line]: { locationId, batches: [{ quantity, batch: 'AA' }] } },
+        });
+        expect((await receive(outlet.id, 2)).status).toBe(409);
+        await db.businessProduct.update({ where: { id: p.id }, data: { locationId: outlet.id } });
+        expect((await receive(outlet.id, 1)).status).toBe(400);
+        expect((await receive(outlet.id, 2, 'unknown')).status).toBe(400);
+        expect((await receive(foreign.id, 2)).status).toBe(409);
+        await db.businessLocation.update({ where: { id: outlet.id }, data: { isActive: false } });
+        expect((await receive(outlet.id, 2)).status).toBe(409);
+        expect(await stockOf(p.id)).toBe(5);
+        expect((await history('?type=RECEIPT')).movements).toHaveLength(0);
+        expect((await setPO(po.id, 'RECEIVED')).status).toBe(200);
+        expect(await stockOf(p.id)).toBe(7);
+    });
+
     test('4. cancelled stays cancelled and received stays received', async () => {
         const p = await addProduct(A.biz, A.owner, 1);
         const line = { productId: p.id, productName: p.name, quantity: 5, unitCostGhs: '1.00' };
