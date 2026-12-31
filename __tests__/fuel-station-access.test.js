@@ -74,10 +74,19 @@ test.each([
     const api = stationApp(['*'], [{ ...grant('a', right), ...change }]);
     await api.get('/fuel/stations').expect('Cache-Control', 'no-store').expect(403);
     await api.get('/fuel/requests').expect('Cache-Control', 'no-store').expect(403);
+    await api.get('/fuel/stations/a/requests/request').expect('Cache-Control', 'no-store').expect(403);
     await api.post('/fuel/stations/a/requests/request/acknowledge').expect(403);
     await api.put('/fuel/stations/a/grades/PETROL').expect(403);
     await api.put('/fuel/grades/PETROL/price').expect(403);
 });
+
+test.each(['', 'bad', 'X'.repeat(161), 'a&cursor=b', Buffer.from('42:invalid id').toString('base64url')])(
+    'an invalid station continuation cannot silently reset the queue %#', async cursor => {
+        const api = stationApp([], [grant('a', right)]);
+        const result = await api.get(`/fuel/requests?cursor=${cursor}`).expect('Cache-Control', 'no-store').expect(400);
+        expect(result.body).toMatchObject({ success: false, code: 'INVALID_CURSOR' });
+    },
+);
 
 test('stored station rights still work for an employee without assignments', async () => {
     const api = stationApp([right], []);

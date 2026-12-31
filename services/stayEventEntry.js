@@ -85,7 +85,12 @@ async function admit(db, req) {
     }, { isolationLevel: 'ReadCommitted' });
 }
 
-const fields = { id: true, businessProfileId: true, caption: true, eventStartsAt: true, eventEndsAt: true };
+// Include the room in both live reports and final snapshots. The story ID
+// still identifies the event when two rooms have identical schedules.
+const fields = {
+    id: true, businessProfileId: true, caption: true, eventLocation: true,
+    eventStartsAt: true, eventEndsAt: true,
+};
 
 async function totals(tx, rows) {
     if (!rows.length) return [];
@@ -144,7 +149,15 @@ async function report(db, req) {
             select: { metadata: true },
         });
         const events = await totals(tx, rows);
-        const ended = saved.map(s => s.metadata).filter(m => m?.businessProfileId === businessProfileId);
+        // Older snapshots have no room. Expose only the report fields from
+        // audit metadata, even if more context is recorded in the future.
+        const ended = saved.map(s => s.metadata)
+            .filter(m => m?.businessProfileId === businessProfileId)
+            .map(m => ({
+                id: m.id, businessProfileId, caption: m.caption, eventLocation: m.eventLocation ?? null,
+                eventStartsAt: m.eventStartsAt, eventEndsAt: m.eventEndsAt,
+                attending: m.attending, admitted: m.admitted,
+            }));
         return { asOf: now, events: [...events, ...ended] };
     }, { isolationLevel: 'RepeatableRead' });
 }

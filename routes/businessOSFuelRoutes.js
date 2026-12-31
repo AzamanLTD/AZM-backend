@@ -48,6 +48,7 @@ module.exports = function register(router, requirePermission, getBusinessProfile
         },
     });
     router.get('/fuel/requests', accessible, route(requests.queue));
+    router.get('/fuel/stations/:locationId/requests/:id', here, route(requests.readRequest));
     router.post('/fuel/stations/:locationId/requests/:id/acknowledge', here, route(requests.acknowledge));
     router.get('/fuel/stations', accessible, route(async (prisma, { businessProfileId }, req) => ({
         ...await board.listStations(prisma, { businessProfileId, only: req.fuelStations || null }),
