@@ -955,11 +955,30 @@ describe('Ordered storefront sections', () => {
         });
 });
 
-describe('optional storefront welcome', () => {
+describe('mandatory storefront welcome', () => {
     const signature = { version: 1, template: 'signature', palette: 'brand', motion: 'settle' };
     const curtain = { version: 1, template: 'curtain', palette: 'logo', motion: 'reveal' };
 
-    test.each(Object.keys(EXPECTED_TEMPLATES))('%s serves the published welcome and brand together, then honours opt-out', async category => {
+    test.each(Object.keys(EXPECTED_TEMPLATES))('%s gets a welcome even if the business never edited the style', async category => {
+        const { publish, publicRead, publicRender, stored, state } = lab({ category });
+        const before = copy(stored());
+        await publish();
+        const snapshot = copy(state.versions[0]);
+        const result = (await publicRender().expect(200)).body.data;
+        expect(result.experience.welcome).toEqual(signature);
+        expect((await publicRead().expect(200)).body.data.welcome).toEqual(signature);
+        expect(snapshot.layoutJson.experience).toEqual(before);
+        expect(state.versions[0]).toEqual(snapshot);
+        for (const welcome of [null, false, { enabled: false }]) {
+            const original = { welcome, welcomePlacement: 'left' };
+            const effective = normalizeExperienceBlueprint(original, category);
+            expect(effective.welcome).toEqual(signature);
+            expect(effective).not.toHaveProperty('welcomePlacement');
+            expect(original).toEqual({ welcome, welcomePlacement: 'left' });
+        }
+    });
+
+    test.each(Object.keys(EXPECTED_TEMPLATES))('%s serves the published welcome and brand together, then resets legacy opt-outs to Signature', async category => {
         const { business, get, save, publishFromStudio, publicRead, publicRender } = lab({ category });
         const brand = {
             logoUrl: 'https://example.test/logo.png', coverPhotoUrl: 'https://example.test/cover.png',
@@ -980,11 +999,11 @@ describe('optional storefront welcome', () => {
         await save({ welcome: null }).expect(200);
         expect((await publicRender()).body.data.experience).toMatchObject(welcome);
         await publishFromStudio('publish-safe').expect(200);
-        const disabled = (await publicRender().expect(200)).body.data;
-        expect(disabled.business).toMatchObject({ category, ...brand });
-        expect(disabled.experience).not.toHaveProperty('welcome');
-        expect(disabled.experience).not.toHaveProperty('welcomePlacement');
-        expect(disabled.experience).toEqual((await publicRead().expect(200)).body.data);
+        const reset = (await publicRender().expect(200)).body.data;
+        expect(reset.business).toMatchObject({ category, ...brand });
+        expect(reset.experience.welcome).toEqual(signature);
+        expect(reset.experience).not.toHaveProperty('welcomePlacement');
+        expect(reset.experience).toEqual((await publicRead().expect(200)).body.data);
     });
 
     test('an in-flight render cannot restore an old welcome after the business republishes', async () => {
@@ -1084,15 +1103,15 @@ describe('optional storefront welcome', () => {
         expect((await publicRead()).body.data.welcomePlacement).toBe('center');
     });
 
-    test('clearing the welcome removes placement and cannot leave a choice for a later welcome', async () => {
+    test('resetting the welcome removes old placement and permits a fresh choice on the default', async () => {
         const { save, stored } = lab({ experience: { welcome: signature, welcomePlacement: 'left' } });
         const cleared = await save({ welcome: null });
-        expect(cleared.body.data).not.toHaveProperty('welcome');
+        expect(cleared.body.data.welcome).toEqual(signature);
         expect(cleared.body.data).not.toHaveProperty('welcomePlacement');
         await save({ welcomePlacement: 'left' });
-        expect(stored()).not.toHaveProperty('welcomePlacement');
+        expect(stored()).toMatchObject({ welcome: signature, welcomePlacement: 'left' });
         await save({ welcome: curtain });
-        expect(stored()).not.toHaveProperty('welcomePlacement');
+        expect(stored()).toMatchObject({ welcome: curtain, welcomePlacement: 'left' });
     });
 
     test.each(['right', 'left ', 'CENTER', false, 1, ['left'], { position: 'left' }].map(value => [value]))(
@@ -1109,21 +1128,22 @@ describe('optional storefront welcome', () => {
         },
     );
 
-    test('cached orphan placement cannot activate a header', async () => {
+    test('cached orphan placement cannot change the default logo position', async () => {
         const { prisma, publish, publicRead } = lab();
         await publish();
         const cached = await renderStorefront(prisma, BIZ);
+        delete cached.experience.welcome;
         cached.experience.welcomePlacement = 'left';
         const data = (await publicRead()).body.data;
-        expect(data).not.toHaveProperty('welcome');
+        expect(data.welcome).toEqual(signature);
         expect(data).not.toHaveProperty('welcomePlacement');
     });
 
     test.each(Object.keys(EXPECTED_TEMPLATES))('%s can use every welcome on the default storefront', async category => {
         const { get, save, stored, state, publicRead, prisma } = lab({ category });
         const initial = (await get()).body.data;
-        expect(initial.defaults).not.toHaveProperty('welcome');
-        expect(initial.blueprint).not.toHaveProperty('welcome');
+        expect(initial.defaults.welcome).toEqual(signature);
+        expect(initial.blueprint.welcome).toEqual(signature);
         for (const template of ['signature', 'curtain']) {
             for (const palette of ['brand', 'logo']) {
                 for (const motion of ['settle', 'reveal']) {
@@ -1144,30 +1164,32 @@ describe('optional storefront welcome', () => {
         expect((await get()).body.data.blueprint.welcome).toEqual(curtain);
     });
 
-    test('older clients preserve the welcome, and clearing it requires a current draft and publication', async () => {
+    test('older clients preserve the welcome, and resetting it requires a current draft and publication', async () => {
         const { get, save, publish, publicRead, stored, business } = lab();
         business.businessMeta.experienceBlueprint = { welcome: curtain };
-        const saved = await save({ presentation: look(), welcome: signature });
+        const saved = await save({ presentation: look(), welcome: curtain });
         await save({ presentation: null });
         expect(stored()).not.toHaveProperty('presentation');
-        expect(stored().welcome).toEqual(signature);
+        expect(stored().welcome).toEqual(curtain);
         const stale = await save({ expectedUpdatedAt: saved.body.draftUpdatedAt, welcome: null });
         expect(stale.status).toBe(409);
         await publish();
-        expect((await publicRead()).body.data.welcome).toEqual(signature);
+        expect((await publicRead()).body.data.welcome).toEqual(curtain);
         await get();
-        expect((await save({ welcome: null })).body.data).not.toHaveProperty('welcome');
+        expect((await save({ welcome: null })).body.data.welcome).toEqual(signature);
         await save({ motion: { tempo: 'QUICK' } });
-        expect(stored()).not.toHaveProperty('welcome');
-        expect((await publicRead()).body.data.welcome).toEqual(signature);
+        expect(stored().welcome).toEqual(signature);
+        expect((await publicRead()).body.data.welcome).toEqual(curtain);
         await publish();
         await invalidateCache(BIZ);
-        expect((await publicRead()).body.data).not.toHaveProperty('welcome');
-        expect((await get()).body.data.blueprint).not.toHaveProperty('welcome');
+        expect((await publicRead()).body.data.welcome).toEqual(signature);
+        expect((await get()).body.data.blueprint.welcome).toEqual(signature);
     });
 
     test.each([
         ...Object.keys(signature).map(field => [`missing ${field}`, { ...signature, [field]: undefined }]),
+        ['a disabled flag', false],
+        ['an off switch', { ...signature, enabled: false }],
         ['an array', [signature]],
         ['a scalar', 'signature'],
         ['a version string', { ...signature, version: '1' }],
@@ -1180,7 +1202,7 @@ describe('optional storefront welcome', () => {
         ['a logo override', { ...signature, logoUrl: 'https://example.invalid/other.png' }],
         ['a service instruction', { ...signature, serviceMode: 'DELIVERY' }],
         ['a prototype key', { ...signature, ['__proto__']: {} }],
-    ])('refuses %s atomically and omits it on old public snapshots', async (_name, welcome) => {
+    ])('refuses %s atomically and replaces it with Signature on old public snapshots', async (_name, welcome) => {
         const prior = { presentation: look(), welcome: curtain };
         const { save, state, stored, publicRead, get } = lab({ experience: prior });
         const response = await save({ presentation: null, welcome });
@@ -1191,7 +1213,7 @@ describe('optional storefront welcome', () => {
         state.rows.set('PUBLISHED', { ...state.rows.get('DRAFT'), status: 'PUBLISHED',
             layoutJson: { tiles: [], experience: { ...prior, welcome } } });
         const published = (await publicRead()).body.data;
-        expect(published).not.toHaveProperty('welcome');
+        expect(published.welcome).toEqual(signature);
         expect(published.presentation).toEqual(look());
         expect((await get()).body.data.blueprint.welcome).toEqual(curtain);
     });
@@ -1220,17 +1242,17 @@ describe('optional storefront welcome', () => {
         await expect(saveExperienceBlueprint(prisma, BIZ, { welcome: { ...signature, grade: 'PETROL' } }))
             .rejects.toMatchObject({ code: 'INVALID_WELCOME', statusCode: 400 });
         expect(tx.businessProfile.update).toHaveBeenCalledTimes(1);
-        expect(await saveExperienceBlueprint(prisma, BIZ, { welcome: null })).not.toHaveProperty('welcome');
+        expect((await saveExperienceBlueprint(prisma, BIZ, { welcome: null })).welcome).toEqual(signature);
         expect(row.businessMeta.other).toBe(true);
     });
 
-    test('an unsupported cached welcome is omitted without losing the rest of the published snapshot', async () => {
+    test('an unsupported cached welcome falls back to Signature without losing the rest of the published snapshot', async () => {
         const { prisma, publish, publicRead } = lab({ experience: { presentation: look(), welcome: signature } });
         await publish();
         const cached = await renderStorefront(prisma, BIZ);
         cached.experience.welcome.version = 42;
         const result = await publicRead();
-        expect(result.body.data).not.toHaveProperty('welcome');
+        expect(result.body.data.welcome).toEqual(signature);
         expect(result.body.data.presentation).toEqual(look());
     });
 });
