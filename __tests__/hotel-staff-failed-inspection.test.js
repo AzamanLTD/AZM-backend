@@ -47,6 +47,7 @@ function hotel(taskRows) {
         if (k === 'OR') return v.some((w) => matches(row, w));
         if (k === 'businessProfileId_userId') return matches(row, v);
         if (v && typeof v === 'object' && !(v instanceof Date)) {
+            if ('equals' in v) return require('node:util').isDeepStrictEqual(row[k], v.equals);
             if ('not' in v) return row[k] !== v.not;
             if ('in' in v) return v.in.includes(row[k]);
             if ('gte' in v) return row[k] != null && row[k] >= v.gte;
@@ -104,6 +105,107 @@ function hotel(taskRows) {
 const roomsOf = (h, userId) => staff.myRooms(h.prisma, { userId, businessProfileId: BIZ });
 const EFUAS = { employeeId: 'emp-efua', userId: EFUA };
 const cleaned = (o = {}) => ({ id: 'back', status: 'COMPLETED', completedAt: new Date(), ...EFUAS, ...o });
+
+describe('reviewing a housekeeping checklist at Finish', () => {
+    const version = '2026-12-30T11:22:33.456Z';
+    const items = () => [{ task: '  Beds ', done: false, priority: 2 }, { task: 'Bins', done: true }];
+    const active = () => ({ id: 'live', ...EFUAS, status: 'IN_PROGRESS', updatedAt: new Date(version),
+        description: 'Guest request', checklistItems: items() });
+    const review = () => ({ roomId: 'room-204', version, items: [{ task: 'Beds', done: true }, { task: 'Bins', done: true }] });
+    const input = { taskId: 'live', userId: EFUA, businessProfileId: BIZ, note: ' Cleaned  again ' };
+
+    test('only my active, valid task exposes the version and reading it writes nothing', async () => {
+        const h = hotel([active(), { ...active(), id: 'queued', status: 'PENDING' },
+            { ...active(), id: 'open', employeeId: null, userId: null, status: 'PENDING' }]);
+        const { mine, open } = await roomsOf(h, EFUA);
+        expect(mine.find(t => t.id === 'live')).toMatchObject({ checklistVersion: version, checklistItems: items() });
+        const board = await h.ops.getHousekeepingBoard(BIZ);
+        expect(board.inProgress.find(t => t.id === 'live')).toMatchObject({ checklistVersion: version });
+        expect(board.pending.find(t => t.id === 'queued')).not.toHaveProperty('checklistVersion');
+        expect(mine.find(t => t.id === 'queued')).not.toHaveProperty('checklistVersion');
+        expect(open[0]).not.toHaveProperty('checklistVersion');
+        expect((await roomsOf(h, YAW)).mine).toEqual([]);
+        expect(h.tasks[0]).toMatchObject(active());
+    });
+    test.each([null, [], [{ task: ' ', done: false }], ['Beds'], [{ task: 'Beds', done: 1 }], [null]]
+        .map(value => [value]))('cannot review malformed or empty stored items %p', async checklistItems => {
+        const h = hotel([{ ...active(), checklistItems }]);
+        expect((await roomsOf(h, EFUA)).mine[0]).not.toHaveProperty('checklistVersion');
+        await expect(staff.finishTask(h.forWrites, { ...input, checklistReview: review() }))
+            .rejects.toMatchObject({ code: 'HOUSEKEEPING_CHANGED' });
+        expect(h.tasks[0].status).toBe('IN_PROGRESS');
+    });
+    test('Finish saves checked states once and preserves the original server labels and fields', async () => {
+        const h = hotel([active()]);
+        const checklistReview = review();
+        checklistReview.items[0].priority = 9;
+        const db = { $transaction: jest.fn(work => work(h.forWrites)) };
+        const finish = () => staff.finishTask(db, { ...input, checklistReview });
+        const result = await finish();
+        expect(result).toMatchObject({ description: 'Guest request · Cleaned again', status: 'COMPLETED',
+            checklistItems: [{ task: '  Beds ', done: true, priority: 2 }, { task: 'Bins', done: true }] });
+        expect(result).not.toHaveProperty('checklistVersion');
+        expect(db.$transaction).toHaveBeenCalledTimes(1);
+        await expect(finish()).rejects.toMatchObject({ code: 'NOT_YOUR_TASK' });
+        expect(h.tasks[0].description).toBe('Guest request · Cleaned again');
+    });
+    test('omitting the review still supports earlier phones and records no checklist evidence', async () => {
+        const h = hotel([active()]);
+        const result = await staff.finishTask(h.forWrites, input);
+        expect(result).toMatchObject({ status: 'COMPLETED', checklistItems: items() });
+    });
+    test.each([
+        ['null', () => null],
+        ['missing version', r => ({ ...r, version: undefined })],
+        ['empty', r => ({ ...r, items: [] })],
+        ['unchecked', r => { r.items[0].done = false; return r; }],
+        ['string flag', r => { r.items[1].done = 'true'; return r; }],
+        ['blank', r => { r.items[1].task = ' '; return r; }],
+        ['malformed', r => { r.items[0] = null; return r; }],
+    ])('rejects %s evidence without writing', async (_, change) => {
+        const h = hotel([active()]);
+        await expect(staff.finishTask(h.forWrites, { ...input, checklistReview: change(review()) }))
+            .rejects.toMatchObject({ statusCode: 400, code: 'INVALID_CHECKLIST_REVIEW' });
+        expect(h.tasks[0]).toMatchObject(active());
+    });
+    test.each([
+        ['stale version', r => { r.version = new Date(0).toISOString(); }],
+        ['wrong room', r => { r.roomId = 'another'; }],
+        ['out of order', r => r.items.reverse()],
+        ['missing item', r => r.items.pop()],
+        ['extra item', r => r.items.push(r.items[0])],
+        ['changed label', r => { r.items[1].task = 'Beds'; }],
+    ])('rejects %s before changing the task or releasing the room', async (_, change) => {
+        const h = hotel([active()]);
+        const checklistReview = review();
+        change(checklistReview);
+        await expect(staff.finishTask(h.forWrites, { ...input, checklistReview }))
+            .rejects.toMatchObject({ statusCode: 409, code: 'HOUSEKEEPING_CHANGED' });
+        expect(h.tasks[0]).toMatchObject(active());
+        expect((await h.prisma.hotelRoom.findFirst()).status).toBe('CLEANING');
+    });
+    test('losing the conditional update keeps the room unavailable', async () => {
+        const h = hotel([active()]);
+        const save = h.forWrites.hotelHousekeepingTask.updateMany;
+        h.forWrites.hotelHousekeepingTask.updateMany = async args => {
+            expect(args.where).toMatchObject({ id: 'live', businessProfileId: BIZ, employeeId: EFUAS.employeeId,
+                roomId: 'room-204', updatedAt: new Date(version), checklistItems: { equals: items() } });
+            h.tasks[0].updatedAt = new Date();
+            return save(args);
+        };
+        await expect(staff.finishTask(h.forWrites, { ...input, checklistReview: review() }))
+            .rejects.toMatchObject({ statusCode: 409, code: 'HOUSEKEEPING_CHANGED' });
+        expect(h.tasks[0].status).toBe('IN_PROGRESS');
+        expect((await h.prisma.hotelRoom.findFirst()).status).toBe('CLEANING');
+    });
+    test.each([[YAW, 'NOT_YOUR_TASK'], [WAITER, 'WORK_ACCESS_CHANGED']])(
+        'having the version gives user %i no additional rights', async (userId, code) => {
+            const h = hotel([active()]);
+            await expect(staff.finishTask(h.forWrites, { ...input, userId, checklistReview: review() }))
+                .rejects.toMatchObject({ code });
+            expect(h.tasks[0]).toMatchObject(active());
+        });
+});
 
 describe('outlet changes while housekeeping waits', () => {
     test.each(['finishTask', 'completeTask'])('%s refuses to finish work after a room moves', async method => {

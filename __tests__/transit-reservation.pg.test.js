@@ -380,6 +380,26 @@ run('reserve seats and pay the operator (PostgreSQL)', () => {
         expect((await confirm(owner, id, { paid: true, method: 'CASH' })).status).toBe(409);
     });
 
+    test('a receipt recorded after review rules out a whole-fare sale and a silent release', async () => {
+        const { owner, biz, ama, trip } = await seed();
+        const id = (await reserve(ama, trip.id, ['1A'])).body.booking.id;
+        expect((await confirm(owner, id, { paid: false })).status).toBe(200);
+        const original = await prisma.transitBooking.findUnique({ where: { id } });
+        await prisma.outsidePayment.create({ data: {
+            billId: id, kind: 'SEAT', business: biz.id, payer: ama.id, owner: owner.id,
+            amount: original.amountGhs, status: 'PROBLEM', received: '5.37',
+        } });
+        const paid = await confirm(owner, id, { paid: true, method: 'CASH' });
+        expect([paid.status, paid.body.code]).toEqual([409, 'SEAT_PAYMENT_REVIEW']);
+        const released = await request(app).post(`/api/business-os/transit/reservations/${id}/release`)
+            .set('Authorization', as(owner)).send({});
+        expect([released.status, released.body.code]).toEqual([409, 'SEAT_PAYMENT_REVIEW']);
+        expect(await prisma.transitBooking.findUnique({ where: { id } })).toMatchObject({
+            status: 'CONFIRMED', metadata: original.metadata,
+        });
+        expect(await prisma.businessLedgerEntry.count({ where: { sourceId: id } })).toBe(0);
+    });
+
     test('V11. counter staff release unpaid seats, and never paid ones', async () => {
         const { owner, biz, ama, trip } = await seed();
         const kofi = await seedUser(prisma, { availableBalance: 0 });

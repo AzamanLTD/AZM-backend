@@ -61,7 +61,7 @@ run('hotel staff on their phones (real PostgreSQL)', () => {
         process.env.CLOUDINARY_CLOUD_NAME = 'demo';
         process.env.SERVER_BASE_URL = 'https://api.azaman.test';
         delete process.env.RENDER_EXTERNAL_URL;
-        db = new PrismaClient();
+        db = new PrismaClient({ datasources: { db: { url } } });
         app = express();
         app.use(express.json());
         app.set('prisma', db);
@@ -288,6 +288,48 @@ run('hotel staff on their phones (real PostgreSQL)', () => {
         // Towels are not a clean: the room waiting for its clean stays CLEANING.
         expect((await db.hotelRoom.findUnique({ where: { id: h.r305.id } })).status).toBe('CLEANING');
         expect((await request(app).post(`/api/business-os/hotel/housekeeping/${towels.id}/done`).send({})).status).toBe(409);
+    });
+
+    test('review at Finish rejects a stale snapshot and commits the checks, note and photo with the room', async () => {
+        const h = await seedHotel();
+        const efua = await h.staffOf('HOUSEKEEPER');
+        const yaw = await h.staffOf('HOUSEKEEPER');
+        const roomId = h.r204.id;
+        const checklistItems = [{ task: ' Beds ', done: false, source: 'template' }, { task: 'Floor', done: true }];
+        const where = { id: roomId };
+        await db.hotelRoom.update({ where, data: { status: 'CLEANING' } });
+        const { id } = await db.hotelHousekeepingTask.create({ data: {
+            businessProfileId: h.profile.id, roomId, taskType: 'CHECKOUT_CLEAN', checklistItems,
+        } });
+        const base = '/api/business-os/hotel/housekeeping';
+        as(efua.user);
+        const take = await request(app).post(`${base}/${id}/take`).send({}).expect(200);
+        const read = async () => (await request(app).get(`${base}/mine`).expect(200)).body.data.mine.find(t => t.id === id);
+        const first = await read();
+        expect(first.checklistVersion).toEqual(expect.any(String));
+        expect(first.checklistVersion).toBe(take.body.data.checklistVersion);
+        const photoUrl = 'https://api.azaman.test/uploads/after.jpg';
+        const finish = version => request(app).post(`${base}/${id}/done`).send({
+            note: 'All done', photoUrl, checklistReview: { roomId, version,
+                items: [{ task: 'Beds', done: true }, { task: 'Floor', done: true }] },
+        });
+        await db.hotelHousekeepingTask.update({ where: { id }, data: {
+            description: 'Fresh sheets', updatedAt: new Date(+new Date(first.checklistVersion) + 1000),
+        } });
+        expect((await finish(first.checklistVersion).expect(409)).body.code).toBe('HOUSEKEEPING_CHANGED');
+        const current = await read();
+        as(yaw.user);
+        await finish(current.checklistVersion).expect(409);
+        const stored = () => db.hotelHousekeepingTask.findUnique({ where: { id } });
+        expect(await stored()).toMatchObject({ status: 'IN_PROGRESS', checklistItems, afterPhotoUrl: null });
+        expect((await db.hotelRoom.findUnique({ where })).status).toBe('CLEANING');
+        as(efua.user);
+        const done = await finish(current.checklistVersion).expect(200);
+        expect(done.body.data).not.toHaveProperty('checklistVersion');
+        await finish(current.checklistVersion).expect(409);
+        expect(await stored()).toMatchObject({ status: 'COMPLETED', description: 'Fresh sheets · All done',
+            afterPhotoUrl: photoUrl, checklistItems: [{ task: ' Beds ', done: true, source: 'template' }, checklistItems[1]] });
+        expect((await db.hotelRoom.findUnique({ where })).status).toBe('AVAILABLE');
     });
 
     test('H5: only a clean frees the room, and only its last open clean', async () => {

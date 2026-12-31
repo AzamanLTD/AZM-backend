@@ -10,10 +10,11 @@ const TURN_MS = 120000;
 
 // Use the open clock record, including late starts. Never infer attendance
 // from a schedule, a device near the restaurant, or ownership alone.
-async function staffOnDuty(db, businessProfileId, now, required = rights) {
+async function staffOnDuty(db, businessProfileId, now, required = rights, { strictAssignments = false } = {}) {
     const rows = await db.shift.findMany({
         where: { businessProfileId, status: { in: ['CLOCKED_IN', 'LATE'] },
-            clockInTime: { not: null }, clockOutTime: null, employee: { status: 'ACTIVE', businessProfileId } },
+            clockInTime: strictAssignments ? { lte: now } : { not: null }, clockOutTime: null,
+            employee: { status: 'ACTIVE', businessProfileId } },
         select: { id: true, employeeId: true, userId: true, locationId: true, employee: { select: {
             userId: true, businessProfileId: true, permissions: true, role: true, status: true,
             roleAssignments: { include: { role: true } },
@@ -24,13 +25,16 @@ async function staffOnDuty(db, businessProfileId, now, required = rights) {
     for (const { id: shiftId, employeeId, userId, locationId, employee } of rows) {
         if (employee.userId !== userId || employee.businessProfileId !== businessProfileId || employee.status !== 'ACTIVE') continue;
         const keys = normalizePermissions(employee.permissions || []);
-        if (!(employee.permissions || []).includes('*') && !required.some(k => keys.includes(k))) continue;
-        const effective = employeeRights(employee, now);
+        const stored = key => keys.includes(key) || (employee.permissions || []).includes('*');
+        if (!required.some(stored)) continue;
+        const effective = employeeRights(employee, now, { strictAssignments });
         const scope = scopeOf(effective);
         if (!staff.has(userId)) staff.set(userId, { userId, load: 0, can: [], shifts: [] });
         staff.get(userId).shifts.push({ shiftId, locationId, employeeId, role: employee.role });
-        staff.get(userId).can.push(id => (!locationId || locationId === id)
-            && (effective.source === 'stored' || required.some(k => scope.can(k, id))));
+        // Additional grants must come from this shift's employee and outlet.
+        staff.get(userId).can.push((id, also = []) => (!locationId || locationId === id)
+            && ((!strictAssignments && effective.source === 'stored') || required.some(k => scope.can(k, id)))
+            && also.every(k => stored(k) && scope.can(k, id)));
     }
     return [...staff.values()];
 }

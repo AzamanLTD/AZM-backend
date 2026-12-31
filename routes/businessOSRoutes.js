@@ -1195,7 +1195,7 @@ router.post('/hotel/housekeeping/:id/complete', requirePermission('hotel.houseke
     const bpId = await getBusinessProfileId(req);
     const task = await hotelStaff.completeTask(svc.prisma, {
         taskId: req.params.id, userId: req.user.id, businessProfileId: bpId, asOwner: Boolean(await require('../services/businessActor').testingOwnerId(svc.prisma, req, bpId)),
-        notes: req.body?.notes, photoProofUrl: req.body?.photoProofUrl, app: req.app,
+        notes: req.body?.notes, photoProofUrl: req.body?.photoProofUrl, checklistReview: req.body?.checklistReview, app: req.app,
         authority: { actor: req.user, context: req.businessContext, locationId: req.access?.outletId },
     });
     res.json({ success: true, task });

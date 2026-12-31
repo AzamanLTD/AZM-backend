@@ -233,3 +233,58 @@ describe('Fuel station activity stays separate from assigned duties', () => {
         },
     );
 });
+
+describe('outlet-scoped shift evidence', () => {
+    function branch(category, rights, locationId = 'north') {
+        const db = fixture(category, ['*']);
+        db.shift.findFirst.mockResolvedValue({ id: input.shiftId, locationId });
+        const job = { id: 'job', businessProfileId: 'east', userId: 7, businessProfile: { category },
+            roleAssignments: [{ locationId: 'north', role: { permissions: rights } }] };
+        db.businessEmployee.findFirst.mockResolvedValue(job);
+        return { db, job };
+    }
+
+    test('schedule actions carry intent independently of translated labels and both Eat queues use the active outlet', async () => {
+        const { db } = branch('FOOD_BEVERAGE', ['restaurant.dinein.manage']);
+        const result = await shiftBrief(db, input, now);
+        expect(result.metrics.map(m => m.source)).toEqual(['LATER_TODAY', 'COVER_REQUESTS', undefined, undefined]);
+        expect(db.dineInTab.count.mock.calls[0][0].where).toMatchObject({ locationId: 'north', waiterUserId: 7 });
+        expect(db.kitchenOrder.count.mock.calls[0][0].where).toMatchObject({ locationId: 'north', employeeId: 'job' });
+    });
+
+    test('housekeeping follows the room in the active business and outlet', async () => {
+        const { db } = branch('HOSPITALITY', ['hotel.housekeeping.manage']);
+        await shiftBrief(db, input, now);
+        expect(db.hotelHousekeepingTask.count.mock.calls[0][0].where).toMatchObject({
+            employeeId: 'job', room: { is: { businessProfileId: 'east', locationId: 'north' } },
+        });
+    });
+
+    test.each(['expired', 'other', 'unassigned', 'revoked'])('legacy wildcard cannot revive %s outlet access', async reason => {
+        const { db, job } = branch('HOSPITALITY', ['hotel.housekeeping.manage']);
+        const grant = job.roleAssignments[0];
+        job.permissions = ['*'];
+        if (reason === 'expired') grant.expiresAt = now;
+        if (reason === 'other') grant.locationId = 'south';
+        if (reason === 'unassigned') db.shift.findFirst.mockResolvedValue({ id: input.shiftId, locationId: null });
+        if (reason === 'revoked') grant.revokes = ['hotel.housekeeping.manage'];
+        const data = await shiftBrief(db, input, now);
+        expect(data.metrics).toHaveLength(2);
+        expect(db.hotelHousekeepingTask.count).not.toHaveBeenCalled();
+        expect(resolvePermissions).not.toHaveBeenCalled();
+    });
+
+    test('only complete counts at this outlet participate in the responsibility lookup', async () => {
+        const { db } = branch('RETAIL', ['retail.view']);
+        const count = (id, ...ids) => ({ id, createdById: 7, items: ids.map(productId => ({ productId })) });
+        db.stockCount.findMany = jest.fn().mockResolvedValue([
+            count('other', 'b'), count('mixed', 'a', 'b'), count('empty'), count('here', 'a'), count('sent', 'a'),
+        ]);
+        db.businessProduct = { findMany: jest.fn().mockResolvedValue([{ id: 'a' }]) };
+        db.dutyHandover = { findMany: jest.fn().mockResolvedValue([{ jobId: 'sent', toUserId: 12 }]) };
+        const result = await shiftBrief(db, input, now);
+        expect(db.businessProduct.findMany.mock.calls[0][0].where).toMatchObject({ businessProfileId: 'east', locationId: 'north' });
+        expect(db.dutyHandover.findMany.mock.calls[0][0].where.jobId.in).toEqual(['here', 'sent']);
+        expect(result.items).toEqual([{ text: 'Stock counts: 1' }]);
+    });
+});

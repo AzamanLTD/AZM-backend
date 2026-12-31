@@ -1,7 +1,9 @@
 'use strict';
 
 const { staffOnDuty } = require('./floorAttention');
-const { usernames, announceFloor } = require('./dineInFloorService');
+const { usernames, announceFloor, ASSIGN_RIGHT } = require('./dineInFloorService');
+const floorStaff = (tx, businessProfileId, now) =>
+    staffOnDuty(tx, businessProfileId, now, undefined, { strictAssignments: true });
 const reject = (statusCode, code, message) => Object.assign(new Error(message), { statusCode, code });
 const changed = () => reject(409, 'HANDOVER_CHANGED', 'This handover changed. Refresh the floor.');
 const unavailable = () => reject(503, 'HANDOVERS_UNAVAILABLE', 'Table handovers are unavailable.');
@@ -48,9 +50,20 @@ function current(h, tab, staff, now) {
 
 // The manager sees only unresolved tables, without either party's
 // explanation or contact details. The latest offer supersedes earlier ones.
-async function unresolved(tx, businessProfileId, staff, now) {
+async function unresolved(tx, businessProfileId, userId, staff, now) {
+    const owner = await tx.businessProfile.findFirst({ where: { id: businessProfileId, userId }, select: { id: true } });
+    const outlets = new Set();
+    if (!owner) {
+        const worker = staff.find(w => w.userId === userId);
+        worker?.shifts.forEach((s, i) => {
+            if (s.shiftId && s.employeeId && s.locationId && ['MANAGER', 'SUPERVISOR'].includes(s.role) &&
+                worker.can[i](s.locationId, [ASSIGN_RIGHT])) outlets.add(s.locationId);
+        });
+        if (!outlets.size) return [];
+    }
     const tabs = await tx.dineInTab.findMany({
-        where: { businessProfileId, status: open, waiterUserId: { not: null } }, select: columns,
+        where: { businessProfileId, status: open, waiterUserId: { not: null },
+            ...(!owner && { locationId: { in: [...outlets] } }) }, select: columns,
     });
     if (!tabs.length) return [];
     const latest = await tx.floorHandover.findMany({
@@ -61,19 +74,22 @@ async function unresolved(tx, businessProfileId, staff, now) {
     const alerts = [];
     for (const h of latest) {
         const t = byId.get(h.tabId);
-        if (!t || t.locationId !== h.locationId || t.waiterUserId !== h.fromUserId ||
+        if (!t || (!owner && !outlets.has(t.locationId)) || t.locationId !== h.locationId || t.waiterUserId !== h.fromUserId ||
             t.waiterAssignedAt?.getTime() !== h.assignedAt?.getTime()) continue;
-        if (h.status === 'DECLINED' || (h.status === 'PENDING' && !current(h, t, staff, now))) {
-            alerts.push({ tabId: t.id, waiterUserId: t.waiterUserId, ...venueLabel(t) });
-        }
+        let reason = h.status;
+        if (h.status === 'PENDING') {
+            if (current(h, t, staff, now)) continue;
+            reason = h.expiresAt <= now ? 'EXPIRED' : 'SHIFT_UNAVAILABLE';
+        } else if (h.status !== 'DECLINED' && h.status !== 'EXPIRED') continue;
+        alerts.push({ tabId: t.id, waiterUserId: t.waiterUserId, ...venueLabel(t), reason });
     }
     return alerts;
 }
 
 async function list(db, businessProfileId, userId, { canAssign = false } = {}) {
     return run(db, async (tx, now) => {
-        const staff = await staffOnDuty(tx, businessProfileId, now);
-        const review = canAssign ? await unresolved(tx, businessProfileId, staff, now) : [];
+        const staff = await floorStaff(tx, businessProfileId, now);
+        const review = canAssign ? await unresolved(tx, businessProfileId, userId, staff, now) : [];
         if (!staff.some(s => s.userId === userId)) return { offers: [], eligible: [], review };
         const pending = await tx.floorHandover.findMany({ where: {
             businessProfileId, status: 'PENDING', expiresAt: { gt: now },
@@ -126,7 +142,7 @@ async function offer(db, businessProfileId, userId, { tabId, toUserId }) {
     const offered = await run(db, async (tx, now) => {
         const tab = await table(tx, businessProfileId, tabId);
         if (tab?.waiterUserId !== userId) throw changed();
-        const staff = await staffOnDuty(tx, businessProfileId, now);
+        const staff = await floorStaff(tx, businessProfileId, now);
         const fromShiftId = shift(staff, userId, tab.locationId);
         const toShiftId = shift(staff, toUserId, tab.locationId);
         if (!fromShiftId || !toShiftId) throw changed();
@@ -162,7 +178,7 @@ async function decide(db, businessProfileId, userId, { id, decision }) {
         const h = await tx.floorHandover.findFirst({ where });
         if (!h) throw changed();
         const tab = await table(tx, businessProfileId, h.tabId);
-        const staff = await staffOnDuty(tx, businessProfileId, now);
+        const staff = await floorStaff(tx, businessProfileId, now);
         if (!current(h, tab, staff, now)) throw changed();
         const updated = await tx.floorHandover.updateMany({ where, data: { status, decidedAt: now } });
         if (updated.count !== 1) throw changed();

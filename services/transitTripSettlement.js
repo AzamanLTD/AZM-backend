@@ -194,6 +194,11 @@ const tripReport = async (prisma, { tripId, businessProfileId }) => {
     const cash = _total();
     const paidDirect = _total();
     const toCollect = _total();
+    const partialReceived = _total();
+    // Only a business acknowledgement changes the balance. An upload or
+    // proposed amount alone is not money received. There is one SEAT record
+    // per booking, already scoped to this operator.
+    const receiptByBooking = new Map(payments.map(p => [p.billId, p]));
     let amountUnknown = 0;
     for (const b of live) {
         const amount = _ghs(b.amountGhs);
@@ -202,8 +207,23 @@ const tripReport = async (prisma, { tripId, businessProfileId }) => {
         const counterCash = channelOf(b) === 'COUNTER' && _meta(b.metadata).paidBy === 'CASH';
         if (counterCash) { _add(cash, amount); continue; }
         if (!b.escrowId) {
-            if (directPaymentOf(b)) _add(paidDirect, amount);
-            else if (b.status !== 'NO_SHOW') _add(toCollect, amount);
+            const fare = b.currency === 'GHS' && amount?.gte(0) ? amount : null;
+            if (directPaymentOf(b)) _add(paidDirect, fare);
+            else if (b.status !== 'NO_SHOW') {
+                const proof = receiptByBooking.get(b.id);
+                const received = proof ? _ghs(proof.received) : D0();
+                const bill = proof ? _ghs(proof.amount) : fare;
+                // An inconsistent receipt is a reconciliation issue. Never
+                // fall back to requesting the entire fare from the passenger.
+                if (!fare || !received || received.lt(0) || received.gt(fare) ||
+                    !bill?.eq(fare) || proof?.refundState) {
+                    _add(toCollect, null);
+                    _add(partialReceived, null);
+                } else {
+                    _add(partialReceived, received);
+                    _add(toCollect, fare.minus(received));
+                }
+            }
             continue;
         }
         const payment = paymentOf(b.escrowId ? escrowStatus.get(b.escrowId) : null);
@@ -251,7 +271,7 @@ const tripReport = async (prisma, { tripId, businessProfileId }) => {
             // null (unknown), never GH₵0.
             amountUnknown,
         },
-        direct: { currency: 'GHS', paid: _out(paidDirect), toCollect: _out(toCollect) },
+        direct: { currency: 'GHS', paid: _out(paidDirect), partialReceived: _out(partialReceived), toCollect: _out(toCollect) },
     };
 };
 
