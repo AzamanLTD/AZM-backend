@@ -44,7 +44,7 @@ function database() {
     businessStorefrontLayout: {
       findUnique: jest.fn(async () => ({
         layoutJson: { tiles: [], experience: db.revision === 1
-          ? { welcome: { version: 1, template: 'signature', palette: 'brand', motion: 'settle' } }
+          ? { welcome: { version: 1, template: 'curtain', palette: 'logo', motion: 'reveal' } }
           : {} },
         theme: {}, publishedAt: db.revision,
       })),
@@ -55,6 +55,19 @@ function database() {
   return db;
 }
 
+test('a legacy cached page receives the default without reading the database or rewriting the cache', async () => {
+  const { entries, client } = sharedStore();
+  const db = database();
+  const legacy = JSON.stringify({ business: { category: 'RETAIL' }, experience: { welcomePlacement: 'left' }, publishedAt: 1 });
+  entries.set(payload, legacy);
+  const result = await worker(client).renderStorefront(db, shop);
+  expect(result.experience.welcome).toEqual({ version: 1, template: 'signature', palette: 'brand', motion: 'settle' });
+  expect(result.experience).not.toHaveProperty('welcomePlacement');
+  expect(result.publishedAt).toBe(1);
+  expect(entries.get(payload)).toBe(legacy);
+  expect(db.businessStorefrontLayout.findUnique).not.toHaveBeenCalled();
+});
+
 function block() {
   let start, release;
   const started = new Promise(resolve => { start = resolve; });
@@ -62,7 +75,7 @@ function block() {
   return { started, release, pause: () => { start(); return released; } };
 }
 
-test('a second visitor after remote opt-out starts a new read even on the worker still rendering the original', async () => {
+test('a second visitor after a remote reset starts a new read even on the worker still rendering the original', async () => {
   const { entries, client } = sharedStore();
   const a = worker(client);
   const b = worker(client);
@@ -78,8 +91,8 @@ test('a second visitor after remote opt-out starts a new read even on the worker
   const later = a.renderStorefront(db, shop);
   slow.release([]);
   const [old, current] = await Promise.all([original, later]);
-  expect(old.experience.welcome.template).toBe('signature');
-  expect(current.experience).not.toHaveProperty('welcome');
+  expect(old.experience.welcome).toEqual({ version: 1, template: 'curtain', palette: 'logo', motion: 'reveal' });
+  expect(current.experience.welcome).toEqual({ version: 1, template: 'signature', palette: 'brand', motion: 'settle' });
   expect(JSON.parse(entries.get(payload)).publishedAt).toBe(2);
   expect(entries.has(ticket)).toBe(false);
   expect(oldTicket).toBeTruthy();

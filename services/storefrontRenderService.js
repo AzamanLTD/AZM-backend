@@ -162,9 +162,9 @@ function withBrandAccent(tokenSet, brandAccentColor) {
 async function renderStorefront(prisma, businessProfileId) {
   const cacheKey = getCacheKey(businessProfileId);
   const { value: cached, ticket } = await getCached(cacheKey);
-  // Another server version can fill the shared cache with a welcome that
-  // this version does not support. Apply the same public read rules on hits.
-  if (cached?.experience && (Object.hasOwn(cached.experience, 'welcome') || Object.hasOwn(cached.experience, 'welcomePlacement'))) {
+  // Older workers can have cached a storefront without a welcome. Apply
+  // the same style defaults and validation as on a fresh published read.
+  if (cached?.experience || cached?.business?.category) {
     return {
       ...cached,
       experience: experienceBlueprintService.normalizeExperienceBlueprint(cached.experience, cached.business?.category),

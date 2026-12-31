@@ -109,6 +109,7 @@ const PRESENTATION_FIELDS = Object.freeze([
 ]);
 // The welcome is independent of the page template. Artwork and brand colours
 // still come from the store's existing identity, never from this setting.
+const DEFAULT_WELCOME = Object.freeze({ version: 1, template: 'signature', palette: 'brand', motion: 'settle' });
 const WELCOME_OPTIONS = Object.freeze({
   version: Object.freeze([1]),
   template: Object.freeze(['signature', 'curtain']),
@@ -178,12 +179,18 @@ function presetForCategory(category) {
   }
 }
 
+function defaultWelcome(category) {
+  return Object.hasOwn(PRESENTATION_TEMPLATES, categoryKey(category)) ? { ...DEFAULT_WELCOME } : undefined;
+}
+
 function defaultsForCategory(category) {
   const key = categoryKey(category);
   const options = categoryOptions(key);
+  const welcome = defaultWelcome(key);
   const base = {
     schemaVersion: EXPERIENCE_BLUEPRINT_VERSION,
     preset: presetForCategory(key),
+    ...(welcome ? { welcome } : {}),
     navigation: {
       mode: options.navigationModes[0],
       showProgress: true,
@@ -351,7 +358,7 @@ function readComponents(value, presentation, category) {
 function welcomeProblem(value, category, schemaVersion = EXPERIENCE_BLUEPRINT_VERSION) {
   if (schemaVersion !== EXPERIENCE_BLUEPRINT_VERSION) return 'Welcome requires a supported experience blueprint version.';
   if (!Object.hasOwn(PRESENTATION_TEMPLATES, categoryKey(category))) return 'Welcome is not available for this business category.';
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return 'welcome must be an object, or null to clear it.';
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 'welcome must be a style object, or null to restore the default style.';
   if (Object.keys(value).some((field) => !Object.hasOwn(WELCOME_OPTIONS, field))) return 'welcome has a field that is not supported.';
   for (const [field, allowed] of Object.entries(WELCOME_OPTIONS)) {
     if (!Object.hasOwn(value, field)) return `welcome.${field} is required.`;
@@ -386,9 +393,9 @@ function invalidSave(message, code) {
  * `components` follows the same rules (400 INVALID_COMPONENTS), checked against
  * the business category: no presentation means no components either.
  *
- * `welcome` can be used with the default storefront. Only an explicit null
- * clears it, even if this save removes the selected presentation. A legacy
- * editor can change the welcome without losing the logo placement.
+ * Every launch storefront has a welcome, independent of its presentation.
+ * Legacy editors can reset it to the default style and centered logo with
+ * null. Omitting it keeps the existing style and placement.
  */
 function blueprintForSave(input, stored, category) {
   const raw = asPlainObject(input);
@@ -418,7 +425,7 @@ function blueprintForSave(input, stored, category) {
   }
   const suppliedWelcome = Object.hasOwn(raw, 'welcome') && raw.welcome !== undefined;
   const previousWelcome = readWelcome(before, category);
-  const welcome = suppliedWelcome ? raw.welcome : previousWelcome;
+  const welcome = suppliedWelcome ? raw.welcome : (previousWelcome ?? defaultWelcome(category));
   if (suppliedWelcome && welcome !== null) {
     const problem = welcomeProblem(welcome, category, raw.schemaVersion);
     if (problem) throw invalidSave(problem, 'INVALID_WELCOME');
@@ -442,7 +449,12 @@ function normalizeExperienceBlueprint(input, category) {
   const presentation = readPresentation(raw.presentation, key);
   const styling = readStyling(raw.styling, presentation);
   const components = readComponents(raw.components, presentation, key);
-  const welcome = readWelcome(raw, key);
+  const savedWelcome = readWelcome(raw, key);
+  // Apply the default on read for pre-welcome and previously opted-out pages.
+  // Never trust a placement detached from a recognized style or interpret a
+  // future blueprint as if it were a current one.
+  const welcome = savedWelcome ?? (raw.schemaVersion === undefined || raw.schemaVersion === EXPERIENCE_BLUEPRINT_VERSION
+    ? defaults.welcome : undefined);
 
   return {
     schemaVersion: EXPERIENCE_BLUEPRINT_VERSION,
@@ -485,7 +497,7 @@ function normalizeExperienceBlueprint(input, category) {
     },
     ...(presentation ? { presentation } : {}),
     ...(welcome ? { welcome } : {}),
-    ...(welcome && WELCOME_PLACEMENTS.includes(raw.welcomePlacement) ? { welcomePlacement: raw.welcomePlacement } : {}),
+    ...(savedWelcome && WELCOME_PLACEMENTS.includes(raw.welcomePlacement) ? { welcomePlacement: raw.welcomePlacement } : {}),
     ...(styling ? { styling } : {}),
     ...(components ? { components } : {}),
     ...(components && validSections(raw.sections) ? { sections: raw.sections } : {}),
