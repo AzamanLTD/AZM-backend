@@ -102,8 +102,15 @@ exports.addCustomerItem = async (prisma, opts) => addCustomerItemAtomically(pris
 });
 
 exports.finalizeTab = async (prisma, opts) => {
-    const result = await service(prisma, opts).finalizeTab(opts.tabId, opts.businessProfileId);
-    await notify(prisma, opts, result, 'DINE_IN_TAB_FINALIZED', { tabId: opts.tabId, totalAmount: result?.grandTotalUsdc ?? result?.subtotalUsdc });
+    const dineIn = service(prisma, opts);
+    const result = opts.verifyRoom
+        ? await dineIn.finalizeTab(opts.tabId, opts.businessProfileId, opts.verifyRoom)
+        : await dineIn.finalizeTab(opts.tabId, opts.businessProfileId);
+    await notify(prisma, opts, result, 'DINE_IN_TAB_FINALIZED', {
+        tabId: opts.tabId,
+        totalAmount: result?.currency === 'GHS' ? result.grandTotalGhs : result?.grandTotalUsdc ?? result?.subtotalUsdc,
+        metadata: result?.currency === 'GHS' ? { currency: 'GHS' } : undefined,
+    });
     return result;
 };
 

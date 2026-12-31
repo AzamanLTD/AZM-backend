@@ -366,6 +366,92 @@ run('the room bill (real PostgreSQL)', () => {
         expect(late.status).toBe(409);
     });
 
+    test('only the hotel desk can send the exact reviewed room bill to its guest', async () => {
+        const h = await seedHotel();
+        const stay = await walkIn(h, await seedUser('g'));
+        const added = await staff(h, 'post', `${stay.id}/charges`, { productId: h.jollof.id, quantity: 2 });
+        const bill = added.body.data;
+        const ids = bill.items.map((item) => item.id);
+        const review = { expectedRoomId: h.room.id, expectedTabId: bill.tabId,
+            expectedItemIds: ids, expectedTotalGhs: bill.totals.totalGhs };
+        const bring = (changes = {}) => staff(h, 'post', `${stay.id}/finalize`, { ...review, ...changes });
+        await expect(require('../services/dineInTabService').finalizeTab(db, {
+            tabId: bill.tabId, businessProfileId: h.profile.id,
+        })).rejects.toThrow('Tab not found');
+        expect((await bring({ expectedRoomId: null })).status).toBe(400);
+        expect((await bring({ expectedItemIds: ids.concat(ids[0]) })).status).toBe(400);
+        expect((await bring({ expectedTabId: 'other' })).body.code).toBe('BILL_CHANGED');
+        expect((await bring({ expectedRoomId: 'other' })).body.code).toBe('STAY_CHANGED');
+        expect((await bring({ expectedTotalGhs: '1.00' })).body.code).toBe('BILL_CHANGED');
+        const replacement = newKey();
+        await db.dineInTabItem.update({ where: { id: ids[1] }, data: { id: replacement } });
+        expect((await bring()).body.code).toBe('BILL_CHANGED');
+        expect((await db.dineInTab.findUnique({ where: { id: bill.tabId } })).status).toBe('OPEN');
+        const fresh = ids.map((id, i) => i === 1 ? replacement : id).reverse();
+        expect((await bring({ expectedItemIds: fresh })).body.data.status).toBe('FINALIZED');
+        expect((await bring({ expectedItemIds: fresh })).status).toBe(409);
+    });
+
+    test('the reviewed hotel tax survives a later rate change, direct MoMo confirmation and receipt history', async () => {
+        const { TABLE } = require('../services/outsidePayments/kinds');
+        const h = await seedHotel();
+        const guest = await seedUser('tax');
+        const stay = await walkIn(h, guest);
+        const businessProfileId = h.profile.id;
+        const tax = await db.businessTaxPreset.create({
+            data: { businessProfileId, name: 'Hotel tax', type: 'PERCENTAGE', value: '5', isDefault: true },
+        });
+        const rate = value => db.businessTaxPreset.update({ where: { id: tax.id }, data: { value } });
+        const added = await staff(h, 'post', `${stay.id}/charges`, { productId: h.jollof.id, quantity: 2 });
+        const { tabId, items, totals } = added.body.data;
+        const bring = expectedTotalGhs => staff(h, 'post', `${stay.id}/finalize`, {
+            expectedRoomId: h.room.id, expectedTabId: tabId, expectedItemIds: items.map(item => item.id), expectedTotalGhs,
+        });
+        const deskBill = async () => (await staff(h, 'get', `${stay.id}/bill`)).body.data;
+        const guestBill = async () => (await bill(guest, stay.id)).body.data;
+        const tab = () => db.dineInTab.findUniqueOrThrow({ where: { id: tabId } });
+        const due = () => db.$transaction(tx => TABLE.load(tx, tabId, { lock: true }));
+        const expected = { subtotalGhs: '924.70', taxTotalGhs: '92.47', totalGhs: '1017.17' };
+
+        // An OPEN bill follows the current preset. An out-of-date review cannot freeze it.
+        await rate('10');
+        expect((await bring(totals.totalGhs)).body.code).toBe('BILL_CHANGED');
+        expect(await deskBill()).toMatchObject({ status: 'OPEN', totals: expected });
+        expect((await bring(expected.totalGhs)).body.data).toMatchObject({ status: 'FINALIZED', totals: expected });
+        const issued = await tab();
+        expect([issued.subtotalGhs, issued.taxTotalGhs, issued.grandTotalGhs].map(v => v.toFixed(2)))
+            .toEqual(['924.70', '92.47', '1017.17']);
+
+        await rate('15');
+        expect(await guestBill()).toMatchObject({ status: 'FINALIZED', totals: expected });
+        expect(await due()).toMatchObject({ amount: expected.totalGhs, open: true, payer: guest.id, blocked: null });
+
+        // Use the room's real outside-payment adapter, reloading it under the
+        // confirmation lock as the merchant review does, without sending any money.
+        await rate('20');
+        await db.$transaction(async tx => {
+            const current = await TABLE.load(tx, tabId, { lock: true });
+            expect(current.amount).toBe(expected.totalGhs);
+            await TABLE.confirm(tx, current, { method: 'MOMO', actor: { id: h.owner.id }, now: new Date(), test: false });
+        });
+        await rate('25');
+        const receipt = { status: 'PAID', paymentMethod: 'MOMO', settled: true, totals: expected };
+        expect(await guestBill()).toMatchObject(receipt);
+        expect(await deskBill()).toMatchObject(receipt);
+        expect(await due()).toMatchObject({ paid: true, open: false, amount: expected.totalGhs });
+        asUser(guest);
+        const shared = await request(app).get(`/api/shared-bills/dine-in/${tabId}`).expect(200);
+        expect(shared.body.totals).toMatchObject(expected);
+        const entries = await db.businessLedgerEntry.findMany({
+            where: { businessProfileId, sourceId: tabId, sourceType: 'DINE_IN_OUTSIDE' },
+        });
+        expect(entries).toHaveLength(1);
+        expect(entries[0].amountGhs.toFixed(2)).toBe(expected.totalGhs);
+        expect(entries[0].metadata).toMatchObject({
+            paidOutsideAzaman: true, paymentMethod: 'MOMO', subtotal: expected.subtotalGhs, taxTotal: expected.taxTotalGhs,
+        });
+    });
+
     test('a desk cash review binds room, tab and exact lines even at the same total', async () => {
         const h = await seedHotel();
         const stay = await walkIn(h, await seedUser('g'));

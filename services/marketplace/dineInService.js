@@ -278,7 +278,7 @@ class DineInService {
         return { success: true };
     }
 
-    async finalizeTab(tabId, expectedBusinessProfileId = null) {
+    async finalizeTab(tabId, expectedBusinessProfileId = null, verifyRoom = null) {
         for (let attempt = 0; attempt < SERIALIZABLE_RETRY_LIMIT; attempt += 1) {
             try {
                 const finalized = await this.prisma.$transaction(async (tx) => {
@@ -290,6 +290,9 @@ class DineInService {
                         throw new Error('Tab not found.');
                     }
                     if (tab.status !== 'OPEN') throw new Error('Tab is not OPEN.');
+                    // A restaurant operator cannot bring a hotel bill via a table action.
+                    if (tab.reservationId && !verifyRoom) throw new Error('Tab not found.');
+                    const roomTotals = verifyRoom ? await verifyRoom(tx, tab) : null;
                     // A direct receipt can arrive after the desk preflight. Read it
                     // again in the transaction that would collect the same nights.
                     if (tab.reservationId && tab.status === 'OPEN') {
@@ -332,8 +335,9 @@ class DineInService {
                             closedAt: new Date(),
                             // Cedis in the cedi columns at 2dp; the USDC columns
                             // stay at their zero defaults.
-                            grandTotalGhs: totalQ,
+                            grandTotalGhs: roomTotals ? new Prisma.Decimal(roomTotals.totalGhs) : totalQ,
                             subtotalGhs: totalQ,
+                            ...(roomTotals ? { taxTotalGhs: new Prisma.Decimal(roomTotals.taxTotalGhs) } : {}),
                         } : {
                             status: 'FINALIZED',
                             closedAt: new Date(),

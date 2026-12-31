@@ -13,6 +13,9 @@ const { externalPaymentsOnly: stop } = require('./externalPaymentsOnly');
 // directly is noted as owed back, and money Azaman still holds may always go back.
 const STOPPED_POSTS = Object.freeze([
     '/business-os/transit/trips/:id/settle',
+    // This hold asks the passenger to pay from a wallet to get a ticket.
+    // Refuse it before seats are held or the payment invitation is sent.
+    '/business-os/transit/counter/wallet-holds',
     '/vaults/:id/auto-rule', '/vaults/:id/yield/toggle-auto',
     '/savings/goals/:id/deposit', '/savings/goals/:id/withdraw',
     '/cross-border-susu/contribute', '/cross-border-susu/payout',

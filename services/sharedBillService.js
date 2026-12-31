@@ -183,11 +183,28 @@ async function tabTotals(client, tab) {
     if (tab.currency !== 'GHS') {
         throw fail(409, 'BILL_NOT_IN_CEDIS', 'Only a bill in cedis can be shared or sent to a friend.');
     }
+    // Receipt totals belong to the sale. In particular a settled bill can
+    // include a tip that is not part of either the subtotal or the tax.
+    if (tab.reservationId && ['PAID', 'CLOSED'].includes(tab.status)
+        && tab.subtotalGhs != null && tab.taxTotalGhs != null && tab.grandTotalGhs != null) {
+        return { subtotal: q2(tab.subtotalGhs), taxTotal: q2(tab.taxTotalGhs), total: q2(tab.grandTotalGhs) };
+    }
     const unpriced = tab.items.filter((item) => lineGhs(item) == null);
     if (unpriced.length) {
         throw fail(409, 'GHS_PRICE_UNAVAILABLE', `${unpriced.length} item(s) on this bill have no cedi price. Please ask a waiter.`);
     }
     const subtotal = tab.items.reduce((sum, item) => sum.plus(lineGhs(item)), new Prisma.Decimal(0));
+    // The hotel's offer is fixed when the desk brings the bill. Tax changes
+    // apply to the next open bill, never to one already in front of the guest.
+    if (tab.reservationId && tab.status === 'FINALIZED' && tab.taxTotalGhs != null) {
+        const taxTotal = q2(tab.taxTotalGhs);
+        const total = q2(subtotal.plus(taxTotal));
+        if (tab.subtotalGhs == null || tab.grandTotalGhs == null
+            || !subtotal.eq(tab.subtotalGhs) || !total.eq(tab.grandTotalGhs)) {
+            throw fail(409, 'BILL_CHANGED', 'Ask the front desk to check the latest room bill.');
+        }
+        return { subtotal: q2(subtotal), taxTotal, total };
+    }
     const tax = await saleTax.computeDefaultSaleTax(client, tab.businessProfileId, subtotal, 'GHS');
     const taxTotal = q2(tax.taxTotal);
     return { subtotal: q2(subtotal), taxTotal, total: q2(subtotal.plus(taxTotal)) };

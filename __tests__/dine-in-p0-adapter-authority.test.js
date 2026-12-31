@@ -1,6 +1,7 @@
 'use strict';
 
 const mockNotifyDineInEvent = jest.fn().mockResolvedValue(null);
+const mockFinalize = jest.fn();
 const mockAddItem = jest.fn();
 const mockAddCustomerItem = jest.fn();
 const mockRemoveItem = jest.fn();
@@ -20,11 +21,23 @@ jest.mock('../services/dineInTabMutationService', () => ({
 
 jest.mock('../services/marketplace/dineInService', () => jest.fn().mockImplementation(() => ({
   confirmAndPay: mockConfirmAndPay,
+  finalizeTab: mockFinalize,
   getTab: mockGetTab,
   confirmTab: mockConfirmTab,
 })));
 
 const dineInTabService = require('../services/dineInTabService');
+
+test('cedi finalization uses the stored total in notice metadata, including room tax', async () => {
+  mockFinalize.mockResolvedValueOnce({
+    id: 'bill', currency: 'GHS', grandTotalGhs: '112.50', subtotalGhs: '100.00', grandTotalUsdc: '0.00',
+  });
+  const prisma = {};
+  await dineInTabService.finalizeTab(prisma, { tabId: 'bill', businessProfileId: 'hotel' });
+  expect(mockNotifyDineInEvent).toHaveBeenCalledWith(prisma, expect.objectContaining({
+    totalAmount: '112.50', extraMetadata: { currency: 'GHS' },
+  }));
+});
 
 describe('dine-in adapter authority boundary', () => {
   beforeEach(() => {

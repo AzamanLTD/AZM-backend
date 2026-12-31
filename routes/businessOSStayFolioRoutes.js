@@ -170,7 +170,9 @@ router.post('/hotel/stays/:reservationId/charge-table', requirePermission('hotel
 }));
 
 router.post('/hotel/stays/:reservationId/finalize', requirePermission('hotel.folio.settle'), handle(async (req, res, prisma, bpId) => {
+    const { expectedRoomId, expectedTabId, expectedItemIds, expectedTotalGhs } = req.body || {};
     const { tabId } = await folio.finalizeRoomBill(prisma, {
+        expectedRoomId, expectedTabId, expectedItemIds, expectedTotalGhs,
         reservationId: req.params.reservationId,
         businessProfileId: bpId,
         actorId: req.user.id,
