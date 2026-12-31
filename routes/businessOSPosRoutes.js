@@ -10,6 +10,8 @@ const { PosOrderService, applyPosErrorResponse } = require('../services/business
 const { undoTillSale } = require('../services/businessOS/tillUndoService');
 const tillAccess = require('../services/businessOS/tillAccess');
 const { listForWork } = require('../services/productListService');
+const tillUnits = require('../services/businessOS/tillUnits');
+const impersonating = req => Boolean(req.adminBusinessScope || req.businessContext?.isAdminImpersonation);
 const { announceSale } = require('../services/till/liveBasket');
 const logger = require('../src/config/logger');
 const { findOwnedBusiness } = require('../services/ownedBusiness');
@@ -49,6 +51,11 @@ router.use(protect, protectActive);
 router.get('/pos/settlement', requirePermission('orders.manage', tillAccess.settlement), wrap(async (req, res) => {
     const businessProfileId = await getBusinessProfileId(req);
     const settlement = await new PosOrderService(getPrisma(req)).getSettlement(businessProfileId);
+    if (settlement.available && (req.query.includeBranches === '1' || req.query.includeTax === '1')) {
+        if (typeof getPrisma(req).$queryRaw === 'function') {
+            settlement.serialSaleReady = !impersonating(req) && await tillUnits.enabled(getPrisma(req));
+        }
+    }
     if (req.query.includeBranches === '1') {
         res.set('Cache-Control', 'private, no-store');
         Object.assign(settlement, await tillAccess.listBranches(req, getPrisma(req), businessProfileId));
@@ -83,6 +90,7 @@ router.post('/pos/order', requirePermission('orders.manage', tillAccess.sale), w
         businessProfileId,
         actorId: req.user.id,
         items: req.body.items,
+        impersonating: impersonating(req),
         paymentMethod: req.body.paymentMethod,
         cashGiven: req.body.cashGiven,
         azmAmount: req.body.azmAmount,
@@ -114,7 +122,13 @@ router.get('/pos/products', requirePermission('orders.manage', tillAccess.produc
         where: { id, businessProfileId, isActive: true }, select: { id: true },
     })) tillAccess.forbidden();
     try {
-        res.json({ success: true, ...await listForWork(getPrisma(req), { businessProfileId, query: req.query, view: 'TILL' }) });
+        const db = getPrisma(req);
+        const result = await listForWork(db, { businessProfileId, query: req.query, view: 'TILL' });
+        const required = await tillUnits.requirements(db, businessProfileId, result.products.map(product => product.id));
+        const ready = !impersonating(req) && await tillUnits.enabled(db);
+        res.json({ success: true, ...result, products: result.products.map(product => ({
+            ...product, serialRequired: required.has(product.id), serialSaleReady: ready,
+        })) });
     } catch (err) {
         if (err.status !== 400) throw err;
         res.status(400).json({ success: false, code: err.code, message: err.message });
@@ -127,6 +141,7 @@ router.post('/pos/orders/:orderId/undo', requirePermission('orders.refund', till
     const businessProfileId = await getBusinessProfileId(req);
     res.json({ success: true, ...await undoTillSale(getPrisma(req), {
         businessProfileId, orderId: req.params.orderId, reason: req.body?.reason, actor: req.user,
+        returnedSerialNumbers: req.body?.returnedSerialNumbers, impersonating: impersonating(req),
         ip: req.ip, app: req.app, checkBranch: tillAccess.guard(req, 'orders.refund'),
     }) });
 }));

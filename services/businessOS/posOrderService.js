@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const tillUnits = require('./tillUnits');
 const logger = require('../../src/config/logger');
 const { Prisma } = require('@prisma/client');
 const { parseExactDecimal, toFixed8 } = require('../../utils/exactInvoiceMath');
@@ -254,7 +255,7 @@ const validIdempotencyKey = (key) => typeof key === 'string'
  * from the underlying error.
  */
 function applyPosErrorResponse(res, err) {
-    if (err instanceof PosOrderError) {
+    if (err instanceof PosOrderError || err instanceof tillUnits.TillUnitError) {
         // `details` first: it can add fields but never restate the envelope.
         const body = { ...(err.details || {}), success: false, code: err.code, message: err.message };
         if (err.code === POS_SETTLEMENT_REFUSAL_CODE) {
@@ -393,8 +394,9 @@ function buildIdempotencyFingerprint({ businessProfileId, actorId, normalizedIte
         items: [...normalizedItems]
             // A line without choices or a note reads as it always did, so an
             // older sale still replays.
-            .map(({ productId, quantity, selection, note }) => ({
+            .map(({ productId, quantity, selection, note, serialNumbers }) => ({
                 productId: String(productId), quantity: Number(quantity),
+                ...(serialNumbers ? { serialNumbers } : {}),
                 ...(selection ? { selection } : {}), ...(note ? { note } : {}),
             }))
             .sort((a, b) => a.productId.localeCompare(b.productId) || a.quantity - b.quantity
@@ -417,8 +419,11 @@ function readTillItems(items) {
     const read = items.map((item) => {
         const selection = chosenOf(item);
         const note = lineNoteOf(item);
+        const quantity = Number(item.qty ?? item.quantity ?? 1);
+        const serialNumbers = tillUnits.keys({ serialNumbers: item.serialNumbers, quantity });
         return {
-            productId: item.productId, quantity: Number(item.qty ?? item.quantity ?? 1),
+            productId: item.productId, quantity,
+            ...(serialNumbers.length ? { serialNumbers } : {}),
             ...(selection ? { selection } : {}), ...(note ? { note } : {}),
         };
     });
@@ -505,6 +510,9 @@ class PosOrderService {
         const pm = String(paymentMethod || 'CASH').toUpperCase();
         if (!['CASH', 'AZM', 'SPLIT'].includes(pm)) throw posValidation(`Invalid payment method: ${pm}`);
         const normalizedItems = readTillItems(items);
+        if (args.impersonating && normalizedItems.some(line => line.serialNumbers)) {
+            throw new PosOrderError('Use a workplace account to sell numbered stock.', 'SERIALS_FORBIDDEN', 403);
+        }
         // r39/P0 — EXACT MONEY: cash/AZM/tip enter as Prisma.Decimal through
         // the strict parser and NEVER round-trip through JS float arithmetic.
         const cash = parsePosMoney(cashGiven || 0, 'cashGiven');
@@ -626,12 +634,26 @@ class PosOrderService {
                     } });
                     // Cedi lines in the cedi columns; the USDC line columns stay
                     // NULL (ck_businessorderitem_currency_shape).
-                    await tx.businessOrderItem.createMany({ data: computed.items.map((item) => ({
+                    // Keep the private evidence separate from variants, live baskets,
+                    // kitchen tickets and receipts. Price resolution preserves line order.
+                    const units = computed.items.map((item, index) => ({
+                        productId: item.productId, quantity: item.quantity, size: item.size,
+                        trackedStockQty: item.trackedStockQty,
+                        ...(normalizedItems[index].serialNumbers ? {
+                            id: crypto.randomUUID(), serialNumbers: normalizedItems[index].serialNumbers,
+                        } : {}),
+                    }));
+                    await tx.businessOrderItem.createMany({ data: computed.items.map((item, index) => ({
+                        ...(units[index].id ? { id: units[index].id } : {}),
                         orderId: order.id, productId: item.productId, name: item.name, quantity: item.quantity,
                         unitPrice: null, lineTotal: null,
                         unitPriceGhs: item.unitPriceGhs, lineTotalGhs: item.lineTotalGhs, ...selectionOf(item),
                         ...(item.note ? { notes: item.note } : {}),
                     })) });
+                    const serialUnitCount = await tillUnits.record(tx, {
+                        businessProfileId, locationId: branchId, orderId: order.id,
+                        items: units, impersonating: args.impersonating,
+                    });
                     const food = computed.items.filter((item) => item.food);
                     const ticket = food.length ? await orderTickets.writeTicket(tx, {
                         businessProfileId, orderId: order.id, lines: food, locationId: branchId || null, ticketNumber,
@@ -652,6 +674,7 @@ class PosOrderService {
                             taxLines: saleTax.appliedLinesForLedger(taxResult.lines),
                             ...(taxResult.lines.some((l) => !l.applied) ? { taxLinesNotApplied: saleTax.notAppliedLinesForLedger(taxResult.lines) } : {}),
                             cashReceived: cash.toFixed(GHS_DP), cashChange: cashChange.toFixed(GHS_DP),
+                            ...(serialUnitCount ? { serialUnitCount } : {}),
                             items: normalizedItems.length, locationId: branchId ?? undefined, tableId,
                             // The products whose counted stock this sale took
                             // (_consumeInventory); the rest are not counted.
@@ -666,7 +689,7 @@ class PosOrderService {
                     // One the customer was let go of, or an unknown one, sells as to anybody.
                     const keeper = liveBasketId ? await require('../till/liveBasket').settle(tx, { basketId: liveBasketId, locationId: branchId, businessProfileId, cashierId: actorId, orderId: order.id }) : null;
                     const receipt = tx.tillReceipt ? await require('../till/receipts').writeReceipt(tx, { orderId: order.id, keeper }) : null;
-                    return { order, ticket, receipt, duplicate: false, lines: computed.items, taxLines: taxResult.lines, computedSubtotal: computed.subtotal, computedTax, computedGrand, change: cashChange };
+                    return { order, ticket, receipt, serialUnitCount, duplicate: false, lines: computed.items, taxLines: taxResult.lines, computedSubtotal: computed.subtotal, computedTax, computedGrand, change: cashChange };
                 }, { isolationLevel: 'Serializable' });
                 logger.info({ businessProfileId, actorId, orderId: result.order.id, duplicate: result.duplicate }, '[POS] order settled atomically');
                 if (result.duplicate) return this._replayResult(result.order);
@@ -676,6 +699,7 @@ class PosOrderService {
                 // leaves as an exact decimal string in `currency`.
                 return {
                     order: result.order,
+                    ...(result.serialUnitCount ? { serialUnitCount: result.serialUnitCount } : {}),
                     duplicate: false,
                     currency,
                     computedSubtotal: result.computedSubtotal.toFixed(GHS_DP),
@@ -746,6 +770,7 @@ class PosOrderService {
         return {
             order,
             duplicate: true,
+            ...(recorded.serialUnitCount ? { serialUnitCount: recorded.serialUnitCount } : {}),
             currency: money.currency,
             computedSubtotal: exactOrNull(recorded.subtotal),
             computedTax: exactOrNull(recorded.tax),

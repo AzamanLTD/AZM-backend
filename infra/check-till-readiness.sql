@@ -17,6 +17,13 @@ WITH expected_columns(table_name, column_name, type_name, required) AS (
         ('ShopUnitReceipt', 'locationId', 'text', true),
         ('ShopUnitReceipt', 'locationName', 'text', true),
         ('ShopUnitReceipt', 'receivedAt', 'timestamp(3) without time zone', true),
+        ('ShopSaleUnit', 'businessProfileId', 'text', true),
+        ('ShopSaleUnit', 'serialKey', 'character varying(64)', true),
+        ('ShopSaleUnit', 'orderItemId', 'text', true),
+        ('ShopSaleUnit', 'locationId', 'text', true),
+        ('ShopSaleUnit', 'active', 'boolean', false),
+        ('ShopSaleUnit', 'soldAt', 'timestamp(3) with time zone', true),
+        ('ShopSaleUnit', 'returnedAt', 'timestamp(3) with time zone', false),
         ('ShopTransferUnit', 'sequence', 'bigint', true),
         ('ShopTransferUnit', 'businessProfileId', 'text', true),
         ('ShopTransferUnit', 'serialKey', 'character varying(64)', true),
@@ -28,6 +35,10 @@ WITH expected_columns(table_name, column_name, type_name, required) AS (
         ('TillNearby', 'TillNearby_expiresAt_idx', 'index', ARRAY['expiresAt']),
         ('ShopUnitReceipt', 'ShopUnitReceipt_pkey', 'primary', ARRAY['businessProfileId','serialKey']),
         ('ShopUnitReceipt', 'ShopUnitReceipt_purchaseOrderItemId_position_key', 'unique', ARRAY['purchaseOrderItemId','position']),
+        ('ShopUnitReceipt', 'ShopUnitReceipt_businessProfileId_productId_idx', 'index', ARRAY['businessProfileId','productId']),
+        ('ShopSaleUnit', 'ShopSaleUnit_pkey', 'primary', ARRAY['businessProfileId','serialKey','orderItemId']),
+        ('ShopSaleUnit', 'ShopSaleUnit_businessProfileId_serialKey_active_key', 'unique', ARRAY['businessProfileId','serialKey','active']),
+        ('ShopSaleUnit', 'ShopSaleUnit_orderItemId_idx', 'index', ARRAY['orderItemId']),
         ('ShopTransferUnit', 'ShopTransferUnit_pkey', 'primary', ARRAY['sequence']),
         ('ShopTransferUnit', 'ShopTransferUnit_businessProfileId_requestId_serialKey_key', 'unique', ARRAY['businessProfileId','requestId','serialKey']),
         ('ShopTransferUnit', 'ShopTransferUnit_businessProfileId_serialKey_sequence_idx', 'index', ARRAY['businessProfileId','serialKey','sequence'])
@@ -36,6 +47,8 @@ WITH expected_columns(table_name, column_name, type_name, required) AS (
         ('TillNearby', ARRAY['sessionId'], 'PresenceSession', ARRAY['id']),
         ('TillNearby', ARRAY['basketId'], 'TillBasket', ARRAY['id']),
         ('ShopUnitReceipt', ARRAY['businessProfileId'], 'BusinessProfile', ARRAY['id']),
+        ('ShopSaleUnit', ARRAY['businessProfileId','serialKey'], 'ShopUnitReceipt', ARRAY['businessProfileId','serialKey']),
+        ('ShopSaleUnit', ARRAY['orderItemId'], 'BusinessOrderItem', ARRAY['id']),
         ('ShopTransferUnit', ARRAY['businessProfileId','serialKey'], 'ShopUnitReceipt', ARRAY['businessProfileId','serialKey']),
         ('ShopTransferUnit', ARRAY['businessProfileId','requestId'], 'StockTransferAction', ARRAY['businessProfileId','requestId'])
 ), relations AS (
@@ -65,10 +78,17 @@ SELECT e.table_name || ' to ' || e.parent_table, EXISTS (
     SELECT 1 FROM relations r JOIN pg_constraint c ON c.conrelid = r.oid
     JOIN relations p ON p.oid = c.confrelid
     WHERE r.name = e.table_name AND p.name = e.parent_table AND c.contype = 'f'
-      AND c.convalidated AND c.confdeltype = 'c' AND c.confupdtype = 'c'
+      AND c.convalidated AND c.confdeltype = (CASE WHEN e.table_name = 'ShopSaleUnit' THEN 'r' ELSE 'c' END)::"char" AND c.confupdtype = 'c'
       AND ARRAY(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY k(num, pos)
                 JOIN pg_attribute a ON a.attrelid = r.oid AND a.attnum = k.num ORDER BY k.pos) = e.keys
       AND ARRAY(SELECT a.attname::text FROM unnest(c.confkey) WITH ORDINALITY k(num, pos)
                 JOIN pg_attribute a ON a.attrelid = p.oid AND a.attnum = k.num ORDER BY k.pos) = e.parent_keys
 ) FROM expected_links e
+UNION ALL
+SELECT 'ShopSaleUnit_state_check', EXISTS (
+    SELECT 1 FROM relations r JOIN pg_constraint c ON c.conrelid = r.oid
+    WHERE r.name = 'ShopSaleUnit' AND c.conname = 'ShopSaleUnit_state_check'
+      AND c.contype = 'c' AND c.convalidated
+      AND pg_get_expr(c.conbin, c.conrelid) LIKE '%active IS TRUE%AND%"returnedAt" IS NULL%OR%active IS NULL%AND%"returnedAt" IS NOT NULL%'
+)
 ORDER BY guard_name;

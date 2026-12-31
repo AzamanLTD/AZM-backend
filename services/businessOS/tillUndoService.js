@@ -26,6 +26,7 @@ const { moveStock } = require('../shopStock');
 const { sizesOf, chosenSize } = require('../sizeStock');
 const { lockProducts } = require('./stockMovementService');
 const { PosOrderError } = require('./posOrderService');
+const tillUnits = require('./tillUnits');
 const tickets = require('./orderTicketService');
 const logger = require('../../src/config/logger');
 
@@ -59,7 +60,7 @@ async function putBack(tx, { order, sale, actor, ip }) {
 }
 
 /** Returns { already, order: { id, orderRef, status, undone: { at, reason } }, giveBackGhs, putBack, countByHand }. */
-async function undoTillSale(prisma, { businessProfileId, orderId, reason: raw, actor, ip = null, app = null, checkBranch }) {
+async function undoTillSale(prisma, { businessProfileId, orderId, reason: raw, returnedSerialNumbers, impersonating, actor, ip = null, app = null, checkBranch }) {
     const reason = typeof raw === 'string' ? raw.trim() : '';
     if (!reason) fail(400, 'REASON_REQUIRED', 'Say why this sale is undone.');
     if (reason.length > MAX_REASON) fail(400, 'REASON_TOO_LONG', `Keep the reason to ${MAX_REASON} letters.`);
@@ -71,19 +72,31 @@ async function undoTillSale(prisma, { businessProfileId, orderId, reason: raw, a
             select: { id: true, businessProfileId: true, locationId: true, orderRef: true, status: true, currency: true, amountGhs: true, cancelledAt: true, cancelReason: true, cancelNote: true },
         });
         await checkBranch?.(tx, order.locationId, true);
+        const entry = await tx.businessLedgerEntry.findFirst({ where: { businessProfileId, sourceType: 'POS_SALE', sourceId: order.id, reversalOfId: null }, select: { metadata: true } });
+        const expectedCount = entry?.metadata?.serialUnitCount ?? 0;
+        const release = (already, restoredProductIds) => tillUnits.release(tx, {
+            businessProfileId, orderId, locationId: order.locationId,
+            serialNumbers: returnedSerialNumbers, expectedCount, restoredProductIds, already, impersonating,
+        });
         const answer = (undone, more = {}) => ({
+            ...(expectedCount ? { serialUnitCount: expectedCount } : {}),
             order: { id: order.id, orderRef: order.orderRef, status: 'CANCELLED', undone }, giveBackGhs: order.amountGhs.toFixed(2), putBack: [], countByHand: [], ...more,
         });
-        if (order.status === 'CANCELLED' && order.cancelReason === TILL_UNDONE) return { already: true, ...answer({ at: order.cancelledAt, reason: order.cancelNote }) };
+        if (order.status === 'CANCELLED' && order.cancelReason === TILL_UNDONE) {
+            await release(true, []);
+            return { already: true, ...answer({ at: order.cancelledAt, reason: order.cancelNote }) };
+        }
         if (order.status !== 'COMPLETED' || order.currency !== 'GHS') fail(409, 'SALE_NOT_UNDOABLE', 'This sale cannot be undone here.');
 
-        const entry = await tx.businessLedgerEntry.findFirst({ where: { businessProfileId, sourceType: 'POS_SALE', sourceId: order.id, reversalOfId: null }, select: { metadata: true } });
         const now = new Date();
         await tx.businessOrder.update({
             where: { id: order.id }, data: { status: 'CANCELLED', cancelledAt: now, cancelReason: TILL_UNDONE, cancelNote: reason, cancelledById: actor.id },
         });
         await takeBackIncome(tx, { business: businessProfileId, sourceType: 'POS_SALE', sourceId: order.id, reason });
         const stock = await putBack(tx, { order, sale: entry?.metadata, actor, ip });
+        // The cancellation, income reversal and shelf changes all roll back
+        // if even one numbered unit is missing or cannot return to this shelf.
+        await release(false, stock.putBack.map(line => line.productId));
         await audit(tx, {
             actorId: actor.id, actorName: actor.username, action: 'TILL_SALE_UNDONE', targetType: 'BUSINESS_ORDER', targetId: order.id,
             metadata: { businessProfileId, orderRef: order.orderRef, reason, amountGhs: order.amountGhs.toFixed(2) }, ipAddress: ip,

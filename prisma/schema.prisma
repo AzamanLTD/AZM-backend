@@ -4104,9 +4104,30 @@ model ShopUnitReceipt {
   businessProfile     BusinessProfile @relation(fields: [businessProfileId], references: [id], onDelete: Cascade)
 
   transfers           ShopTransferUnit[]
+  sales               ShopSaleUnit[]
 
   @@id([businessProfileId, serialKey])
   @@unique([purchaseOrderItemId, position])
+  @@index([businessProfileId, productId])
+}
+
+// Private custody evidence. A physical return clears only the active slot.
+// PostgreSQL permits multiple released rows (NULL), but just one TRUE per unit.
+model ShopSaleUnit {
+  businessProfileId String
+  serialKey         String   @db.VarChar(64)
+  orderItemId       String
+  locationId        String
+  active            Boolean? @default(true)
+  soldAt            DateTime @default(now()) @db.Timestamptz(3)
+  returnedAt        DateTime? @db.Timestamptz(3)
+
+  receipt   ShopUnitReceipt   @relation(fields: [businessProfileId, serialKey], references: [businessProfileId, serialKey], onDelete: Restrict)
+  orderItem BusinessOrderItem @relation(fields: [orderItemId], references: [id], onDelete: Restrict)
+
+  @@id([businessProfileId, serialKey, orderItemId])
+  @@unique([businessProfileId, serialKey, active])
+  @@index([orderItemId])
 }
 
 model PurchaseOrderItem {
@@ -4513,6 +4534,7 @@ model BusinessOrderItem {
 
   order   BusinessOrder   @relation(fields: [orderId], references: [id], onDelete: Cascade)
   product BusinessProduct @relation(fields: [productId], references: [id])
+  soldUnits ShopSaleUnit[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
