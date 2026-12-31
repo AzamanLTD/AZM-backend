@@ -3,6 +3,7 @@
 const { createHash } = require('node:crypto');
 const { Prisma } = require('@prisma/client');
 const { priceBasket } = require('./basketService');
+const { isTillOrder } = require('../src/lib/tillOrder');
 const money = v => new Prisma.Decimal(v).toFixed(2);
 const fail = (status, code, message) => Object.assign(new Error(message), { status, code });
 const stale = () => fail(409, 'CART_CHANGED', 'The cart or its price changed. Review the cart again.');
@@ -25,6 +26,72 @@ function view(row) {
         expiresAt: row.expiresAt, offeredTotalGhs: row.offeredTotalGhs == null ? null : money(row.offeredTotalGhs),
         status: row.orderId ? 'USED' : row.expiresAt <= new Date() ? 'EXPIRED' : row.offeredAt ? 'OFFERED' : 'OPEN',
     };
+}
+
+// A consumed offer points to one order. Never infer a match from the words
+// of a message, the newest purchase, or a similar basket at the same store.
+function agreesWithOrder(row) {
+    if (!row.orderId || !row.orderRef?.trim() || isTillOrder(row) ||
+        !Array.isArray(row.lines) || !row.lines.length || !Array.isArray(row.items) ||
+        row.items.length !== row.lines.length) return false;
+    try {
+        if (signature(row.items) !== row.signature || signature(row.lines) !== row.signature) return false;
+        let subtotal = new Prisma.Decimal(0);
+        for (const line of row.lines) {
+            if (!Number.isSafeInteger(line.quantity) || line.quantity < 1) return false;
+            const amount = new Prisma.Decimal(line.unitGhs).times(line.quantity);
+            if (!amount.isFinite() || amount.isNegative() || !amount.eq(line.lineTotalGhs)) return false;
+            subtotal = subtotal.plus(amount);
+        }
+        return subtotal.eq(row.subtotalGhs);
+    } catch {
+        // An unreadable historical snapshot is not evidence of an agreement.
+        return false;
+    }
+}
+
+async function customerOrderLinks(db, { businessProfileId, customerId, conversationId, messages }) {
+    const links = new Map();
+    const ids = new Set(messages.filter(m => m.conversationId === conversationId && m.senderId === customerId &&
+        m.messageType === 'TEXT' && !m.deletedAt && !m.editedAt && (!m.expiresAt || m.expiresAt > new Date()))
+        .map(m => m.id));
+    if (!ids.size || typeof db.$queryRaw !== 'function') return links;
+
+    // CartOffer.orderId is unique, but has no Prisma relation. One scoped
+    // read verifies the receipt and its original merchandise lines together.
+    // Current order status and delivery charges belong on the order screen.
+    let rows;
+    try {
+        rows = await db.$queryRaw`
+            SELECT c."messageId", c."customerId", c."conversationId", c."businessProfileId",
+                   c.signature, c.items, c."subtotalGhs", o.id AS "orderId", o."orderRef",
+                   (SELECT jsonb_agg(jsonb_build_object(
+                       'productId', i."productId", 'quantity', i.quantity, 'variants', i.variants,
+                       'unitGhs', i."unitPriceGhs"::text, 'lineTotalGhs', i."lineTotalGhs"::text
+                   )) FROM "BusinessOrderItem" i WHERE i."orderId" = o.id) AS lines
+              FROM "CartOffer" c
+              JOIN "BusinessOrder" o ON o.id = c."orderId"
+                  AND o."businessProfileId" = c."businessProfileId" AND o."customerId" = c."customerId"
+             WHERE c."businessProfileId" = ${businessProfileId} AND c."customerId" = ${customerId}
+               AND c."conversationId" = ${conversationId} AND c."messageId" = ANY(${[...ids]}::text[])
+               AND c."offeredAt" <= c."consumedAt" AND c."consumedAt" < c."expiresAt"
+               AND c."offeredTotalGhs" > 0 AND c."offeredTotalGhs" < c."totalGhs"
+               AND o.currency = 'GHS' AND o."paymentMode" = 'DIRECT' AND o."escrowId" IS NULL
+               AND o.fulfilment IN ('PICKUP', 'DELIVERY') AND o."orderRef" NOT LIKE 'POS-%'
+               AND o."amountGhs" = c."offeredTotalGhs"
+               AND o."discountAmount" = c."subtotalGhs" - c."offeredTotalGhs"`;
+    } catch (err) {
+        // The optional overlay may not have been installed on an older host.
+        if (['P2021', 'P2022'].includes(err.code) ||
+            (err.code === 'P2010' && ['42P01', '42703'].includes(err.meta?.code))) return links;
+        throw err;
+    }
+    for (const row of rows) {
+        if (!ids.has(row.messageId) || row.businessProfileId !== businessProfileId ||
+            row.customerId !== customerId || row.conversationId !== conversationId || !agreesWithOrder(row)) continue;
+        links.set(row.messageId, { orderId: row.orderId, orderRef: row.orderRef, businessProfileId });
+    }
+    return links;
 }
 
 async function snapshot(db, { businessProfileId, customerId, items, expectedTotalGhs }) {
@@ -99,4 +166,4 @@ async function redeemCartOffer(tx, args) {
     if (changed.count !== 1) throw stale();
 }
 
-module.exports = { signature, snapshot, view, review, issue, findCartOffer, redeemCartOffer };
+module.exports = { signature, snapshot, view, review, issue, findCartOffer, redeemCartOffer, customerOrderLinks };

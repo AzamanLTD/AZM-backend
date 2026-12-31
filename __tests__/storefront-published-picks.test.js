@@ -11,16 +11,26 @@ function shop({ length = 50, tiles, experience, published = true } = {}) {
   const pick = { id: 'p73', stockQty: 0, isAvailable: true };
   const read = jest.fn(async ({ where, take }) => where.id
     ? [pick].filter(p => where.id.in.includes(p.id)) : first.slice(0, take));
-  const layout = jest.fn(async () => published ? { id: 'layout', layoutJson: { tiles, experience } } : null);
+  const layout = jest.fn(async () => published ? { id: 'layout', publishedAt: new Date('2026-12-31T00:00:00Z'), layoutJson: { tiles, experience } } : null);
   const app = express();
   app.set('prisma', {
     businessProduct: { findMany: read },
-    businessProfile: { findUnique: async () => ({ id: 'shop' }) },
+    businessProfile: { findUnique: async () => ({ id: 'shop', isPubliclyDiscoverable: true, storefrontDisabled: false }) },
     businessStorefrontLayout: { findUnique: layout },
   });
   app.use('/api/storefront', router);
   return { read, layout, get: (suffix = '') => request(app).get('/api/storefront/shop/products' + suffix).expect(200) };
 }
+
+test('shared picks include a current publication only when both reads agree', async () => {
+  const { get, layout } = shop();
+  expect((await get()).body.data).toMatchObject({
+    publishedAt: '2026-12-31T00:00:00.000Z',
+    business: { isPubliclyDiscoverable: true, storefrontDisabled: false },
+  });
+  layout.mockResolvedValueOnce({ id: 'layout', publishedAt: new Date('2026-12-30T00:00:00Z') });
+  expect((await get()).body.data).not.toHaveProperty('publishedAt');
+});
 
 const grid = productIds => ({ widgetType: 'product_grid', props: { productIds } });
 beforeEach(() => {

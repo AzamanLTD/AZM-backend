@@ -760,7 +760,14 @@ class BusinessDirectMessageService {
             where: { conversationId: conv.conversationId },
             orderBy: { createdAt: 'asc' },
         });
-        return { messages: messages.map((msg) => customerMessage(this._messageSummary(msg, user.id, false))) };
+        const orders = await carts.customerOrderLinks(this.prisma, {
+            businessProfileId: bizId, customerId: user.id, conversationId: conv.conversationId, messages,
+        });
+        return { messages: messages.map(msg => {
+            const message = customerMessage(this._messageSummary(msg, user.id, false));
+            const cartOrder = orders.get(msg.id);
+            return cartOrder ? { ...message, cartOrder } : message;
+        }) };
     }
 
     // One transaction: the message AND the conversation preview commit together.

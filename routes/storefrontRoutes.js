@@ -195,11 +195,11 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
   const [business, hasStorefront] = await Promise.all([
     prisma.businessProfile.findUnique({
       where: { id: businessProfileId },
-      select: { id: true, businessName: true, isTesting: true, isSuspended: true, isPausedByOwner: true, category: true },
+      select: { id: true, businessName: true, isTesting: true, isSuspended: true, isPausedByOwner: true, category: true, isPubliclyDiscoverable: true, storefrontDisabled: true },
     }),
     prisma.businessStorefrontLayout.findUnique({
       where: { businessProfileId_status: { businessProfileId, status: 'PUBLISHED' } },
-      select: { id: true },
+      select: { id: true, publishedAt: true },
     }),
   ]);
 
@@ -241,13 +241,17 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
   // services/productStockDisplay.publicStockFields.
   const products = await prisma.businessProduct.findMany({ ...listing, take });
   const pageSize = products.length;
+  // A shared collection must be matched to the current publication, even
+  // when the presentation cache is still serving the previous revision.
+  let publishedAt = hasStorefront?.publishedAt ?? null;
   // Only a full default page can be missing picks because of pagination.
   // Keep these separate so ordinary clients keep their existing page size.
   if (hasStorefront && pageSize === take && req.query.limit === undefined && !category) {
     const published = await prisma.businessStorefrontLayout.findUnique({
       where: { businessProfileId_status: { businessProfileId, status: 'PUBLISHED' } },
-      select: { layoutJson: true },
+      select: { id: true, publishedAt: true, layoutJson: true },
     });
+    if (published?.id !== hasStorefront.id || +published?.publishedAt !== +publishedAt) publishedAt = null;
     const tiles = published?.layoutJson?.tiles;
     const present = new Set(products.map(p => p.id));
     const missing = new Set();
@@ -310,8 +314,11 @@ router.get('/:businessProfileId/products', wrap(async (req, res) => {
   res.json({
     success: true,
     data: {
-      business: { id: business.id, name: business.businessName, category: business.category, isPausedByOwner: business.isPausedByOwner, ...testingTag(business) },
+      business: { id: business.id, name: business.businessName, category: business.category, isPausedByOwner: business.isPausedByOwner,
+        isPubliclyDiscoverable: business.isPubliclyDiscoverable, storefrontDisabled: business.storefrontDisabled,
+        ...testingTag(business) },
       hasStorefront: !!hasStorefront,
+      ...(publishedAt ? { publishedAt } : {}),
       products: rows.slice(0, pageSize),
       ...(rows.length > pageSize ? { collectionProducts: rows.slice(pageSize) } : {}),
     },

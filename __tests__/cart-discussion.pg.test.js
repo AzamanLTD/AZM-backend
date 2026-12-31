@@ -61,9 +61,19 @@ run('cart discussions in the customer support thread', () => {
         expect((await offer(id, away)).status).toBe(403);
         const race = await Promise.all([offer(id, manager), offer(id, manager)]);
         expect(race.map(r => r.status).sort()).toEqual([200, 409]);
+        const conversation = async () => {
+            const response = await w.call(buyer, 'get', '/direct-messages/my-thread?businessId=' + biz.id);
+            expect(response.status).toBe(200);
+            return response.body.messages.filter(m => m.cartOrder).map(m => ({ id: m.id, order: m.cartOrder }));
+        };
+        expect(await conversation()).toEqual([]);
         expect((await basket()).body.basket.cartOffer).toMatchObject({ id, offeredTotalGhs: '450.00' });
         const order = await w.buy(buyer, biz, [], { items, cartOfferId: id, expectedTotalGhs: '450.00', idempotencyKey: unique() });
         expect(order.status).toBe(201);
+        const linked = [{ id: question.body.message.id, order: {
+            businessProfileId: biz.id, orderId: order.order.id, orderRef: order.order.orderRef,
+        } }];
+        expect(await conversation()).toEqual(linked);
         expect((await read()).body).toMatchObject({ completedPurchases: 0, carts: [{ status: 'USED' }] });
         expect((await basket()).body.basket.cartOffer).toBeFalsy();
 
@@ -76,6 +86,7 @@ run('cart discussions in the customer support thread', () => {
         await complete(await w.buy(await w.user(), biz, [[(await w.product(biz, { price: '15.00', stockQty: 10 })), 1]]));
         expect((await read()).body.completedPurchases).toBe(0);
         await complete(order);
+        expect(await conversation()).toEqual(linked);
         expect((await read()).body.completedPurchases).toBe(1);
         expect((await read(reader)).body.completedPurchases).toBeNull();
     });
