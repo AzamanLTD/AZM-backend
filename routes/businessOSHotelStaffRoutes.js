@@ -9,7 +9,8 @@
 //   POST /hotel/housekeeping/:id/take    hotel.housekeeping.manage
 //        take a task nobody has, and start it (409 TASK_TAKEN otherwise)
 //   POST /hotel/housekeeping/:id/done        hotel.housekeeping.manage
-//        { note, photoUrl } finish my task; the note is added, not swapped in
+//        { note, photoUrl, checklistReview? } finish my task with an optional
+//        { version, roomId, items: [{ task, done: true }] } review
 //   POST /hotel/rooms/:id/problem        hotel.housekeeping.manage or hotel.front_desk.manage
 //        { note, photoUrl } a repair task for the room, photo as "before"
 //
@@ -90,7 +91,8 @@ router.post('/hotel/housekeeping/:id/take', taskAccess, handle(async (req, res, 
 router.post('/hotel/housekeeping/:id/done', taskAccess, handle(async (req, res, prisma, bpId) => {
     const task = await staff.finishTask(prisma, {
         taskId: req.params.id, userId: req.user.id, businessProfileId: bpId, asOwner: await asOwner(req, prisma, bpId),
-        note: req.body?.note, photoUrl: req.body?.photoUrl, app: req.app, authority: authority(req),
+        note: req.body?.note, photoUrl: req.body?.photoUrl, checklistReview: req.body?.checklistReview,
+        app: req.app, authority: authority(req),
     });
     return res.json({ success: true, data: task });
 }));

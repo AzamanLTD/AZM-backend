@@ -253,3 +253,25 @@ test('reviewed cancellation runs the locking SQL and rolls back on in-memory Pos
     });
     expect(result).toContain('PASS reviewed trip locks, business scope, rollback, commit and replay');
 }, 70000);
+
+describe('cashier review of fares paid to the operator', () => {
+    test('subtracts acknowledged parts once, leaving completed payments and the sales figure separate', async () => {
+        const { bookings, payments, report } = fixture();
+        bookings.push({ ...row('paid'), metadata: { directPayment: { at: '2026-12-01', by: 1 } } },
+            { ...row('missed'), status: 'NO_SHOW' }, { ...row('hold'), status: 'PENDING' });
+        payments.push({ billId: 'b', amount: '23.00', received: '8.37', status: 'WAITING' },
+            { billId: 'paid', amount: '23.00', received: '23.00' });
+        const summary = await report();
+        expect(summary.direct).toEqual({ currency: 'GHS', paid: '23.00', partialReceived: '8.37', toCollect: '14.63' });
+        expect(summary.money.sold).toBe('69.00');
+        payments[0].received = '0.00';
+        expect((await report()).direct.toCollect).toBe('23.00');
+    });
+
+    test.each([{ received: null }, { received: '-1' }, { received: '28' },
+        { amount: '12' }, { refundState: 'OWED' }])('unclear proof keeps the balance unknown %j', async patch => {
+        const { payments, report } = fixture();
+        payments.push({ billId: 'b', amount: '23.00', received: '8.50', ...patch });
+        expect((await report()).direct).toMatchObject({ partialReceived: null, toCollect: null });
+    });
+});

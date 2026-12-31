@@ -170,6 +170,13 @@ const confirmReservation = async (prisma, {
         const out = await confirmReservationTx(tx, { bookingId, businessProfileId, actorUserId, actorName, paid, how, ipAddress, now });
         // The passenger's own proof, when they sent one, is settled by this.
         if (out.paymentRecorded) {
+            // The booking is locked. Re-read any part payment before recording
+            // a whole fare. A refusal rolls the booking back with the audit.
+            const proof = await proofs.find(tx, 'SEAT', out.booking.id, { lock: true });
+            if (proof && (Number(proof.received) !== 0 || proof.refundState ||
+                [proofs.CONFIRMED, proofs.REFUND].includes(proof.status))) {
+                throw _err('SEAT_PAYMENT_REVIEW', 'Check the recorded payment before taking any more money.');
+            }
             const { bookingRef, currency, amountGhs } = out.booking;
             if (currency === 'GHS' && amountGhs != null && amountGhs.gt(0)) {
                 const testing = await require('./testingBusiness').isTestingBusiness(tx, businessProfileId);
@@ -301,7 +308,11 @@ const releaseReservation = async (prisma, { bookingId, businessProfileId, actorU
             const now = await tx.transitBooking.findUnique({ where: { id: booking.id }, select: { escrowId: true, metadata: true } });
             if (now.escrowId) throw _err('PAID_IN_APP', 'This booking is paid in Azaman, not directly.');
             if (directPaymentOf(now)) throw _err('PAID_DIRECT', 'You recorded a payment for these seats. The owner can cancel the booking.');
-            const proof = await proofs.find(tx, 'SEAT', booking.id);
+            const proof = await proofs.find(tx, 'SEAT', booking.id, { lock: true });
+            if (proof && (Number(proof.received) !== 0 || proof.refundState ||
+                [proofs.CONFIRMED, proofs.REFUND].includes(proof.status))) {
+                throw _err('SEAT_PAYMENT_REVIEW', 'Check the recorded payment before releasing these seats.');
+            }
             if (proof?.status === proofs.WAITING) throw _err('PAYMENT_BEING_CHECKED', 'The passenger says they have paid. Check that payment first.');
             await audit(tx, {
                 actorId: actorUserId,

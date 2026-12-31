@@ -57,10 +57,29 @@ function shift(ctx, userId, job, expected) {
             (userId !== job.userId || s.employeeId === job.employeeId))));
 }
 
+function sameAssignment(h, job) {
+    return h && job && h.jobId === job.id && h.fromUserId === job.userId &&
+        h.locationId === job.locationId && h.jobVersion.getTime() === job.version.getTime();
+}
+
 function valid(ctx, h, job) {
-    return job && h.fromUserId === job.userId && h.locationId === job.locationId &&
-        h.jobVersion.getTime() === job.version.getTime() && h.expiresAt > ctx.now &&
+    return sameAssignment(h, job) && h.expiresAt > ctx.now &&
         shift(ctx, h.fromUserId, job, h.fromShiftId) && shift(ctx, h.toUserId, job, h.toShiftId);
+}
+
+// Only called after ruling out a live offer. Review never grants a decision.
+function reviewReason(ctx, userId, h, job) {
+    if (!sameAssignment(h, job)) return null;
+    if (!ctx.owner) {
+        // The role, outlet and effective grant must belong to the same clock record.
+        const worker = ctx.staff.find(w => w.userId === userId);
+        if (!job.locationId || !worker?.shifts.some((s, i) => s.shiftId && s.employeeId &&
+            s.locationId === job.locationId && ['MANAGER', 'SUPERVISOR'].includes(s.role) &&
+            worker.can[i](job.locationId))) return null;
+    }
+    if (h.status === 'DECLINED' || h.status === 'EXPIRED') return h.status;
+    if (h.status !== 'PENDING') return null;
+    return h.expiresAt <= ctx.now ? 'EXPIRED' : 'SHIFT_UNAVAILABLE';
 }
 
 async function run(db, input, action) {
@@ -74,7 +93,7 @@ async function run(db, input, action) {
             });
             if (!business) throw changed();
             const now = new Date();
-            const staff = await staffOnDuty(tx, businessProfileId, now, [rules[kind].right]);
+            const staff = await staffOnDuty(tx, businessProfileId, now, [rules[kind].right], { strictAssignments: true });
             return action(tx, { scope: { businessProfileId, kind }, now, staff, owner: business.userId === userId });
         }, { isolationLevel: 'Serializable' });
     } catch (err) {
@@ -109,9 +128,8 @@ async function list(db, input) {
                     peer: peer(outgoing ? h.toUserId : h.fromUserId) });
                 continue;
             }
-            if (ctx.owner && h?.fromUserId === job.userId && ['DECLINED', 'PENDING'].includes(h.status)) {
-                result.review.push(item);
-            }
+            const reason = reviewReason(ctx, userId, h, job);
+            if (reason) result.review.push({ ...item, reason });
             if (job.userId !== userId || !shift(ctx, userId, job)) continue;
             const peers = ctx.staff.filter(w => w.userId !== userId && shift(ctx, w.userId, job)).map(w => peer(w.userId));
             if (peers.length) result.eligible.push({ ...item, peers });
@@ -185,6 +203,9 @@ async function decide(db, input) {
         }
         return decision === 'CANCEL' ? h.toUserId : h.fromUserId;
     });
+    // The recipient may have Today or the end-shift review open on a second
+    // device. Only an acceptance changes both personal duty counts.
+    if (status === 'ACCEPTED') notify(userId, input);
     notify(other, input);
     return { id, status };
 }

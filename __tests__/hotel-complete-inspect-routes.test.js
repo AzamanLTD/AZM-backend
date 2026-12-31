@@ -136,6 +136,30 @@ test('only the assignee may finish by checklist, and only once', async () => {
     await tick(EFUA, body).expect(409);
 });
 
+test.each([[null], [{ task: 'Bath', done: 'false' }], [{ task: ' ', done: true }], [{ done: true }]])(
+    'an invalid sibling %p never allows a final tick to release the room', async row => {
+        const h = hotel({ checklistItems: [{ task: 'Beds', done: false }, row] });
+        await h.tick(EFUA, { itemIndex: 0, done: true }).expect(200);
+        expect(h.task.status).toBe('IN_PROGRESS');
+        expect(h.room.status).toBe('CLEANING');
+    });
+
+test('portal Mark done commits only the reviewed task and keeps room-only retries compatible', async () => {
+    const h = hotel({ updatedAt: DONE_AT, checklistItems: [{ task: ' Beds ', done: false, kind: 'standard' }] });
+    const checklistReview = { roomId: h.room.id, version: DONE_AT.toISOString(), items: [{ task: 'Beds', done: true }] };
+    await refused(h, () => h.complete(EFUA, { checklistReview: { ...checklistReview, roomId: 'other' } }),
+        409, 'HOUSEKEEPING_CHANGED');
+    await refused(h, () => h.complete(EFUA, { checklistReview: { ...checklistReview, items: [] } }),
+        400, 'INVALID_CHECKLIST_REVIEW');
+    await h.complete(EFUA, { checklistReview, notes: 'Checked', photoProofUrl: PHOTO }).expect(200);
+    expect(h.task).toMatchObject({ status: 'COMPLETED', description: 'Guest asked for no feathers · Checked',
+        afterPhotoUrl: PHOTO, checklistItems: [{ task: ' Beds ', done: true, kind: 'standard' }] });
+    expect(h.room.status).toBe('AVAILABLE');
+    await refused(h, () => h.complete(YAW, { checklistReview }), 409, 'NOT_YOUR_TASK');
+    await h.complete(YAW, {}).expect(200);
+    expect(h.prisma.hotelHousekeepingTask.updateMany).toHaveBeenCalledTimes(1);
+});
+
 const savedBase = process.env.SERVER_BASE_URL;
 beforeAll(() => { process.env.SERVER_BASE_URL = 'https://api.test'; });
 afterAll(() => {

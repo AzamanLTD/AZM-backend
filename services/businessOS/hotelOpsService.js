@@ -311,7 +311,9 @@ class HotelOpsService {
             checklist[itemIndex] = { ...checklist[itemIndex], done };
         }
 
-        const allDone = checklist.every(item => item.done);
+        // A malformed entry or a string flag cannot put a room back on sale.
+        const allDone = checklist.every(item => item?.done === true &&
+            typeof item.task === 'string' && item.task.trim().length > 0);
         const completesNow = allDone && task.status !== 'COMPLETED' && task.status !== 'INSPECTED';
         const at = new Date();
 
@@ -544,7 +546,14 @@ class HotelOpsService {
             }),
         ]);
 
-        return { pending, inProgress, completed, inspected, failed };
+        // An older board includes updatedAt but cannot commit a review.
+        // Advertise the exact version the shared finish handler will accept.
+        const { checklistVersion } = require('../hotelStaffService');
+        const active = inProgress.map(task => {
+            const version = checklistVersion(task);
+            return version ? { ...task, checklistVersion: version } : task;
+        });
+        return { pending, inProgress: active, completed, inspected, failed };
     }
 
     // ═══ FRONT DESK ═════════════════════════════════════════════════════════

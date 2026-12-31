@@ -74,7 +74,37 @@ const byRework = (a, b) => Number(b.needsRework) - Number(a.needsRework)
     || a.priority - b.priority
     || new Date(a.createdAt) - new Date(b.createdAt);
 
+const checklistItem = item => typeof item?.task === 'string' && item.task.trim().length > 0 &&
+    typeof item.done === 'boolean';
+
+function checklistVersion(task) {
+    if (task.status !== 'IN_PROGRESS' || !task.roomId || !(task.updatedAt instanceof Date) ||
+        !Number.isFinite(+task.updatedAt) || !Array.isArray(task.checklistItems) ||
+        !task.checklistItems.length || !task.checklistItems.every(checklistItem)) return null;
+    return task.updatedAt.toISOString();
+}
+
+const staleChecklist = () => fail(409, 'HOUSEKEEPING_CHANGED', 'The task changed. Refresh your rooms and review it again.');
+
+// The phone reviews one snapshot. Only the server supplies labels and metadata
+// for storage. Checking an item locally must never release the room.
+function confirmChecklist(task, review) {
+    if (!review || typeof review.version !== 'string' || !review.version ||
+        typeof review.roomId !== 'string' || !review.roomId || !Array.isArray(review.items) ||
+        !review.items.length || !review.items.every(item => checklistItem(item) && item.done)) {
+        throw fail(400, 'INVALID_CHECKLIST_REVIEW', 'Check every item before finishing.');
+    }
+    if (review.version !== checklistVersion(task) || review.roomId !== task.roomId ||
+        review.items.length !== task.checklistItems.length ||
+        task.checklistItems.some((item, i) => item.task.trim() !== review.items[i]?.task?.trim())) {
+        throw staleChecklist();
+    }
+    return task.checklistItems.map(item => ({ ...item, done: true }));
+}
+
 function taskView(t, me) {
+    const mine = Boolean(me) && isMine(t, me);
+    const version = mine && t.room?.id === t.roomId && checklistVersion(t);
     return {
         id: t.id,
         taskType: t.taskType,
@@ -82,12 +112,13 @@ function taskView(t, me) {
         priority: t.priority,
         description: t.description || null,
         checklistItems: Array.isArray(t.checklistItems) ? t.checklistItems : [],
+        ...(version ? { checklistVersion: version } : {}),
         beforePhotoUrl: t.beforePhotoUrl || null,
         afterPhotoUrl: t.afterPhotoUrl || null,
         createdAt: t.createdAt,
         startedAt: t.startedAt || null,
         completedAt: t.completedAt || null,
-        mine: Boolean(me) && isMine(t, me),
+        mine,
         ...inspectionView(t, me),
         forGuest: Boolean(t.reservationId),
         room: t.room ? { id: t.room.id, roomNumber: t.room.roomNumber, floor: t.room.floor, status: t.room.status, roomType: t.room.roomType } : null,
@@ -149,7 +180,7 @@ async function takeTask(prisma, { taskId, userId, businessProfileId, asOwner, au
 }
 
 /**
- * POST /api/business-os/hotel/housekeeping/:id/done { note, photoUrl } — I
+ * POST /api/business-os/hotel/housekeeping/:id/done { note, photoUrl, checklistReview } — I
  * finished my task. Only a task of mine that is under way; the note is added
  * to what the task already says, never in its place.
  */
@@ -179,7 +210,8 @@ async function writeCompletion(prisma, input, portal) {
         const where = { id: String(taskId), businessProfileId };
         if (portal) {
             const task = await tx.hotelHousekeepingTask.findFirst({ where });
-            if (task?.status === 'COMPLETED' && !String(note ?? '').trim() && (photoUrl == null || photoUrl === '')) {
+            if (task?.status === 'COMPLETED' && input.checklistReview === undefined &&
+                !String(note ?? '').trim() && (photoUrl == null || photoUrl === '')) {
                 const { HotelOpsService } = require('./businessOS/hotelOpsService');
                 await new HotelOpsService(tx)._freeAfterTask(task, businessProfileId, task.completedAt);
                 return { result: task };
@@ -200,7 +232,7 @@ async function writeCompletion(prisma, input, portal) {
 }
 
 /** The task as it stood before completion, for a possible guest notice. */
-async function finishMine(prisma, me, { taskId, businessProfileId, note, photoUrl, now = new Date() }) {
+async function finishMine(prisma, me, { taskId, businessProfileId, note, photoUrl, checklistReview, now = new Date() }) {
     const words = note == null ? '' : String(note).replace(/\s+/g, ' ').trim();
     if (words.length > MAX_NOTE) throw fail(400, 'NOTE_TOO_LONG', `Keep it under ${MAX_NOTE} characters.`);
     const photo = readPhoto(photoUrl);
@@ -209,11 +241,15 @@ async function finishMine(prisma, me, { taskId, businessProfileId, note, photoUr
     if (!isMine(task, me) || task.status !== 'IN_PROGRESS') {
         throw fail(409, 'NOT_YOUR_TASK', 'Only a task you have started can be finished here.');
     }
+    const reviewed = checklistReview === undefined ? null : confirmChecklist(task, checklistReview);
     const description = words ? [task.description, words].filter(Boolean).join(' · ').slice(0, 500) : task.description;
     const done = await prisma.hotelHousekeepingTask.updateMany({
-        where: { id: task.id, businessProfileId, ...mineWhere(me), status: 'IN_PROGRESS' },
-        data: { status: 'COMPLETED', completedAt: now, description, ...(photo ? { afterPhotoUrl: photo } : {}) },
+        where: { id: task.id, businessProfileId, ...mineWhere(me), status: 'IN_PROGRESS',
+            ...(reviewed && { roomId: task.roomId, updatedAt: task.updatedAt, checklistItems: { equals: task.checklistItems } }) },
+        data: { status: 'COMPLETED', completedAt: now, description, ...(photo ? { afterPhotoUrl: photo } : {}),
+            ...(reviewed && { checklistItems: reviewed }) },
     });
+    if (reviewed && done.count !== 1) throw staleChecklist();
     if (done.count === 0) throw fail(409, 'NOT_YOUR_TASK', 'Only a task you have started can be finished here.');
     const { HotelOpsService } = require('./businessOS/hotelOpsService');
     // Only a clean, and only the room's last open one, puts it back on sale.
@@ -292,4 +328,4 @@ async function reportProblem(prisma, { roomId, userId, username = null, business
     return taskView(task, null);
 }
 
-module.exports = { myRooms, takeTask, finishTask, completeTask, reportProblem, readPhoto };
+module.exports = { checklistVersion, myRooms, takeTask, finishTask, completeTask, reportProblem, readPhoto };
