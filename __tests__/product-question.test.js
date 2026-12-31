@@ -182,6 +182,94 @@ describe('POST /product-question', () => {
 });
 
 describe('GET /my-thread', () => {
+    const question = (id, changes = {}) => ({
+        id, conversationId: SUPPORT.conversationId, content: 'Could we agree a price?',
+        senderId: CUSTOMER, messageType: 'TEXT', createdAt: AT, ...changes,
+    });
+    function purchase(messageId, orderId = 'o1') {
+        const items = [
+            { productId: 'p1', quantity: 2, name: 'Shirt', unitGhs: '25.50', variants: { Size: 'L', Colour: 'Blue' } },
+            { productId: 'p2', quantity: 1, name: 'Tote', unitGhs: '10.00', variants: {} },
+        ];
+        return {
+            businessProfileId: 'bp-1', customerId: CUSTOMER, conversationId: SUPPORT.conversationId,
+            messageId, orderId, orderRef: 'AZM-' + orderId, subtotalGhs: '61.00', items,
+            signature: require('../services/cartOffers').signature(items),
+            lines: [
+                { productId: 'p2', quantity: 1, unitGhs: '10.00', lineTotalGhs: '10.00', variants: null },
+                { productId: 'p1', quantity: 2, unitGhs: '25.50', lineTotalGhs: '51.00', variants: { Colour: 'Blue', Size: 'L' } },
+            ],
+        };
+    }
+
+    test('only the original customer questions link to their own purchases with one scoped lookup', async () => {
+        state.support = SUPPORT;
+        state.messages = [
+            question('m1'), question('m2'), question('m3', { content: 'Order AZM-o1' }),
+            question('staff', { senderId: OWNER }), question('deleted', { deletedAt: AT }),
+            question('expired', { expiresAt: new Date(0) }), question('edit', { editedAt: AT }),
+            question('link', { messageType: 'LINK' }),
+        ];
+        prisma.$queryRaw.mockResolvedValueOnce([
+            purchase('m2', 'o2'), purchase('m1'), purchase('staff'), purchase('deleted'), purchase('expired'),
+            purchase('edit'), purchase('link'),
+        ]);
+        const res = await read({ businessId: 'bp-1', userId: 99, orderId: 'fake', conversationId: 'wrong' });
+        expect(res.status).toBe(200);
+        expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
+        const [parts, ...scope] = prisma.$queryRaw.mock.calls[0];
+        expect(scope).toEqual(['bp-1', CUSTOMER, SUPPORT.conversationId, ['m1', 'm2', 'm3']]);
+        const sql = parts.join('?');
+        for (const condition of [
+            'o.id = c."orderId"', 'o."businessProfileId" = c."businessProfileId"', 'o."customerId" = c."customerId"',
+            'c."offeredAt" <= c."consumedAt"', 'c."consumedAt" < c."expiresAt"', 'o."escrowId" IS NULL',
+            "o.currency = 'GHS'", `o."paymentMode" = 'DIRECT'`, 'o."amountGhs" = c."offeredTotalGhs"',
+            'o."discountAmount" = c."subtotalGhs" - c."offeredTotalGhs"',
+        ]) expect(sql).toContain(condition);
+        const [first, second, ...others] = res.body.messages;
+        expect(first).toEqual({ id: 'm1', senderType: 'user', text: 'Could we agree a price?', createdAt: AT,
+            cartOrder: { orderId: 'o1', orderRef: 'AZM-o1', businessProfileId: 'bp-1' } });
+        expect(second.cartOrder).toEqual({ orderId: 'o2', orderRef: 'AZM-o2', businessProfileId: 'bp-1' });
+        for (const m of others) expect(m).not.toHaveProperty('cartOrder');
+        nothingWritten();
+    });
+
+    test.each([
+        ['wrong business', r => { r.businessProfileId = 'other'; }],
+        ['wrong customer', r => { r.customerId = 99; }],
+        ['wrong conversation', r => { r.conversationId = 'other'; }],
+        ['till receipt', r => { r.orderRef = 'POS-999'; }],
+        ['changed product', r => { r.lines[0].productId = 'other'; }],
+        ['changed size', r => { r.lines[1].variants.Size = 'S'; }],
+        ['changed quantity', r => { r.lines[1].quantity = 1; }],
+        ['inconsistent line total', r => { r.lines[1].lineTotalGhs = '50.00'; }],
+        ['missing price', r => { r.lines[1].unitGhs = null; }],
+        ['changed subtotal', r => { r.subtotalGhs = '59.99'; }],
+        ['changed snapshot', r => { r.items[0].unitGhs = '20.00'; }],
+        ['missing evidence', r => { r.items = null; }],
+        ['broken snapshot', r => { r.items[1] = null; }],
+    ])('a %s leaves the original message readable without an order link', async (_, change) => {
+        state.support = SUPPORT;
+        state.messages = [question('m1')];
+        const receipt = purchase('m1');
+        change(receipt);
+        prisma.$queryRaw.mockResolvedValueOnce([receipt]);
+        const res = await read();
+        expect(res.status).toBe(200);
+        expect(res.body.messages[0]).not.toHaveProperty('cartOrder');
+    });
+
+    test.each(['42P01', '42703'])('a pending cart migration (%s) does not interrupt chat', async code => {
+        state.support = SUPPORT;
+        state.messages = [question('m1')];
+        prisma.$queryRaw.mockRejectedValueOnce({ code: 'P2010', meta: { code } });
+        const res = await read();
+        expect(res.status).toBe(200);
+        expect(res.body.messages).toEqual([
+            { id: 'm1', senderType: 'user', text: 'Could we agree a price?', createdAt: AT },
+        ]);
+    });
+
     test('returns the caller\'s own support thread, with staff replies as the business', async () => {
         state.support = SUPPORT;
         state.messages = [
