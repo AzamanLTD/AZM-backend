@@ -33,7 +33,17 @@ An outlet cashier can use the till without gaining general order or refund power
 
 Keep the operator, business, location and sale key together through product lookup, the customer's phone connection and the receipt. A change of outlet ends the old basket. An offline sale keeps its original location when the device reconnects. A retry with the original key must not sell twice. Use an authorized account to check the original order before attempting another sale after a shift change.
 
-A reversal uses the outlet recorded on the order. If the item has since moved to a different location, count it there before adjusting stock. The checkout still records quantities. A matching count does not establish which physical serial was sold or returned.
+A reversal uses the outlet recorded on the order. If the item has since moved to a different location, count it there before adjusting stock. Only a checkout that captured the unit labels can prove which physical units were sold or returned.
+
+## Selling and taking back numbered stock
+
+After the receipt and transfer migrations, the next file for owner review is `20270106170000_shop_sale_units/migration.sql`. Run the read-only till readiness checks with the intended release. The complete set now has 45 checks. Keep the old evidence and let existing clients refresh the shelf. Older clients without serial support cannot sell tracked products by quantity alone.
+
+Use one original serial for each unit at the selected outlet. Check the physical label, including leading zeros. Letter case and surrounding spaces do not change the identity. The till accepts up to 50 per line and 100 in total. There is no offline queue for these sales. If a reply is lost, retry the unchanged sale with the same key. Do not start another basket. A successful sale records the count for staff and keeps labels out of customer receipts and live previews.
+
+The first known unit record makes the product subject to serial checks. Reconcile mixed stock before enabling this workflow. Use separate products for anonymous stock and numbered stock. Size-counted variants have no verified serial-to-size mapping. A unit in transit cannot be sold until received by its destination.
+
+For a complete sale reversal, check that the goods can return to stock, then rescan every original numbered unit at the original outlet. A mismatch cancels the whole operation. Never use this action for a lost, damaged or partial return. A repeated reversal cannot release a later sale. This workflow does not move money through an external provider.
 
 ## Completing a Shop delivery
 

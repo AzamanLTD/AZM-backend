@@ -49,6 +49,40 @@ async function matches(tx, shop, requestId, ids) {
     return ids.length === saved.size && ids.every(id => saved.has(id));
 }
 
+// The till and the transfer desk use the same receipt locks after locking
+// the product rows. Read the current state only after taking those locks.
+async function lockUnits(tx, shop, ids) {
+    const receipts = await tx.$queryRaw`
+        SELECT "serialKey", "productId", "locationId" FROM "ShopUnitReceipt"
+        WHERE "businessProfileId" = ${shop} AND "serialKey" IN (${Prisma.join(ids)})
+        ORDER BY "serialKey" FOR UPDATE`;
+    if (receipts.length !== ids.length) return [];
+    const movements = await tx.$queryRaw`
+        SELECT DISTINCT ON (u."serialKey") u."serialKey", a.kind, a."transferId",
+            t."fromProductId", t."toProductId", t."fromLocationId", t."toLocationId"
+        FROM "ShopTransferUnit" u
+        JOIN "StockTransferAction" a USING ("businessProfileId", "requestId")
+        JOIN "StockTransfer" t ON t."businessProfileId" = a."businessProfileId" AND t.id = a."transferId"
+        WHERE u."businessProfileId" = ${shop} AND u."serialKey" IN (${Prisma.join(ids)})
+        ORDER BY u."serialKey", u.sequence DESC`;
+    const latest = new Map(movements.map(r => [r.serialKey, r]));
+    return receipts.map(unit => {
+        const last = latest.get(unit.serialKey);
+        if (!last) return unit;
+        const serialKey = unit.serialKey;
+        if (last.kind === 'RECEIVE') return { serialKey, productId: last.toProductId, locationId: last.toLocationId };
+        if (last.kind === 'RETURN') return { serialKey, productId: last.fromProductId, locationId: last.fromLocationId };
+        return { serialKey, inTransit: last.kind === 'DISPATCH' ? last.transferId : null };
+    });
+}
+
+async function hasSoldUnit(tx, shop, ids) {
+    const [sold] = await tx.$queryRaw`
+        SELECT 1 FROM "ShopSaleUnit" WHERE "businessProfileId" = ${shop}
+        AND "serialKey" IN (${Prisma.join(ids)}) AND "active" IS TRUE LIMIT 1`;
+    return Boolean(sold);
+}
+
 // The clerk rescans the actual label at each handover. These events are
 // evidence of a transfer, never a claim that a unit is currently for sale.
 async function record(tx, shop, transfer, input, ids) {
@@ -60,32 +94,14 @@ async function record(tx, shop, transfer, input, ids) {
     if (!ids.length) return;
     if (transfer.size != null || transfer.sizeGroup != null) invalid();
 
-    // Lock in a stable order after the product locks. Read the latest
-    // movements in a separate statement so a just-committed move is visible.
-    const receipts = await tx.$queryRaw`
-        SELECT "serialKey", "productId", "locationId" FROM "ShopUnitReceipt"
-        WHERE "businessProfileId" = ${shop} AND "serialKey" IN (${Prisma.join(ids)})
-        ORDER BY "serialKey" FOR UPDATE`;
-    if (receipts.length !== ids.length) unavailable();
-    const movements = await tx.$queryRaw`
-        SELECT DISTINCT ON (u."serialKey") u."serialKey", a.kind, a."transferId",
-            t."fromProductId", t."toProductId", t."fromLocationId", t."toLocationId"
-        FROM "ShopTransferUnit" u
-        JOIN "StockTransferAction" a USING ("businessProfileId", "requestId")
-        JOIN "StockTransfer" t ON t."businessProfileId" = a."businessProfileId" AND t.id = a."transferId"
-        WHERE u."businessProfileId" = ${shop} AND u."serialKey" IN (${Prisma.join(ids)})
-        ORDER BY u."serialKey", u.sequence DESC`;
-    const latest = new Map(movements.map(r => [r.serialKey, r]));
-    for (const unit of receipts) {
-        const last = latest.get(unit.serialKey);
-        if (kind !== 'DISPATCH') {
-            if (last?.kind !== 'DISPATCH' || last.transferId !== transfer.id) unavailable();
-            continue;
-        }
-        if (last && !['RECEIVE', 'RETURN'].includes(last.kind)) unavailable();
-        const product = !last ? unit.productId : last.kind === 'RECEIVE' ? last.toProductId : last.fromProductId;
-        const location = !last ? unit.locationId : last.kind === 'RECEIVE' ? last.toLocationId : last.fromLocationId;
-        if (product !== transfer.fromProductId || location !== transfer.fromLocationId) unavailable();
+    const units = await lockUnits(tx, shop, ids);
+    if (units.length !== ids.length) unavailable();
+    const [sales] = await tx.$queryRaw`SELECT to_regclass('"ShopSaleUnit"') IS NOT NULL AS ready`;
+    if (sales.ready && await hasSoldUnit(tx, shop, ids)) unavailable();
+    for (const unit of units) {
+        if (kind === 'DISPATCH') {
+            if (unit.productId !== transfer.fromProductId || unit.locationId !== transfer.fromLocationId) unavailable();
+        } else if (unit.inTransit !== transfer.id) unavailable();
     }
     const rows = ids.map(id => Prisma.sql`(${shop}, ${id}, ${requestId})`);
     await tx.$executeRaw`
@@ -93,4 +109,4 @@ async function record(tx, shop, transfer, input, ids) {
         VALUES ${Prisma.join(rows)}`;
 }
 
-module.exports = { enabled, keys, tracked, matches, record };
+module.exports = { enabled, keys, tracked, matches, record, lockUnits, hasSoldUnit };

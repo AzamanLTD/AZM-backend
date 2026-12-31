@@ -116,6 +116,7 @@ const APP_MIGRATIONS = Object.freeze([
     { name: '20270106140000_till_nearby', created: ['TillNearby'] },
     { name: '20270106150000_shop_unit_receipts', created: ['ShopUnitReceipt'] },
     { name: '20270106160000_shop_transfer_units', created: ['ShopTransferUnit'] },
+    { name: '20270106170000_shop_sale_units', created: ['ShopSaleUnit'] },
 ]);
 
 // The transaction and the lock limit are this installer's job.

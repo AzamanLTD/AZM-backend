@@ -38,6 +38,129 @@ run('the till: branch, size and undo (PostgreSQL)', () => {
     const undo = (order, reason, who = manager) => world.call(who, 'post', `/business-os/pos/orders/${order.id}/undo`, { reason });
     const row = (product) => db.businessProduct.findUnique({ where: { id: product.id } });
 
+    describe('numbered items stay private to this shop and physical shelf', () => {
+        const source = () => shop.places[0];
+        const product = async (serialNumbers, options = {}) => {
+            const p = await world.product(shop.biz, {
+                name: 'Numbered phone', stockQty: 6, locationId: source().id,
+                ...options,
+            });
+            const itemId = unique();
+            await db.$transaction(tx => require('../services/businessOS/unitReceipts').registerUnits(tx, {
+                businessProfileId: shop.biz.id, receivedAt: new Date(), poNumber: 'PO-' + unique(),
+                names: new Map([[itemId, p.name]]),
+                lines: [{ itemId, before: 0, productId: p.id,
+                    receiptTrace: { serialNumbers, locationId: source().id, locationName: source().label } }],
+            }));
+            return p;
+        };
+        const sale = (p, numbers, key = unique(), branch = source(), who = cashier) => sell([], {
+            locationId: branch.id, idempotencyKey: key,
+            items: [{ productId: p.id, quantity: numbers?.length || 1, serialNumbers: numbers }],
+        }, who);
+        const giveBack = (id, returnedSerialNumbers, staff = manager) =>
+            world.call(staff, 'post', `/business-os/pos/orders/${id}/undo`, { returnedSerialNumbers, reason: 'Returned intact' });
+        const privateOnly = response => expect(JSON.stringify(response)).not.toMatch(/device-sn-|serialNumbers|serialKey/i);
+
+        test('review, retry, exact physical undo and resale preserve one income and hide scans', async () => {
+            const ids = ['device-sn-A', 'device-sn-B'];
+            const p = await product(ids);
+            const where = { businessProfileId: shop.biz.id, sourceType: 'POS_SALE' };
+            const settlement = await world.call(cashier, 'get', '/business-os/pos/settlement?includeBranches=1');
+            expect(settlement.body.serialSaleReady).toBe(true);
+            const catalog = await world.call(cashier, 'get', `/business-os/pos/products?branchId=${source().id}&q=numbered`);
+            expect(catalog.body.products.find(x => x.id === p.id)).toMatchObject({ serialSaleReady: true, serialRequired: true });
+            privateOnly(catalog.body);
+            expect((await sale(p)).body.code).toBe('SERIALS_REQUIRED');
+            expect((await sale(p, [ids[0], ids[0].toUpperCase()])).status).toBe(400);
+            expect((await sale(p, ['device-sn-unknown'])).status).toBe(409);
+            expect((await row(p)).stockQty).toBe(6);
+            const key = unique();
+            const sold = await sale(p, ids, key);
+            expect(sold.status).toBe(201);
+            expect(sold.body).toMatchObject({ serialUnitCount: 2, computedGrand: '90.00' });
+            const { order, receipt } = sold.body;
+            const replay = await sale(p, [' DEVICE-SN-b ', ids[0]], key);
+            expect(replay.body).toMatchObject({ duplicate: true, serialUnitCount: 2, order: { id: order.id } });
+            expect((await sale(p, [ids[0], 'device-sn-X'], key)).status).toBe(400);
+            const publicProof = await require('../services/till/receipts').readByLink(db, receipt.url);
+            const staffPage = await require('../services/businessOrderService').listOrdersForBusiness(db, { businessProfileId: shop.biz.id });
+            expect(staffPage.orders.find(o => o.id === order.id).serialUnitCount).toBe(2);
+            privateOnly([sold.body, replay.body, publicProof, staffPage, world.notices, world.emitted]);
+            const entries = () => db.businessLedgerEntry.count({ where: { ...where, sourceId: order.id } });
+            expect(await entries()).toBe(1);
+            expect((await giveBack(order.id, ids, cashier)).status).toBe(403);
+            expect((await giveBack(order.id)).status).toBe(409);
+            expect((await giveBack(order.id, [ids[0]])).status).toBe(409);
+            expect((await giveBack(order.id, [ids[0], 'device-sn-wrong'])).status).toBe(409);
+            expect((await row(p)).stockQty).toBe(4);
+            expect(await entries()).toBe(1);
+            const undone = await giveBack(order.id, ids);
+            expect(undone.body).toMatchObject({ success: true, already: false, serialUnitCount: 2 });
+            expect(await entries()).toBe(2);
+            expect((await row(p)).stockQty).toBe(6);
+            expect((await sale(p, ids)).status).toBe(201);
+            const again = await giveBack(order.id, ids);
+            expect(again.body).toMatchObject({ already: true, serialUnitCount: 2 });
+            privateOnly([undone.body, again.body]);
+            expect((await row(p)).stockQty).toBe(4);
+            expect((await sale(p, [ids[0]])).status).toBe(409);
+            expect(await entries()).toBe(2);
+        });
+
+        test('two sends from the same checkout settle once and replay one receipt', async () => {
+            const ids = ['device-sn-repeat'];
+            const p = await product(ids, { stockQty: 1 });
+            const key = unique();
+            const results = await Promise.all([sale(p, ids, key), sale(p, ids, key)]);
+            expect(results.map(r => r.status).sort()).toEqual([200, 201]);
+            const [first, second] = results.map(r => r.body);
+            expect(first.order.id).toBe(second.order.id);
+            expect(first.receipt.url).toBe(second.receipt.url);
+            expect((await row(p)).stockQty).toBe(0);
+            privateOnly(results.map(r => r.body));
+        });
+
+        test('two sellers cannot consume the same physical unit even with plenty on the shelf', async () => {
+            const ids = ['device-sn-race'];
+            const p = await product(ids);
+            const sales = await Promise.all([sale(p, ids), sale(p, ids, unique(), source(), manager)]);
+            expect(sales.map(r => r.status).sort()).toEqual([201, 409]);
+            expect((await row(p)).stockQty).toBe(5);
+            const winner = sales.find(r => r.status === 201).body.order;
+            await db.businessProduct.update({ where: { id: p.id }, data: { locationId: shop.places[1].id } });
+            expect((await giveBack(winner.id, ids)).status).toBe(409);
+            expect((await db.businessOrder.findUnique({ where: { id: winner.id } })).status).toBe('COMPLETED');
+            expect((await row(p)).stockQty).toBe(5);
+        });
+
+        test('a branch transfer and a sale serialize against the same physical item', async () => {
+            const destination = shop.places[1];
+            const ids = ['device-sn-move', 'device-sn-contended'];
+            const barcode = '00112345';
+            const from = await product(ids, { sku: 'Source', barcode });
+            const to = await world.product(shop.biz, { locationId: destination.id, name: from.name, sku: 'Dest', barcode, stockQty: 0 });
+            const route = '/business-os/retail/stock-transfers';
+            const move = number => world.call(shop.owner, 'post', route, {
+                fromLocationId: source().id, toLocationId: destination.id, fromProductId: from.id, toProductId: to.id,
+                fromSku: from.sku, toSku: to.sku, barcode, quantity: 1, requestId: unique(), serialNumbers: [number],
+            });
+            const dispatch = await move(ids[0]);
+            expect(dispatch.status).toBe(200);
+            expect((await sale(from, [ids[0]])).status).toBe(409);
+            const receive = await world.call(shop.owner, 'post', route + '/' + dispatch.body.transfer.id + '/actions', {
+                kind: 'RECEIVE', quantity: 1, expectedRemaining: 1, requestId: unique(), serialNumbers: [ids[0]],
+            });
+            expect(receive.status).toBe(200);
+            expect((await sale(to, undefined, unique(), destination)).body.code).toBe('SERIALS_REQUIRED');
+            expect((await sale(to, [ids[0]], unique(), destination)).status).toBe(201);
+            expect((await sale(from, [ids[0]])).status).toBe(409);
+            const [sold, moved] = await Promise.all([sale(from, [ids[1]]), move(ids[1])]);
+            expect([[201, 409], [409, 200]]).toContainEqual([sold.status, moved.status]);
+            expect((await row(from)).stockQty).toBe(4);
+        });
+    });
+
     test('a size is asked for, priced as in the basket, written down and taken from its own stock', async () => {
         const tee = await world.product(shop.biz, { name: 'Tee', variants: SIZES, stockQty: 3, sizeStock: { group: 'Size', left: { S: 1, M: 2 } }, modifierGroups: [{ name: 'Print', options: [{ name: 'Name', priceDeltaGhs: '5.50' }] }] });
         const none = await sell([[tee, 1]]);

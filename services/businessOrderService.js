@@ -4,7 +4,7 @@ const { sumOrdersByCurrency, averageOrderValue } = require('../src/lib/businessR
 const { newBillNumber } = require('./billNumber');
 const { Prisma } = require('@prisma/client');
 const { OrderCurrencyError, CODES: CURRENCY_CODES, readOrderAmount } = require('../src/lib/businessOrderCurrency');
-const { excludingTillOrders } = require('../src/lib/tillOrder');
+const { excludingTillOrders, isTillOrder } = require('../src/lib/tillOrder');
 const { testingTag } = require('./testingBusiness');
 // Native-GHS pricing authority: a cedi order is priced from the merchant's own
 // confirmed price row, never from a client number and never from a conversion.
@@ -329,7 +329,25 @@ const listOrdersForBusiness = async (prisma, { businessProfileId, status, limit,
     const page = hasMore ? rows.slice(0, take) : rows;
     // A till sale has no customer of its own; whoever had it on their phone is named.
     const atTill = await require('./till/receipts').customersOf(prisma, page);
-    const orders = page.map((order) => (atTill.get(order.id) ? { ...order, tillCustomer: atTill.get(order.id) } : order));
+    // Staff need the size of the physical return to ask for a fresh scan.
+    // Never copy the private identifiers or other ledger metadata to an order.
+    const tillIds = page.filter(isTillOrder).map(order => order.id);
+    const counts = new Map();
+    if (tillIds.length && prisma.businessLedgerEntry?.findMany) {
+        const sales = await prisma.businessLedgerEntry.findMany({
+            where: { businessProfileId, sourceType: 'POS_SALE', sourceId: { in: tillIds }, reversalOfId: null },
+            select: { sourceId: true, metadata: true },
+        });
+        for (const sale of sales) {
+            const count = sale.metadata?.serialUnitCount;
+            if (Number.isSafeInteger(count) && count > 0) counts.set(sale.sourceId, count);
+        }
+    }
+    const orders = page.map(order => ({
+        ...order,
+        ...(atTill.get(order.id) ? { tillCustomer: atTill.get(order.id) } : {}),
+        ...(counts.has(order.id) ? { serialUnitCount: counts.get(order.id) } : {}),
+    }));
     return { orders, hasMore, nextCursor: hasMore ? orders[orders.length - 1].id : null, total };
 };
 
