@@ -48,6 +48,20 @@ test.each(['/marketplace/business/one/reservations', '/marketplace/transit/trips
         await request(app).post('/api' + path).send({}).expect(204);
     });
 
+test('the counter cannot reserve a seat for wallet payment even when the body names no wallet', async () => {
+    const result = await request(app).post('/api/business-os/transit/counter/wallet-holds')
+        .send({ tripId: 'one', seatIds: ['1A'], azamanId: 'AZM-1' }).expect(403);
+    expect(result.body).toMatchObject({ success: false, code: 'EXTERNAL_PAYMENT_REQUIRED' });
+});
+
+test('cash counter holds, release, sales and ticket lookup still reach their own checks', async () => {
+    const counter = '/api/business-os/transit/counter';
+    await request(app).post(counter + '/holds').send({ tripId: 'one', seatIds: ['1A'] }).expect(204);
+    await request(app).delete(counter + '/holds/one').expect(204);
+    await request(app).post(counter + '/sales').send({ tripId: 'one', seatIds: ['1A'] }).expect(204);
+    await request(app).get(counter + '/sales/one/ticket').expect(204);
+});
+
 test('chat does not accept a multipart transfer', async () => {
     await request(app).post('/api/conversations/c/messages').field('type', 'MONEY_SEND').expect(403);
 });

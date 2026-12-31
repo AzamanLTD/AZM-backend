@@ -1,5 +1,6 @@
 const { findActiveEmployment } = require('../businessSelection');
 const { resolvePermissions } = require('../../middleware/requirePermission');
+const { resolveOutletScope } = require('../access/outletScope');
 const { OPEN_SHIFT } = require('./shiftService');
 
 async function stockDuties(db, businessProfileId, userId) {
@@ -82,8 +83,34 @@ async function duties(db, employee, permissions) {
             }
             break;
     }
-    // Fuel has no personal pump ledger in the launch edition.
+    // Station requests belong to the outlet until an attendant responds.
     return [];
+}
+
+// A shared queue is context for this shift. It must never become a personal
+// handover obligation, a sale or a claim that fuel has been dispensed.
+async function stationActivity(db, employee, shift, now) {
+    if (employee.businessProfile.category !== 'FUEL' || !shift.locationId ||
+        !shift.clockInTime || shift.clockInTime > now) return [];
+    const { businessProfileId, userId } = employee;
+    const access = await resolveOutletScope(db, { userId, businessProfileId, now, strictAssignments: true });
+    if (!access.can('fuel.board.manage', shift.locationId)) return [];
+    const station = await db.businessLocation.findFirst({
+        where: {
+            id: shift.locationId, businessProfileId, isActive: true,
+            businessProfile: { category: 'FUEL', isSuspended: false, isPausedByOwner: false, isPubliclyDiscoverable: true },
+        },
+        select: { id: true },
+    });
+    if (!station) return [];
+    const common = { locationId: station.id, cancelledAt: null, userId: { not: userId } };
+    const [waiting, answered] = await Promise.all([
+        db.fuelRequest.count({ where: { ...common, acknowledgedAt: null, expiresAt: { gt: now } } }),
+        db.fuelRequest.count({ where: {
+            ...common, acknowledgedBy: userId, acknowledgedAt: { gte: shift.clockInTime, lte: now },
+        } }),
+    ]);
+    return [['Waiting at station', waiting], ['You acknowledged', answered]];
 }
 
 function refuse(statusCode, message) {
@@ -102,7 +129,7 @@ async function shiftBrief(db, { userId, businessProfileId, shiftId }, now = new 
     if (!employee) refuse(403, 'You are not on staff here.');
     const scope = { businessProfileId, employeeId: employee.id, userId };
     const shift = await db.shift.findFirst({
-        where: { ...scope, id: shiftId, ...OPEN_SHIFT }, select: { id: true },
+        where: { ...scope, id: shiftId, ...OPEN_SHIFT }, select: { id: true, locationId: true, clockInTime: true },
     });
     if (!shift) refuse(404, 'This shift is not open here.');
 
@@ -110,18 +137,19 @@ async function shiftBrief(db, { userId, businessProfileId, shiftId }, now = new 
     const start = new Date(now);
     start.setUTCHours(0, 0, 0, 0);
     const tomorrow = new Date(start.getTime() + 86400000);
-    const [upcoming, cover, assignments] = await Promise.all([
+    const [upcoming, cover, assignments, station] = await Promise.all([
         db.shift.count({ where: { ...scope, status: 'SCHEDULED', startTime: { gt: now, lt: tomorrow } } }),
         db.shiftSwap.count({ where: {
             businessProfileId, requestingEmployeeId: employee.id, requestingUserId: userId,
             status: 'PENDING', requestingShift: { businessProfileId, status: 'SCHEDULED', startTime: { gt: now } },
         } }),
         resolvePermissions(db, userId, businessProfileId).then(rights => duties(db, employee, rights)),
+        stationActivity(db, employee, shift, now),
     ]);
     const checks = [['Pending cover requests', cover], ...assignments];
     return {
         businessProfileId, shiftId,
-        metrics: [['Later today', upcoming], ['Cover requests', cover], ...assignments]
+        metrics: [['Later today', upcoming], ['Cover requests', cover], ...assignments, ...station]
             .map(([label, value]) => ({ label, value })),
         checked: checks.map(([label]) => label),
         items: checks.filter(([, count]) => count > 0).map(([label, count]) => ({ text: label + ': ' + count })),

@@ -262,9 +262,9 @@ async function assertNightsNotBeingChecked(client, reservationId) {
 
 /** Subtotal, tax (the business's default presets, as at the till) and total. */
 async function totalsOf(client, tab, items) {
-    // Once cash has been recorded the figures belong to that sale. Changing
-    // the hotel's default tax later must never change a guest's old bill.
-    if (tab.status === 'PAID' && tab.paymentMethod === 'CASH') {
+    // A reviewed room bill keeps its tax through direct payment and receipt
+    // history. Older finalized rows without a stored tax use the legacy calculation.
+    if (tab.status === 'PAID' || (['FINALIZED', 'CLOSED'].includes(tab.status) && tab.taxTotalGhs != null)) {
         if (tab.currency !== 'GHS' || tab.subtotalGhs == null || tab.taxTotalGhs == null || tab.grandTotalGhs == null) return null;
         return {
             subtotalGhs: money(tab.subtotalGhs),
@@ -640,18 +640,50 @@ async function staffRoomBill(client, { reservationId, businessProfileId }) {
     return { stay, tab };
 }
 
+function validateBillReview({ expectedRoomId, expectedTabId, expectedItemIds, expectedTotalGhs }) {
+    const validId = (id) => typeof id === 'string' && id.length > 0 && id.trim() === id && id.length <= 190;
+    if (!validId(expectedRoomId) || !validId(expectedTabId) || expectedTotalGhs == null
+        || !Array.isArray(expectedItemIds) || !expectedItemIds.length || !expectedItemIds.every(validId)
+        || new Set(expectedItemIds).size !== expectedItemIds.length) {
+        throw fail(400, 'INVALID_INPUT', 'Review the room and all bill lines before continuing.');
+    }
+}
+
 /**
  * POST /api/business-os/hotel/stays/:reservationId/finalize
  * (hotel.folio.settle) — the desk brings the bill: the room bill is
  * finalized exactly as a table's bill is (services/dineInTabService), and
- * the guests then pay it in the app, together or split (the shared bill).
+ * the guest can report direct payment for the hotel to confirm.
  */
-async function finalizeRoomBill(prisma, { reservationId, businessProfileId, actorId, io }) {
+async function finalizeRoomBill(prisma, { reservationId, businessProfileId, actorId, io,
+    expectedRoomId, expectedTabId, expectedItemIds, expectedTotalGhs }) {
     await assertEnabled(prisma, businessProfileId);
+    // A legacy desk sends no review. A partial review must never silently opt out.
+    const reviewed = [expectedRoomId, expectedTabId, expectedItemIds, expectedTotalGhs].some((x) => x !== undefined);
+    if (reviewed) validateBillReview({ expectedRoomId, expectedTabId, expectedItemIds, expectedTotalGhs });
     const { tab } = await staffRoomBill(prisma, { reservationId, businessProfileId });
     if (tab.status !== 'OPEN') throw fail(409, 'BILL_CLOSED', 'This room bill has already been brought or settled.');
     await assertNightsNotBeingChecked(prisma, reservationId);
     const result = await require('./dineInTabService').finalizeTab(prisma, {
+        // Recheck on every serializable attempt, including equal-price replacements.
+        async verifyRoom(tx, current) {
+            await assertEnabled(tx, businessProfileId);
+            const stay = await staffStay(tx, { reservationId, businessProfileId });
+            if (stay.reservation.status !== 'CHECKED_IN' || current.reservationId !== reservationId
+                || (reviewed && stay.room?.id !== expectedRoomId)) {
+                throw fail(409, 'STAY_CHANGED', 'The stay changed. Check the front desk again.');
+            }
+            const totals = current.currency === 'GHS' ? await totalsOf(tx, current, current.items) : null;
+            if (!totals) throw fail(409, 'GHS_PRICE_UNAVAILABLE', 'Review all room charges in cedis before sending the bill.');
+            if (!reviewed) return totals;
+            const ids = new Set(expectedItemIds);
+            if (current.id !== expectedTabId || current.items.length !== ids.size
+                || current.items.some((item) => !ids.has(item.id))
+                || totals.totalGhs !== expectedTotalGhs) {
+                throw fail(409, 'BILL_CHANGED', 'The room bill changed. Review the latest bill before sending it.');
+            }
+            return totals;
+        },
         tabId: tab.id,
         businessProfileId,
         userId: actorId,
@@ -672,12 +704,7 @@ async function settleRoomBillCash(prisma, { reservationId, businessProfileId, ac
     await assertEnabled(prisma, businessProfileId);
     // Older tills send only the total. Never silently downgrade a partial review.
     const reviewed = [expectedRoomId, expectedTabId, expectedItemIds].some((x) => x !== undefined);
-    const validId = (id) => typeof id === 'string' && id.length > 0 && id.trim() === id && id.length <= 190;
-    if (reviewed && (!validId(expectedRoomId) || !validId(expectedTabId) || expectedTotalGhs == null
-        || !Array.isArray(expectedItemIds) || !expectedItemIds.length || !expectedItemIds.every(validId)
-        || new Set(expectedItemIds).size !== expectedItemIds.length)) {
-        throw fail(400, 'INVALID_INPUT', 'Review the room and all bill lines before recording cash.');
-    }
+    if (reviewed) validateBillReview({ expectedRoomId, expectedTabId, expectedItemIds, expectedTotalGhs });
     const { tab } = await staffRoomBill(prisma, { reservationId, businessProfileId });
     if (reviewed && tab.id !== expectedTabId) {
         throw fail(409, 'BILL_CHANGED', 'The room bill changed. Review it again.');

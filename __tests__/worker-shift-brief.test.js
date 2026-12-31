@@ -185,3 +185,51 @@ describe('stock counts after shift handover', () => {
         expect(db.dutyHandover.findMany).not.toHaveBeenCalled();
     });
 });
+
+describe('Fuel station activity stays separate from assigned duties', () => {
+    const clockInTime = new Date('2026-12-30T22:00:00Z');
+    function atStation(assignment = 'east-station') {
+        const db = fixture('FUEL', ['fuel.board.manage']);
+        db.shift.findFirst.mockResolvedValue({ id: input.shiftId, locationId: 'east-station', clockInTime });
+        db.businessEmployee.findUnique = jest.fn().mockResolvedValue({
+            id: 'job', businessProfileId: 'east', status: 'ACTIVE', permissions: ['fuel.board.manage'],
+            roleAssignments: [{ locationId: assignment, role: { permissions: ['fuel.board.manage'] } }],
+        });
+        db.businessLocation = { findFirst: jest.fn().mockResolvedValue({ id: 'east-station' }) };
+        db.fuelRequest = { count: jest.fn().mockResolvedValueOnce(4).mockResolvedValueOnce(2) };
+        return db;
+    }
+
+    test('uses the open overnight shift and only this attendant’s responses', async () => {
+        const db = atStation();
+        const result = await shiftBrief(db, input, now);
+        expect(result.metrics.slice(2)).toEqual([
+            { label: 'Waiting at station', value: 4 }, { label: 'You acknowledged', value: 2 },
+        ]);
+        expect(result.items).toEqual([]);
+        expect(result.checked).toEqual(['Pending cover requests']);
+        expect(db.businessLocation.findFirst.mock.calls[0][0].where).toMatchObject({
+            id: 'east-station', businessProfileId: 'east', isActive: true,
+        });
+        const where = { locationId: 'east-station', cancelledAt: null, userId: { not: 7 } };
+        expect(db.fuelRequest.count.mock.calls).toEqual([
+            [{ where: { ...where, acknowledgedAt: null, expiresAt: { gt: now } } }],
+            [{ where: { ...where, acknowledgedBy: 7, acknowledgedAt: { gte: clockInTime, lte: now } } }],
+        ]);
+    });
+
+    test.each(['moved', 'inactive', 'no outlet', 'missing clock', 'future clock'])(
+        'omits station figures instead of inferring zero for %s', async reason => {
+            const db = atStation(reason === 'moved' ? 'different' : 'east-station');
+            if (reason === 'inactive') db.businessLocation.findFirst.mockResolvedValue(null);
+            if (reason === 'no outlet') db.shift.findFirst.mockResolvedValue({ clockInTime });
+            if (reason === 'missing clock') db.shift.findFirst.mockResolvedValue({ locationId: 'east-station' });
+            if (reason === 'future clock') db.shift.findFirst.mockResolvedValue({
+                locationId: 'east-station', clockInTime: new Date(now.getTime() + 1000),
+            });
+            const result = await shiftBrief(db, input, now);
+            expect(result.metrics).toHaveLength(2);
+            expect(db.fuelRequest.count).not.toHaveBeenCalled();
+        },
+    );
+});

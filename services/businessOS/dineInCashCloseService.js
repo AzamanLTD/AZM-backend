@@ -244,7 +244,7 @@ class DineInCashCloseService {
                     // A room bill sent to the guest's phone stays with the phone
                     // (services/stayFolioService).
                     if (tab.status === 'FINALIZED' && tab.reservationId) {
-                        throw fail('TAB_ALREADY_CLOSED', 'This room bill was sent to the guest to pay in the app.');
+                        throw fail('TAB_ALREADY_CLOSED', 'This room bill was already sent. Check its payment status with the front desk before taking cash.');
                     }
                     // A bill that was already brought can still be paid in
                     // notes, unless some of it was paid or is being paid

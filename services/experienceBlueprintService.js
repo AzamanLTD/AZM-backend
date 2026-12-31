@@ -70,6 +70,15 @@ const CATEGORY_OPTIONS = Object.freeze({
     customerContext: Object.freeze({ tableNumber: false, serviceMode: false, passenger: true }),
     persistentTray: false,
   }),
+  // The station owns the grade and amount review. A layout cannot turn a
+  // request into a basket, a payment or permission to operate a pump.
+  FUEL: Object.freeze({
+    navigationModes: Object.freeze(['CONTEXTUAL']),
+    detailPresentations: Object.freeze(['MORPH', 'SERVICE_DOSSIER']),
+    commitStyles: Object.freeze([COMMIT_STYLES.MATERIAL]),
+    customerContext: Object.freeze({ tableNumber: false, serviceMode: false, passenger: false }),
+    persistentTray: false,
+  }),
   DEFAULT: Object.freeze({
     navigationModes: Object.freeze(['CONTEXTUAL']),
     detailPresentations: Object.freeze(['MORPH', 'SERVICE_DOSSIER']),
@@ -163,6 +172,8 @@ function presetForCategory(category) {
     case 'RETAIL': return PRESETS.SHOP_FLOOR;
     case 'HOSPITALITY': return PRESETS.BUILDING_WALK;
     case 'LOGISTICS': return PRESETS.TRAVEL_JOURNEY;
+    // Both Studio and Flutter understand this v1 preset for stations.
+    case 'FUEL': return PRESETS.SERVICE_JOURNEY;
     default: return PRESETS.SERVICE_JOURNEY;
   }
 }
@@ -182,8 +193,8 @@ function defaultsForCategory(category) {
       presentation: options.detailPresentations[options.detailPresentations.length - 1],
       showGallery: true,
       showSpecifications: true,
-      showOptions: true,
-      showQuantity: true,
+      showOptions: key !== 'FUEL',
+      showQuantity: key !== 'FUEL',
     },
     customerContext: {
       enabled: true,
@@ -445,8 +456,10 @@ function normalizeExperienceBlueprint(input, category) {
       presentation: enumValue(raw.detail?.presentation, options.detailPresentations, defaults.detail.presentation),
       showGallery: bool(raw.detail?.showGallery, defaults.detail.showGallery),
       showSpecifications: bool(raw.detail?.showSpecifications, defaults.detail.showSpecifications),
-      showOptions: bool(raw.detail?.showOptions, defaults.detail.showOptions),
-      showQuantity: bool(raw.detail?.showQuantity, defaults.detail.showQuantity),
+      // Older generic drafts may contain retail defaults. Ignore those
+      // switches in the effective station view without editing the source.
+      showOptions: key !== 'FUEL' && bool(raw.detail?.showOptions, defaults.detail.showOptions),
+      showQuantity: key !== 'FUEL' && bool(raw.detail?.showQuantity, defaults.detail.showQuantity),
     },
     customerContext: {
       enabled: bool(raw.customerContext?.enabled, defaults.customerContext.enabled),

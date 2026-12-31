@@ -144,6 +144,33 @@ run('station amount requests (PostgreSQL)', () => {
         expect((await record(request)).acknowledgedAt.toISOString()).toBe(accepted.acknowledgedAt);
     });
 
+    test('an open shift separates the station queue from the worker’s own responses', async () => {
+        const { shiftBrief } = require('../services/businessOS/shiftBrief');
+        const { person, assignment } = await attendant(north);
+        const start = new Date(Date.now() - 60000);
+        const shift = await w.db.shift.create({ data: {
+            businessProfileId: biz.id, employeeId: person.employee.id, userId: person.id,
+            locationId: north.id, shiftDate: start, startTime: start, clockInTime: start,
+            endTime: new Date(Date.now() + 3600000), status: 'CLOCKED_IN',
+        } });
+        const brief = () => shiftBrief(w.db, { businessProfileId: biz.id, userId: person.id, shiftId: shift.id });
+        const request = saved(await ask());
+        saved(await ask(terms({ locationId: south.id }), await w.person()));
+        const other = saved(await ask(terms(), await w.person()));
+        saved(await acknowledge(other, owner));
+        const before = await brief();
+        expect(before.metrics.slice(2)).toEqual([
+            { label: 'Waiting at station', value: 1 }, { label: 'You acknowledged', value: 0 },
+        ]);
+        expect(before.items).toEqual([]);
+        saved(await acknowledge(request, person));
+        expect((await brief()).metrics.slice(2)).toEqual([
+            { label: 'Waiting at station', value: 0 }, { label: 'You acknowledged', value: 1 },
+        ]);
+        await w.db.employeeRoleAssignment.update({ where: { id: assignment.id }, data: { revokes: [right] } });
+        expect((await brief()).metrics).toHaveLength(2);
+    });
+
     test('queue continuation handles tied timestamps, an absent boundary and a different outlet grant', async () => {
         const { person, assignment } = await attendant(north);
         const users = await w.db.user.createManyAndReturn({
