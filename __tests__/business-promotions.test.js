@@ -282,6 +282,11 @@ describe('storefront checkout route', () => {
 });
 
 describe('applyCheckoutPromotion', () => {
+    // Checkout reads the clock internally. Keep the offer active so both
+    // cases reach the competing usage claim instead of failing on expiry.
+    beforeEach(() => { jest.useFakeTimers({ now: NOW }); });
+    afterEach(() => { jest.useRealTimers(); });
+
     test('an explicit code that can no longer be used withdraws the unpaid order', async () => {
         const tx = {
             $queryRaw: jest.fn(async () => [{ id: 'promo-1' }]),
@@ -296,6 +301,7 @@ describe('applyCheckoutPromotion', () => {
             order, choice: { promotion: { id: 'promo-1' } }, codeSent: true, customerId: 7,
             items: [{ productId: 'a', unitPrice: 10, quantity: 1 }],
         });
+        expect(tx.$executeRaw).toHaveBeenCalledTimes(1);
         expect(out.refusal).toMatchObject({ code: 'PROMOTION_LIMIT_REACHED' });
         expect(tx.businessOrder.updateMany).toHaveBeenCalledWith(expect.objectContaining({
             where: { id: 'ord-1', status: 'AWAITING_PAYMENT', promotionId: null },
@@ -316,6 +322,7 @@ describe('applyCheckoutPromotion', () => {
             order, choice: { promotion: { id: 'promo-1' } }, codeSent: false, customerId: 7,
             items: [{ productId: 'a', unitPrice: 10, quantity: 1 }],
         });
+        expect(tx.$executeRaw).toHaveBeenCalledTimes(1);
         expect(out.refusal).toBeUndefined();
         expect(out.order.amountUsdc).toBe(10);
         expect(tx.businessOrder.updateMany).not.toHaveBeenCalled();

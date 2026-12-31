@@ -33,6 +33,8 @@ run('station amount requests (PostgreSQL)', () => {
     const cancel = (request, person = driver) => w.post(person, `${root}/${request.id}/cancel`, {});
     const acknowledge = (request, person = owner, at = north) => w.post(person,
         `/fuel/stations/${at.id}/requests/${request.id}/acknowledge`, {});
+    const readRequest = (request, person = owner, at = north) => w.get(person,
+        `/fuel/stations/${at.id}/requests/${request.id}`);
     const saved = result => {
         expect(result.status).toBe(200);
         expect(result.body.success).toBe(true);
@@ -119,6 +121,65 @@ run('station amount requests (PostgreSQL)', () => {
             data: { createdAt: new Date(now - 601000), acknowledgedAt: new Date(now - 60000), expiresAt: new Date(now - 1000) },
         });
         expect(await current()).toBeNull();
+        expect((await readRequest(request, here.person)).status).toBe(404);
+    });
+
+    test('only the confirming attendant can recover a lost reply within the live window', async () => {
+        const { person, assignment } = await attendant(north);
+        const elsewhere = await attendant(south);
+        const request = saved(await ask());
+        expect(saved(await readRequest(request, person))).toEqual(request);
+        expect((await readRequest(request, elsewhere.person)).status).toBe(403);
+        expect((await readRequest(request, owner, south)).status).toBe(404);
+        const accepted = saved(await acknowledge(request, person));
+        expect(await queue(person)).toEqual([]);
+        const recovery = await readRequest(request, person);
+        expect(recovery.headers['cache-control']).toBe('no-store');
+        expect(saved(recovery)).toEqual(accepted);
+        expect(recovery.text).not.toMatch(/"userId"|"requestId"|"phoneNumber"|"acknowledgedBy"/);
+        expect((await readRequest(request, owner)).status).toBe(404);
+        await w.db.employeeRoleAssignment.update({ where: { id: assignment.id }, data: { revokes: [right] } });
+        expect((await readRequest(request, person)).status).toBe(403);
+        expect(notifyCustomer).toHaveBeenCalledTimes(1);
+        expect((await record(request)).acknowledgedAt.toISOString()).toBe(accepted.acknowledgedAt);
+    });
+
+    test('queue continuation handles tied timestamps, an absent boundary and a different outlet grant', async () => {
+        const { person, assignment } = await attendant(north);
+        const users = await w.db.user.createManyAndReturn({
+            data: Array.from({ length: 102 }, (_, i) => ({
+                username: `fuelqueue${i}`, email: `fuelqueue${i}@example.test`, password: driver.password,
+            })),
+            select: { id: true },
+        });
+        const now = Date.now();
+        const rows = users.map(({ id }, i) => ({
+            id: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`,
+            userId: id, requestId: randomUUID(), reference: `Q${String(i).padStart(5, '0')}`,
+            locationId: i === 100 ? south.id : north.id, grade: 'PETROL', amountGhs: '25.00',
+            createdAt: new Date(i === 101 ? now : now - 1000), expiresAt: new Date(now + 599000),
+        }));
+        await w.db.fuelRequest.createMany({ data: rows });
+        const first = await w.get(owner, '/fuel/requests');
+        expect(first.status).toBe(200);
+        expect(first.body.requests.map(row => row.id)).toEqual(rows.slice(0, 100).map(row => row.id));
+        expect(first.body.nextCursor).toMatch(/^[a-zA-Z0-9_-]+$/);
+        const cursorPage = `/fuel/requests?cursor=${first.body.nextCursor}`;
+        await w.db.fuelRequest.delete({ where: { id: rows[99].id } });
+        const next = await w.get(owner, cursorPage);
+        expect(next.status).toBe(200);
+        expect(next.body.requests.map(row => row.id)).toEqual([rows[100].id, rows[101].id]);
+        expect(next.body.nextCursor).toBeUndefined();
+        expect(saved(await readRequest(rows[100], owner, south))).toEqual(next.body.requests[0]);
+        const scoped = await w.get(person, cursorPage);
+        expect(scoped.status).toBe(200);
+        expect(scoped.body.requests).toEqual([next.body.requests[1]]);
+        await w.db.employeeRoleAssignment.update({ where: { id: assignment.id }, data: { revokes: [right] } });
+        expect((await w.get(person, cursorPage)).status).toBe(403);
+        await w.db.fuelRequest.update({ where: { id: rows[100].id }, data: { expiresAt: new Date(now) } });
+        expect((await w.get(owner, cursorPage)).body.requests).toEqual([next.body.requests[1]]);
+        expect(notifyCustomer).not.toHaveBeenCalled();
+        expect(notifyStaff).not.toHaveBeenCalled();
     });
 
     test('identical simultaneous submissions and later retries reuse one reference and one notification', async () => {
@@ -149,6 +210,7 @@ run('station amount requests (PostgreSQL)', () => {
         expect((await cancel(request, other)).status).toBe(404);
         expect(await current()).toEqual(request);
         expect(saved(await cancel(request))).toMatchObject({ id: request.id, status: 'CANCELLED' });
+        expect((await readRequest(request)).status).toBe(404);
         const firstCancellation = (await record(request)).cancelledAt;
         expect(saved(await cancel(request)).status).toBe('CANCELLED');
         expect((await record(request)).cancelledAt).toEqual(firstCancellation);
@@ -292,6 +354,7 @@ run('station amount requests (PostgreSQL)', () => {
         const request = saved(await ask(terms(), owner));
         expect(notifyStaff.mock.calls[0][1]).toEqual([person.id]);
         expect(await queue(owner)).toEqual([]);
+        expect((await readRequest(request, owner)).status).toBe(404);
         expect((await acknowledge(request, owner)).status).toBe(404);
         expect(await queue(person)).toEqual([request]);
     });

@@ -123,14 +123,51 @@ async function cancel(db, userId, id) {
     });
 }
 
+const pageSize = 100;
+const cursorFor = row => Buffer.from(`${row.createdAt.getTime()}:${row.id}`).toString('base64url');
+
+// A cursor is only a sort boundary, never a grant. Keeping both keys allows
+// the last request on a page to disappear without skipping its neighbours.
+function afterCursor(cursor) {
+    if (cursor === undefined) return {};
+    const invalid = () => refusal(400, 'INVALID_CURSOR', 'Refresh the station requests.');
+    if (typeof cursor !== 'string' || !/^[A-Za-z0-9_-]{1,160}$/.test(cursor)) throw invalid();
+    const decoded = Buffer.from(cursor, 'base64url').toString('utf8');
+    const match = /^(\d{1,13}):([A-Za-z0-9_-]{1,100})$/.exec(decoded);
+    if (!match) throw invalid();
+    const createdAt = new Date(Number(match[1]));
+    const id = match[2];
+    if (cursorFor({ createdAt, id }) !== cursor) throw invalid();
+    return { OR: [{ createdAt: { gt: createdAt } }, { createdAt, id: { gt: id } }] };
+}
+
 async function queue(db, { businessProfileId, actor }, req) {
+    const boundary = afterCursor(req.query?.cursor);
     const rows = await db.fuelRequest.findMany({
-        where: { ...pending(new Date()), userId: { not: actor.id },
+        where: { ...pending(new Date()), ...boundary, userId: { not: actor.id },
             ...(req.fuelStations ? { locationId: { in: req.fuelStations } } : {}),
             location: { businessProfileId, ...active } },
-        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], take: 100, include,
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], take: pageSize + 1, include,
     });
-    return { requests: rows.map(view).filter(row => row.status === 'PENDING') };
+    const requests = rows.slice(0, pageSize).map(view).filter(row => row.status === 'PENDING');
+    if (rows.length > pageSize) return { requests, nextCursor: cursorFor(rows[pageSize - 1]) };
+    return { requests };
+}
+
+// A lost acknowledgement response removes the row from the pending queue.
+// Only its attendant can recover that confirmation, during the same live
+// request window. A read must never trigger a write or a second notice.
+async function readRequest(db, { businessProfileId, actor, locationId }, req) {
+    const row = await db.fuelRequest.findFirst({
+        where: {
+            id: req.params.id, locationId, location: { businessProfileId, ...active },
+            userId: { not: actor.id }, expiresAt: { gt: new Date() }, cancelledAt: null,
+            OR: [{ acknowledgedAt: null }, { acknowledgedBy: actor.id }],
+        },
+        include,
+    });
+    if (!row || row.expiresAt <= new Date()) throw absent();
+    return { request: view(row) };
 }
 
 async function acknowledge(db, { businessProfileId, actor, locationId }, req) {
@@ -169,4 +206,4 @@ async function acknowledge(db, { businessProfileId, actor, locationId }, req) {
     return { request: result.request };
 }
 
-module.exports = { create, current, cancel, queue, acknowledge };
+module.exports = { create, current, cancel, queue, readRequest, acknowledge };
