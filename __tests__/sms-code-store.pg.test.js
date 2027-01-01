@@ -79,6 +79,46 @@ run('texted codes in PostgreSQL', () => {
         expect(servers[0].unlockDeliverability()).toEqual({ available: true, reason: null });
     });
 
+    test('correcting a member phone retires the prior destination across all servers', async () => {
+        const old = nextPhone();
+        const current = nextPhone();
+        const member = { userId: 103 };
+        await at(0).sendOTP(old, 6, 5, member);
+        await at(1).sendOTP(current, 6, 5, member);
+        expect(await at(2).verifyOTP(old, codeFor(old), member)).toMatchObject({ success: false });
+        expect(await at(2).verifyOTP(current, codeFor(current), { userId: 104 })).toMatchObject({ success: false });
+        const answers = await together(12, (i) => at(i).verifyOTP(current, codeFor(current), member));
+        expect(answers.filter((answer) => answer.success)).toHaveLength(1);
+    });
+
+    test('a carrier refusal on one server cannot revoke a correction on another', async () => {
+        const old = nextPhone();
+        const current = nextPhone();
+        const member = { userId: 105 };
+        const failing = Object.create(at(0));
+        failing._sendSMS = async () => {
+            await at(1).sendOTP(current, 6, 5, member);
+            throw new Error('old delivery refused');
+        };
+        await expect(failing.sendOTP(old, 6, 5, member)).rejects.toThrow('old delivery refused');
+        expect(await at(2).verifyOTP(current, codeFor(current), member)).toMatchObject({ success: true });
+    });
+
+    test('a late rejection cannot remove a resend with the same number and digits', async () => {
+        const phone = nextPhone();
+        const member = { userId: 106 };
+        const failing = Object.create(at(0));
+        const retry = Object.create(at(1));
+        failing._generateOTP = retry._generateOTP = () => '045817';
+        failing._sendSMS = async () => {
+            await db.$executeRaw`UPDATE "SmsCodeSendLimit" SET "lastSentAt" = "lastSentAt" - interval '31 seconds'`;
+            await retry.sendOTP(phone, 6, 5, member);
+            throw new Error('first attempt refused');
+        };
+        await expect(failing.sendOTP(phone, 6, 5, member)).rejects.toThrow('first attempt refused');
+        expect(await at(2).verifyOTP(phone, '045817', member)).toMatchObject({ success: true });
+    });
+
     test('thirty sends at once from three servers text one code', async () => {
         const phone = nextPhone();
         const answers = await together(30, (i) => refusal(at(i).sendOTP(phone)));

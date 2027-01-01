@@ -111,9 +111,9 @@ describe('cleanup cannot mask the failure that caused it', () => {
     test('a failed delete does not replace the provider error the caller needs', async () => {
         const svc = fresh({ NODE_ENV: 'production', SMS_PROVIDER: 'moolre' });
         svc._redisClient = {
-            eval: jest.fn().mockResolvedValue([1, 'OK', 0]),
+            eval: jest.fn().mockResolvedValueOnce([1, 'OK', 0]).mockRejectedValueOnce(transportError()),
             set: jest.fn().mockResolvedValue('OK'),
-            del: jest.fn().mockRejectedValue(transportError()),
+            del: jest.fn(),
         };
         // Force the SMS step to fail after the code was stored.
         svc.sendSMS = jest.fn().mockRejectedValue(
@@ -121,6 +121,11 @@ describe('cleanup cannot mask the failure that caused it', () => {
         );
 
         await expect(svc.sendOTP(PHONE)).rejects.toMatchObject({ code: 'SMS_SEND_FAILED' });
-        expect(svc._redisClient.del).toHaveBeenCalled();
+        const [key, json] = svc._redisClient.set.mock.calls[0];
+        const { dispatchId } = JSON.parse(json);
+        expect(dispatchId).toEqual(expect.any(String));
+        expect(svc._redisClient.eval).toHaveBeenCalledTimes(2);
+        expect(svc._redisClient.eval).toHaveBeenLastCalledWith(expect.stringContaining('dispatchId'), 1, key, dispatchId);
+        expect(svc._redisClient.del).not.toHaveBeenCalled();
     });
 });

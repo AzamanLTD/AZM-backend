@@ -43,6 +43,14 @@ end
 return {1, 'RESERVED', tostring(count)}
 `;
 
+// A failed dispatch must not revoke a newer request that replaced it while
+// the provider was responding. Match the dispatch even if the digits repeat.
+const OTP_DISCARD_LUA = `
+local raw = redis.call('GET', KEYS[1])
+if not raw or cjson.decode(raw).dispatchId ~= ARGV[1] then return 0 end
+return redis.call('DEL', KEYS[1])
+`;
+
 // Verifies, counts the attempt and consumes the code in one step. Passing the
 // digest (not the code) means the plaintext never reaches the store.
 const OTP_VERIFY_LUA = `
@@ -273,17 +281,29 @@ class SMSService {
         }
     }
 
+    // An account has one pending phone change. Correcting the destination
+    // replaces the prior challenge, and no other account can use its slot.
+    // Standalone callers retain their separate number-only namespace.
+    _otpSlot(phoneNumber, account) {
+        if (account === undefined) return phoneNumber;
+        const id = account?.userId;
+        if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Missing verification account');
+        return this._storedKey(`phone-change:${id}`);
+    }
+
     /**
      * Send OTP (One-Time Password) via SMS
      * @param {string} phoneNumber - Recipient phone number
      * @param {number} length - OTP length (default: 6)
      * @param {number} expiryMinutes - OTP expiry in minutes (default: 5)
+     * @param {{userId: number}} [account] - Signed-in member changing their phone
      * @returns {Promise<Object>} OTP sending result
      */
-    async sendOTP(phoneNumber, length = 6, expiryMinutes = 5) {
+    async sendOTP(phoneNumber, length = 6, expiryMinutes = 5, account) {
         // Resolve the store BEFORE generating/burning anything: in production a
         // missing durable store is a hard refusal, never a silent Map fallback.
         const durable = this._requireDurableOtpStore();
+        const slot = this._otpSlot(phoneNumber, account);
         await this._enforceSendThrottle(phoneNumber);
 
         const otp = this._generateOTP(length);
@@ -296,13 +316,14 @@ class SMSService {
             maxAttempts: this._otpMaxAttempts || 3,
             attempts: 0,
         };
-        const otpKey = `otp:${phoneNumber}`;
+        const otpKey = `otp:${slot}`;
         if (this._codeStore) {
-            await this._codeStore.put(this._storedKey(otpKey), { codeHash, maxAttempts: record.maxAttempts, ttlMs: expiryMinutes * 60 * 1000 });
+            record.expiry = await this._codeStore.put(this._storedKey(otpKey), { codeHash, maxAttempts: record.maxAttempts, ttlMs: expiryMinutes * 60 * 1000 });
         } else if (durable) {
+            record.dispatchId = crypto.randomUUID();
             await this._storeSet(otpKey, JSON.stringify(record), 'EX', expiryMinutes * 60);
         } else {
-            this.otpStore.set(phoneNumber, { ...record });
+            this.otpStore.set(slot, record);
         }
 
         const message = `Your Azaman verification code is: ${otp}. Valid for ${expiryMinutes} minutes. Do not share this code.`;
@@ -312,12 +333,12 @@ class SMSService {
             result = await this.sendSMS(phoneNumber, message);
         } catch (err) {
             // A provider refusal must not leave a verifiable code behind.
-            await this._deleteOtp(phoneNumber, codeHash);
+            await this._deleteOtp(slot, record);
             throw err;
         }
 
         if (!result || result.success !== true) {
-            await this._deleteOtp(phoneNumber, codeHash);
+            await this._deleteOtp(slot, record);
             const err = new Error(result?.message || 'SMS provider did not accept the message');
             err.code = 'SMS_SEND_FAILED';
             throw err;
@@ -390,15 +411,6 @@ class SMSService {
         return this._storeCall('eval', () => this._redisClient.eval(...args));
     }
 
-    /** Cleanup must never mask the error that triggered it. */
-    async _storeDelQuietly(key, label) {
-        try {
-            await this._redisClient.del(key);
-        } catch (err) {
-            logger.error({ err, label }, '[SMSService] OTP store cleanup failed (ignored)');
-        }
-    }
-
     /**
      * The name a row is kept under in PostgreSQL. Redis keys expire by
      * themselves; a row can outlive its use, and reaches backups, so it must not
@@ -415,11 +427,19 @@ class SMSService {
         if (this._codeStore) await new AttemptLimitStore(this._codeStore.prisma).cleanUp();
     }
 
-    async _deleteOtp(phoneNumber, codeHash) {
-        const key = `otp:${phoneNumber}`;
-        if (this._codeStore) await this._codeStore.discard(this._storedKey(key), codeHash);
-        else if (this._redisClient) await this._storeDelQuietly(key, 'delete-otp');
-        else this.otpStore.delete(phoneNumber);
+    async _deleteOtp(slot, record) {
+        const key = `otp:${slot}`;
+        if (this._codeStore) {
+            await this._codeStore.discard(this._storedKey(key), record.codeHash, record.expiry);
+        } else if (this._redisClient) {
+            try {
+                await this._storeEval(OTP_DISCARD_LUA, 1, key, record.dispatchId);
+            } catch {
+                logger.error('[SMSService] OTP store cleanup failed (ignored)');
+            }
+        } else if (this.otpStore.get(slot) === record) {
+            this.otpStore.delete(slot);
+        }
     }
 
     /**
@@ -573,11 +593,13 @@ class SMSService {
      * Verify OTP code
      * @param {string} phoneNumber - Phone number that received OTP
      * @param {string} code - OTP code to verify
+     * @param {{userId: number}} [account] - Must match the account requesting the code
      * @returns {Object} Verification result
      */
-    async verifyOTP(phoneNumber, code) {
+    async verifyOTP(phoneNumber, code, account) {
+        const slot = this._otpSlot(phoneNumber, account);
         const durable = this._requireDurableOtpStore();
-        const otpKey = `otp:${phoneNumber}`;
+        const otpKey = `otp:${slot}`;
         const digest = this._hashCode(phoneNumber, code);
         const nowMs = Date.now();
 
@@ -591,19 +613,19 @@ class SMSService {
             return this._verifyOutcome(why, Number(detail));
         }
 
-        const rec = this.otpStore.get(phoneNumber);
+        const rec = this.otpStore.get(slot);
         if (!rec) return this._verifyOutcome('NOTFOUND', 0);
 
         const expired = rec.expiresAtMs !== undefined
             ? Number(rec.expiresAtMs) < nowMs
             : new Date(rec.expiresAt).getTime() < nowMs;
         if (expired) {
-            this.otpStore.delete(phoneNumber);
+            this.otpStore.delete(slot);
             return this._verifyOutcome('EXPIRED', 0);
         }
         const max = Number(rec.maxAttempts || this._otpMaxAttempts);
         if (Number(rec.attempts || 0) >= max) {
-            this.otpStore.delete(phoneNumber);
+            this.otpStore.delete(slot);
             return this._verifyOutcome('LOCKED', 0);
         }
         // Digest match is the contract; a planted legacy `code` is accepted for
@@ -612,15 +634,15 @@ class SMSService {
             ? this._safeEqual(rec.codeHash, digest)
             : this._safeEqual(String(rec.code), String(code));
         if (matched) {
-            this.otpStore.delete(phoneNumber);
+            this.otpStore.delete(slot);
             return this._verifyOutcome('OK', 0);
         }
         rec.attempts = Number(rec.attempts || 0) + 1;
         if (rec.attempts >= max) {
-            this.otpStore.delete(phoneNumber);
+            this.otpStore.delete(slot);
             return this._verifyOutcome('LOCKED', 0);
         }
-        this.otpStore.set(phoneNumber, rec);
+        this.otpStore.set(slot, rec);
         return this._verifyOutcome('WRONG', max - rec.attempts);
     }
 
