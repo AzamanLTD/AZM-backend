@@ -9,8 +9,12 @@ const { isOurMedia, REFUSED: OUTSIDE } = require('../services/ourMedia');
 const { answerRefused } = require('../services/uploadCleaner');
 const { parseOnboardingAnswers, answersFromRow } = require('../services/onboarding/onboardingAnswers');
 
+const registration = require('../services/onboarding/registration');
+
 // What the onboarding routes read back from the saved row.
 const ONBOARDING_SELECT = {
+    username: true,
+    phoneVerified: true,
     onboardingCompleted: true,
     onboardingStep: true,
     howHeard: true,
@@ -126,6 +130,7 @@ exports.getProfile = async (req, res) => {
             return res.status(404).json({ success: false, message: 'User not found.' });
         }
 
+        const { currentStep, completed, ...identity } = registration.progress(user);
         // Compute derived fields
         const totalReviews = user.positiveReviews + user.negativeReviews;
         const rating = totalReviews > 0
@@ -136,6 +141,9 @@ exports.getProfile = async (req, res) => {
             success: true,
             data: {
                 ...user,
+                ...identity,
+                onboardingStep: currentStep,
+                onboardingCompleted: completed,
                 // What the member shares to invite people; null until they
                 // have picked a username.
                 inviteCode: inviteCodeOf(user),
@@ -372,30 +380,23 @@ exports.getOnboarding = async (req, res) => {
 
         const user = await prisma.user.findUnique({
             where: { id: userId },
-            select: {
-                onboardingCompleted: true,
-                onboardingStep: true,
-                createdAt: true,
-                howHeard: true,
-                howHeardDetail: true,
-                onboardingInterests: true
-            }
+            select: { ...ONBOARDING_SELECT, createdAt: true }
         });
 
         if (!user) {
             return res.status(404).json({ success: false, message: 'User not found.' });
         }
 
+        const progress = registration.progress(user);
         return res.status(200).json({
             success: true,
             data: {
-                completed: user.onboardingCompleted,
-                currentStep: user.onboardingStep,
+                ...progress,
                 totalSteps: 3,
                 steps: [
-                    { step: 1, title: 'Welcome to Azaman', description: 'Learn about P2P trading', completed: user.onboardingStep >= 1 },
-                    { step: 2, title: 'Secure Your Account', description: 'Set up 2FA and PIN', completed: user.onboardingStep >= 2 },
-                    { step: 3, title: 'Make Your First Trade', description: 'Fund your wallet and start trading', completed: user.onboardingStep >= 3 }
+                    { step: 1, title: 'Username', description: 'Choose how people find you', completed: progress.handleChosen },
+                    { step: 2, title: 'Phone', description: 'Verify your phone number', completed: user.phoneVerified === true },
+                    { step: 3, title: 'Finish setup', description: 'Open Azaman', completed: progress.completed }
                 ],
                 accountAge: Math.floor((Date.now() - new Date(user.createdAt).getTime()) / (1000 * 60 * 60 * 24)),
                 answers: answersFromRow(user)
@@ -418,6 +419,37 @@ exports.getOnboarding = async (req, res) => {
 //    conversational flow saves each answer as it is given) saves just the
 //    answer. The reply carries what the database now holds under data.answers.
 // =============================================================================
+// Step writes from old clients must never turn a pending identity into
+// a legacy account. Bind the final write to the evidence read here so a
+// concurrent number change cannot retire the requirement.
+async function saveProgress(prisma, userId, data, res) {
+    let where = { id: userId };
+    if (data.onboardingStep !== undefined) {
+        const user = await prisma.user.findUnique({ where, select: ONBOARDING_SELECT });
+        if (!user) {
+            res.status(404).json({ success: false, message: 'User not found.' });
+            return null;
+        }
+        if (registration.requiresIdentity(user)) {
+            const { handleChosen, phoneVerified } = registration.identityFields(user);
+            if (!data.onboardingCompleted || !handleChosen || !phoneVerified) {
+                registration.incomplete(res, user);
+                return null;
+            }
+            where = { ...where, onboardingStep: user.onboardingStep, username: user.username, phoneVerified: true };
+        }
+    }
+    try {
+        return await prisma.user.update({ where, data, select: ONBOARDING_SELECT });
+    } catch (error) {
+        if (error.code !== 'P2025' || where.onboardingStep == null) throw error;
+        const fresh = await prisma.user.findUnique({ where: { id: userId }, select: ONBOARDING_SELECT });
+        if (fresh && registration.progress(fresh).completed) return fresh;
+        res.status(409).json({ success: false, code: 'SETUP_CHANGED', message: 'Your account changed. Check your details again.' });
+        return null;
+    }
+}
+
 exports.updateOnboarding = async (req, res) => {
     const prisma = req.app.get('prisma');
 
@@ -437,7 +469,7 @@ exports.updateOnboarding = async (req, res) => {
                 message: 'step must be a number between 0 and 3.'
             });
         }
-        if (step !== undefined && (typeof step !== 'number' || step < 0 || step > 3)) {
+        if (step !== undefined && (!Number.isInteger(step) || step < 0 || step > 3)) {
             return res.status(400).json({
                 success: false,
                 message: 'step must be a number between 0 and 3.'
@@ -453,18 +485,14 @@ exports.updateOnboarding = async (req, res) => {
             }
         }
 
-        const saved = await prisma.user.update({
-            where: { id: userId },
-            data: updateData,
-            select: ONBOARDING_SELECT
-        });
+        const saved = await saveProgress(prisma, userId, updateData, res);
+        if (!saved) return;
 
         return res.status(200).json({
             success: true,
             message: step === undefined ? 'Saved.' : step >= 3 ? 'Onboarding completed!' : `Step ${step} completed.`,
             data: {
-                currentStep: saved.onboardingStep,
-                completed: saved.onboardingCompleted,
+                ...registration.progress(saved),
                 answers: answersFromRow(saved),
                 ...(ignored.length ? { ignored } : {})
             }
@@ -499,22 +527,18 @@ exports.completeOnboarding = async (req, res) => {
             return res.status(400).json({ success: false, message: errors[0], errors });
         }
 
-        const saved = await prisma.user.update({
-            where: { id: userId },
-            data: {
-                ...answerData,
-                onboardingCompleted: true,
-                onboardingStep: 3
-            },
-            select: ONBOARDING_SELECT
-        });
+        const saved = await saveProgress(prisma, userId, {
+            ...answerData,
+            onboardingCompleted: true,
+            onboardingStep: 3,
+        }, res);
+        if (!saved) return;
 
         return res.status(200).json({
             success: true,
             message: 'Onboarding marked as completed.',
             data: {
-                completed: true,
-                currentStep: 3,
+                ...registration.progress(saved),
                 answers: answersFromRow(saved),
                 ...(ignored.length ? { ignored } : {})
             }

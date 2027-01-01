@@ -35,6 +35,7 @@ const logger = require('../src/config/logger');
 const { throughDoor } = require('../services/signIn/door');
 const { deletionFreeze } = require('../services/accountDeletion/freeze');
 const jwt = require('jsonwebtoken');
+const registration = require('../services/onboarding/registration');
 
 // CRITICAL-2: No fallback. If JWT_SECRET is missing, authController.js will
 // have already crashed the process at import time.
@@ -137,7 +138,7 @@ const protectWith = ({ allowScope = null, allowSuspended = false } = {}) => asyn
     try {
         const liveUser = await prisma.user.findUnique({
             where: { id: decoded.id },
-            select: { tokenVersion: true, banStatus: true, isDeleted: true },
+            select: { tokenVersion: true, banStatus: true, isDeleted: true, onboardingStep: true },
         });
 
         if (!liveUser || liveUser.isDeleted) {
@@ -173,6 +174,10 @@ const protectWith = ({ allowScope = null, allowSuspended = false } = {}) => asyn
                     code: 'TOKEN_STALE',
                 });
             }
+        }
+
+        if (registration.requiresIdentity(liveUser) && !registration.allowsSetup(req)) {
+            return registration.incomplete(res);
         }
 
         // Account deletion: while a deletion request is open, money-moving writes are paused so no

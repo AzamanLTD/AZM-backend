@@ -63,6 +63,7 @@ describe('POST /users/onboarding/complete', () => {
         expect(res.statusCode).toBe(200);
         expect(res.body.data).toEqual({
             completed: true, currentStep: 3,
+            identityRequired: false, handleChosen: false, phoneVerified: false,
             answers: { howHeard: 'CREATOR', howHeardDetail: null, primaryUseCase: 'RIDE', interests: ['RIDE'] },
         });
         expect(prisma._db.users[0]).toMatchObject({ onboardingCompleted: true, onboardingStep: 3, howHeard: 'CREATOR', onboardingInterests: ['RIDE'] });
@@ -124,5 +125,61 @@ describe('written columns exist in schema.prisma', () => {
         const fields = schemaFields('User');
         expect(writtenKeys(prisma, 'User').filter((k) => !fields.has(k))).toEqual([]);
         for (const k of ['howHeard', 'howHeardDetail', 'onboardingInterests']) expect(writtenKeys(prisma, 'User')).toContain(k);
+    });
+});
+
+describe('Registration after first provider sign-in', () => {
+    const pending = (overrides = {}) => makeFakePrisma({ users: [{
+        ...baseUser(), createdAt: new Date(), onboardingStep: -1, username: 'member_0123456789ab',
+        phoneVerified: false, ...overrides,
+    }] });
+
+    test('the account can save answers without losing the pending requirement', async () => {
+        const db = pending();
+        await call(profile.updateOnboarding, { primaryUseCase: 'shop' }, db);
+        const { res } = await call(profile.getOnboarding, {}, db);
+        expect(res.body.data).toMatchObject({
+            completed: false, currentStep: 0, identityRequired: true, handleChosen: false, phoneVerified: false,
+            answers: { primaryUseCase: 'SHOP' },
+        });
+        expect(db._db.users[0].onboardingStep).toBe(-1);
+    });
+
+    test.each([0, 1, 2, 3])('legacy progress step %i cannot skip registration', async step => {
+        const db = pending();
+        const { res } = await call(profile.updateOnboarding, { step }, db);
+        expect(res.statusCode).toBe(403);
+        expect(db._db.users[0].onboardingStep).toBe(-1);
+    });
+
+    test.each([{ username: 'kojo22' }, { phoneVerified: true }, {}])('requires both persisted proofs %j', async overrides => {
+        const db = pending(overrides);
+        const { res } = await call(profile.completeOnboarding, { phoneVerified: true, handleChosen: true }, db);
+        expect(res.statusCode).toBe(403);
+        expect(res.body).toMatchObject({ code: 'IDENTITY_REQUIRED', data: { completed: false, identityRequired: true } });
+        expect(db._db.users[0].onboardingStep).toBe(-1);
+    });
+
+    test('the final write uses the verified account state and retries are safe', async () => {
+        const db = pending({ username: 'kojo22', phoneVerified: true });
+        for (let i = 0; i < 2; i++) {
+            const { res } = await call(profile.completeOnboarding, { primaryUseCase: null }, db);
+            expect(res.statusCode).toBe(200);
+            expect(res.body.data).toMatchObject({
+                completed: true, currentStep: 3, identityRequired: false, handleChosen: true, phoneVerified: true,
+            });
+        }
+    });
+
+    test('a concurrent change to verification prevents completion', async () => {
+        const db = pending({ username: 'kojo22', phoneVerified: true });
+        db.user.update = jest.fn(async () => {
+            db._db.users[0].phoneVerified = false;
+            throw Object.assign(new Error('Row changed'), { code: 'P2025' });
+        });
+        const { res } = await call(profile.completeOnboarding, {}, db);
+        expect(db.user.update.mock.calls[0][0].where).toEqual({ id: 7, onboardingStep: -1, username: 'kojo22', phoneVerified: true });
+        expect(res.statusCode).toBe(409);
+        expect(db._db.users[0].onboardingStep).toBe(-1);
     });
 });

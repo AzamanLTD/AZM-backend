@@ -13,6 +13,7 @@
 
 const jwt = require('jsonwebtoken');
 const logger = require('../src/config/logger');
+const { requiresIdentity } = require('../services/onboarding/registration');
 const JWT_SECRET = process.env.JWT_SECRET;
 const SKIP_TOKEN_VERSION_CHECK = process.env.AUTH_SKIP_TOKEN_VERSION_CHECK === '1';
 
@@ -46,9 +47,9 @@ const optionalAuth = async (req, res, next) => {
     try {
         const liveUser = await prisma.user.findUnique({
             where: { id: decoded.id },
-            select: { tokenVersion: true, banStatus: true, isDeleted: true },
+            select: { tokenVersion: true, banStatus: true, isDeleted: true, onboardingStep: true },
         });
-        if (!liveUser || liveUser.isDeleted) return next();
+        if (!liveUser || liveUser.isDeleted || requiresIdentity(liveUser)) return next();
         if (liveUser.banStatus && liveUser.banStatus !== 'ACTIVE') return next();
         if (!SKIP_TOKEN_VERSION_CHECK) {
             const claimVersion =
