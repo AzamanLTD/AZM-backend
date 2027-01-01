@@ -82,6 +82,16 @@ class RecommendationFeedbackService {
         return { removed: removed.count > 0 };
     }
 
+    // Include stores which have since closed. Never touch saved stores or
+    // unrelated kinds of feedback, even if new kinds are introduced later.
+    async resetShowLess(userId) {
+        if (!Number.isSafeInteger(userId) || userId <= 0) throw new Error('Missing member');
+        const { count } = await this.prisma.businessRecommendationFeedback.deleteMany({
+            where: { userId, feedbackType: 'SHOW_LESS' },
+        });
+        return count;
+    }
+
     async isSuppressed(userId, businessProfileId) {
         if (!businessProfileId || typeof businessProfileId !== 'string') return false;
         const row = await this.prisma.businessRecommendationFeedback.findUnique({
