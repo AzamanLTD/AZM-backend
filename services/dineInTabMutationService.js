@@ -199,7 +199,7 @@ const addItem = async (prisma, { tabId, businessProfileId, productId, name, pric
     return announceNewLine(prisma, added);
 };
 
-const addCustomerItem = async (prisma, { tabId, customerId, productId, selection, note, quantity, io }) => {
+const addCustomerItem = async (prisma, { tabId, customerId, presenceSessionId, productId, selection, note, quantity, io }) => {
     const words = noteOf(note);
     const added = await prisma.$transaction(async (tx) => {
         const tab = await lockOpenTab(tx, tabId);
@@ -207,6 +207,9 @@ const addCustomerItem = async (prisma, { tabId, customerId, productId, selection
         // records who ordered it (addedBy), which a by-item split reads.
         if (tab.customerId !== customerId && !(await sharedBills.isActiveGuest(tx, tab.id, customerId))) {
             throw new Error('Not authorized to add items to this tab.');
+        }
+        if (presenceSessionId !== undefined) {
+            await require('./dineInTableScanService').verifyOrderVisit(tx, customerId, presenceSessionId, tab);
         }
         // A sold-out dish, one whose tracked stock is at zero (the menu shows
         // both as sold out) or one outside its section's serving window is

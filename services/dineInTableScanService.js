@@ -324,6 +324,12 @@ module.exports = {
     scanUrlFor,
     getTableQr,
     rotateTableQr,
+    async verifyOrderVisit(tx, customerId, sessionId, tab) {
+        const visit = await activeVisit(tx, customerId, sessionId);
+        if (!tab.tableId || tab.locationId !== visit.locationId || tab.businessProfileId !== visit.businessProfileId) {
+            throw invalidVisit();
+        }
+    },
     confirmTable,
     joinTable,
 };

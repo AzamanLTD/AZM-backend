@@ -126,6 +126,18 @@ describe('Presence at a restaurant', () => {
     const body = { presenceSessionId: 'session-1', tableLabel: '4' };
     const own = { ...visit, tableId: 'table-4', id: 'own', customerId: CUSTOMER, status: 'OPEN' };
 
+    test.each([[null], [{ ...visit, locationId: 'other' }], [{ ...visit, businessProfileId: 'other' }]])(
+        'expired or mismatched visits stop before the kitchen write', async session => {
+            const db = restaurant([own], session ? [session] : []);
+            db.$queryRawUnsafe.mockResolvedValueOnce([own]);
+            const { addCustomerItem } = require('../services/dineInTabMutationService');
+            await expect(addCustomerItem(db, {
+                tabId: own.id, customerId: CUSTOMER, productId: 'dish', quantity: 1, ...body,
+            })).rejects.toMatchObject({ code: 'PRESENCE_REQUIRED' });
+            expect(db.$queryRaw).toHaveBeenCalledTimes(1);
+        },
+    );
+
     function restaurant(tabs = [own], sessions = [visit]) {
         const db = fakePrisma({ tabs });
         db.$queryRawUnsafe.mockResolvedValue([{ enabled: true }]);

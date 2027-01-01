@@ -94,6 +94,7 @@ exports.addCustomerItem = async (req, res) => {
         const result = await dineInTabService.addCustomerItem(prisma, serviceOptions(req, {
             tabId: req.params.tabId,
             customerId: req.user.id,
+            presenceSessionId: req.body.presenceSessionId,
             productId: req.body.productId,
             selection: req.body.selection ?? req.body.variants ?? {},
             note: req.body.note ?? req.body.notes,
