@@ -30,6 +30,8 @@
 const crypto = require('crypto');
 const { shareLink } = require('../src/config/shareLinks');
 const { isOver, notOver, tableTaken } = require('./tableState');
+const { isPresenceEnabled } = require('./presence/presenceFlag');
+const { CONSENT_VERSION } = require('./presence/presenceService');
 
 const SCAN_URL_BASE = shareLink('/t/');
 const TOKEN_BYTES = 24;
@@ -131,8 +133,80 @@ const ACTIVE_TAB_SELECT = { id: true, customerId: true, status: true };
 const sharedBills = require('./sharedBillService');
 const { isClearedToTrade } = require('./testingBusiness');
 
+const TABLE_SELECT = {
+    id: true,
+    label: true,
+    isActive: true,
+    locationId: true,
+    location: {
+        select: {
+            id: true,
+            isActive: true,
+            businessProfileId: true,
+            businessProfile: {
+                select: {
+                    id: true,
+                    isSuspended: true,
+                    isPausedByOwner: true,
+                    kybStatus: true,
+                    isTesting: true,
+                    selfServiceDineIn: true,
+                },
+            },
+        },
+    },
+};
+
+const invalidVisit = () => fail(409, 'PRESENCE_REQUIRED', 'Scan for Azaman Presence at this branch again.');
+
+// A visit confirms the branch only. Keep the visit, consent and beacon
+// stable for the join, including any guest assignment in shared bills.
+async function activeVisit(tx, customerId, sessionId) {
+    if (typeof sessionId !== 'string' || !sessionId.trim() || sessionId.length > 36 ||
+        !await isPresenceEnabled(tx)) throw invalidVisit();
+    const [visit] = await tx.$queryRaw`
+        SELECT s."businessProfileId", s."locationId"
+        FROM "PresenceSession" s
+        JOIN "PresenceBeacon" b ON b.id = s."beaconId"
+            AND b."businessProfileId" = s."businessProfileId" AND b."locationId" = s."locationId"
+            AND b."isActive" AND b."retiredAt" IS NULL
+        JOIN "PresencePreference" p ON p."userId" = s."userId"
+            AND p."nearbyDiscovery" AND p."consentVersion" >= ${CONSENT_VERSION}
+        WHERE s.id = ${sessionId} AND s."userId" = ${customerId}
+            AND s.role = 'CUSTOMER' AND s.method = 'BEACON' AND s.signal = 'BEACON'
+            AND s."endedAt" IS NULL AND s."expiresAt" > clock_timestamp()
+        FOR SHARE OF s, b, p`;
+    if (!visit?.businessProfileId || !visit.locationId) throw invalidVisit();
+    return visit;
+}
+
+// A typed table label is not a join credential. Only an existing open
+// table assigned to this customer can be confirmed here.
+const confirmTable = async (tx, { customerId, presenceSessionId, tableLabel }) => {
+    if (!Number.isInteger(customerId) || customerId <= 0) {
+        throw fail(401, 'CUSTOMER_REQUIRED', 'A signed-in customer is required.');
+    }
+    const label = typeof tableLabel === 'string' ? tableLabel.trim() : '';
+    if (!label || label.length > 50) throw fail(400, 'TABLE_LABEL_REQUIRED', 'Enter the label on your table.');
+    const { locationId, businessProfileId } = await activeVisit(tx, customerId, presenceSessionId);
+    const labels = /^\d+$/.test(label) ? [label, `Table ${label}`] : [label];
+    const rows = await tx.dineInTab.findMany({
+        where: {
+            customerId, locationId, businessProfileId, status: 'OPEN', reservationId: null,
+            table: { locationId, label: { in: labels, mode: 'insensitive' }, location: { businessProfileId } },
+        },
+        select: { id: true, table: { select: TABLE_SELECT } },
+        take: 2,
+    });
+    if (rows.length !== 1 || !rows[0].table) {
+        throw fail(409, 'TABLE_NOT_CONFIRMED', 'Ask your waiter to confirm the table on your account.');
+    }
+    assertTableJoinable(rows[0].table);
+    return { tabId: rows[0].id, tableId: rows[0].table.id, locationId, businessProfileId };
+};
+
 // POST /api/dine-in/tables/:token/join. Returns { tabId, created }.
-const joinTable = async (prisma, { token, customerId }) => {
+const joinTable = async (prisma, { token, customerId, presenceSessionId }) => {
     if (!Number.isInteger(customerId) || customerId <= 0) {
         throw fail(401, 'CUSTOMER_REQUIRED', 'A signed-in customer is required.');
     }
@@ -142,29 +216,7 @@ const joinTable = async (prisma, { token, customerId }) => {
 
     const table = await prisma.businessTable.findUnique({
         where: { scanToken: token },
-        select: {
-            id: true,
-            label: true,
-            isActive: true,
-            locationId: true,
-            location: {
-                select: {
-                    id: true,
-                    isActive: true,
-                    businessProfileId: true,
-                    businessProfile: {
-                        select: {
-                            id: true,
-                            isSuspended: true,
-                            isPausedByOwner: true,
-                            kybStatus: true,
-                            isTesting: true,
-                            selfServiceDineIn: true,
-                        },
-                    },
-                },
-            },
-        },
+        select: TABLE_SELECT,
     });
     if (!table) throw fail(404, 'TABLE_NOT_FOUND', 'This table code is not recognised.');
     const business = assertTableJoinable(table);
@@ -180,9 +232,20 @@ const joinTable = async (prisma, { token, customerId }) => {
         await tx.$queryRawUnsafe('SELECT "id" FROM "BusinessTable" WHERE "id" = $1 FOR UPDATE', table.id);
         // Re-read the table under its lock: a staff member may have switched
         // it off between the first read and now.
-        const current = await tx.businessTable.findUnique({ where: { id: table.id }, select: { isActive: true } });
+        const current = await tx.businessTable.findUnique({
+            where: { id: table.id },
+            select: presenceSessionId === undefined ? { isActive: true } : { ...TABLE_SELECT, scanToken: true },
+        });
         if (!current?.isActive) {
             throw fail(409, 'TABLE_UNAVAILABLE', 'This table is not taking orders right now. Please ask a waiter.');
+        }
+        if (presenceSessionId !== undefined) {
+            const visit = await activeVisit(tx, customerId, presenceSessionId);
+            if (current.scanToken !== token || current.locationId !== table.locationId ||
+                assertTableJoinable(current).id !== businessProfileId ||
+                visit.locationId !== current.locationId || visit.businessProfileId !== businessProfileId) {
+                throw invalidVisit();
+            }
         }
 
         const active = await tx.dineInTab.findFirst({
@@ -261,5 +324,12 @@ module.exports = {
     scanUrlFor,
     getTableQr,
     rotateTableQr,
+    async verifyOrderVisit(tx, customerId, sessionId, tab) {
+        const visit = await activeVisit(tx, customerId, sessionId);
+        if (!tab.tableId || tab.locationId !== visit.locationId || tab.businessProfileId !== visit.businessProfileId) {
+            throw invalidVisit();
+        }
+    },
+    confirmTable,
     joinTable,
 };

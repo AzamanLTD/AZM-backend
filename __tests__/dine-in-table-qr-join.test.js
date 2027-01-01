@@ -110,16 +110,114 @@ function fakePrisma({
     return prisma;
 }
 
-const callJoin = async (prisma, { token = TOKEN, userId = CUSTOMER } = {}) => {
+const callJoin = async (prisma, { token = TOKEN, userId = CUSTOMER, body } = {}) => {
     let status = 200; let payload = null;
     const emitted = [];
     const io = { to: (room) => ({ emit: (event, body) => emitted.push({ room, event, body }) }) };
     await ctrl.joinTable(
-        { params: { token }, user: { id: userId }, app: { get: (k) => (k === 'prisma' ? prisma : (k === 'io' ? io : undefined)) } },
+        { body, params: { token }, user: { id: userId }, app: { get: (k) => (k === 'prisma' ? prisma : (k === 'io' ? io : undefined)) } },
         { status(c) { status = c; return this; }, json(p) { payload = p; return this; } },
     );
     return { status, payload, emitted };
 };
+
+describe('Presence at a restaurant', () => {
+    const visit = { businessProfileId: 'bp-1', locationId: 'loc-1' };
+    const body = { presenceSessionId: 'session-1', tableLabel: '4' };
+    const own = { ...visit, tableId: 'table-4', id: 'own', customerId: CUSTOMER, status: 'OPEN' };
+
+    test.each([[null], [{ ...visit, locationId: 'other' }], [{ ...visit, businessProfileId: 'other' }]])(
+        'expired or mismatched visits stop before the kitchen write', async session => {
+            const db = restaurant([own], session ? [session] : []);
+            db.$queryRawUnsafe.mockResolvedValueOnce([own]);
+            const { addCustomerItem } = require('../services/dineInTabMutationService');
+            await expect(addCustomerItem(db, {
+                tabId: own.id, customerId: CUSTOMER, productId: 'dish', quantity: 1, ...body,
+            })).rejects.toMatchObject({ code: 'PRESENCE_REQUIRED' });
+            expect(db.$queryRaw).toHaveBeenCalledTimes(1);
+        },
+    );
+
+    function restaurant(tabs = [own], sessions = [visit]) {
+        const db = fakePrisma({ tabs });
+        db.$queryRawUnsafe.mockResolvedValue([{ enabled: true }]);
+        db.$queryRaw = jest.fn(async (parts, version, id, user) => {
+            expect(parts.join('?')).toContain('s."expiresAt" > clock_timestamp()');
+            expect(parts.join('?')).toContain('s."endedAt" IS NULL');
+            expect(parts.join('?')).toContain('b."retiredAt" IS NULL');
+            expect(parts.join('?')).toContain("s.role = 'CUSTOMER' AND s.method = 'BEACON' AND s.signal = 'BEACON'");
+            return version >= 1 && id === body.presenceSessionId && user === CUSTOMER ? sessions : [];
+        });
+        db.dineInTab.findMany = jest.fn(async ({ where }) => {
+            const table = await db.businessTable.findUnique({ where: { id: own.tableId } });
+            if (!where.table.label.in.includes(table.label) || where.table.locationId !== table.locationId) return [];
+            return tabs.filter(t => t.customerId === where.customerId && t.status === where.status &&
+                t.businessProfileId === where.businessProfileId && t.locationId === where.locationId &&
+                t.tableId === table.id && (t.reservationId ?? null) === where.reservationId)
+                .map(t => ({ id: t.id, table }));
+        });
+        return db;
+    }
+
+    async function confirm(prisma, input = body) {
+        let status = 200; let payload;
+        await ctrl.confirmTable({ prisma, user: { id: CUSTOMER }, body: input }, {
+            status(c) { status = c; return this; }, json(p) { payload = p; },
+        });
+        return { status, payload };
+    }
+
+    test('a QR visit at the correct branch can open a tab', async () => {
+        const db = restaurant([]);
+        expect((await callJoin(db, { body })).status).toBe(201);
+        expect(db.dineInTab.create).toHaveBeenCalledTimes(1);
+    });
+
+    test.each([[], [{ ...visit, locationId: 'other' }], [{ ...visit, businessProfileId: 'other' }]].map(rows => [rows]))(
+        'a missing or mismatched beacon visit refuses QR before any tab mutation: %j', async rows => {
+            const db = restaurant([], rows);
+            expect((await callJoin(db, { body })).payload.code).toBe('PRESENCE_REQUIRED');
+            expect(db.dineInTab.create).not.toHaveBeenCalled();
+            expect(db.dineInTab.findFirst).not.toHaveBeenCalled();
+        },
+    );
+
+    test('a different caller, disabled Presence or an explicit null cannot skip the check', async () => {
+        const db = restaurant([]);
+        expect((await callJoin(db, { body, userId: OTHER_CUSTOMER })).status).toBe(409);
+        expect((await callJoin(db, { body: { presenceSessionId: null } })).status).toBe(409);
+        db.$queryRawUnsafe.mockResolvedValue([{ enabled: false }]);
+        expect((await callJoin(db, { body })).status).toBe(409);
+        expect((await confirm(db)).status).toBe(409);
+        expect(db.dineInTab.create).not.toHaveBeenCalled();
+    });
+
+    test('a typed number resolves the caller’s existing table without opening another', async () => {
+        const db = restaurant();
+        const out = await confirm(db);
+        expect(out.status).toBe(200);
+        expect(out.payload.tab).toMatchObject(own);
+        expect(db.dineInTab.create).not.toHaveBeenCalled();
+    });
+
+    test.each([{ customerId: OTHER_CUSTOMER }, { status: 'FINALIZED' }, { reservationId: 'stay' },
+        { locationId: 'other' }, { businessProfileId: 'other' }])('manual lookup cannot access %j', async change => {
+        const db = restaurant([{ ...own, ...change }]);
+        const out = await confirm(db);
+        expect(out.payload.code).toBe('TABLE_NOT_CONFIRMED');
+        expect(out.payload.tab).toBeUndefined();
+        expect(db.dineInTab.create).not.toHaveBeenCalled();
+    });
+
+    test('both the visit and a matching label are required and ambiguous results fail closed', async () => {
+        const db = restaurant([own, { ...own, id: 'other' }]);
+        expect((await confirm(db)).status).toBe(409);
+        expect((await confirm(db, { ...body, tableLabel: '5' })).status).toBe(409);
+        expect((await confirm(db, { ...body, tableLabel: '' })).status).toBe(400);
+        expect((await confirm(db, { tableLabel: '4' })).status).toBe(409);
+        expect(db.dineInTab.create).not.toHaveBeenCalled();
+    });
+});
 
 describe('POST /api/dine-in/tables/:token/join', () => {
     test('an unknown token is 404 TABLE_NOT_FOUND, and opens nothing', async () => {

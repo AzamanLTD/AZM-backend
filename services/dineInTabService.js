@@ -94,6 +94,7 @@ exports.addItem = async (prisma, opts) => addItemAtomically(prisma, {
 exports.addCustomerItem = async (prisma, opts) => addCustomerItemAtomically(prisma, {
     tabId: opts.tabId,
     customerId: opts.customerId ?? opts.userId,
+    presenceSessionId: opts.presenceSessionId,
     productId: opts.productId,
     selection: opts.selection,
     note: opts.note,

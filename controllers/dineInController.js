@@ -94,6 +94,7 @@ exports.addCustomerItem = async (req, res) => {
         const result = await dineInTabService.addCustomerItem(prisma, serviceOptions(req, {
             tabId: req.params.tabId,
             customerId: req.user.id,
+            presenceSessionId: req.body.presenceSessionId,
             productId: req.body.productId,
             selection: req.body.selection ?? req.body.variants ?? {},
             note: req.body.note ?? req.body.notes,
@@ -217,7 +218,11 @@ exports.joinTable = async (req, res) => {
     const prisma = req.prisma || req.app.get('prisma');
     let joined;
     try {
-        joined = await tableScan.joinTable(prisma, { token: req.params.token, customerId: req.user?.id });
+        joined = await tableScan.joinTable(prisma, {
+            token: req.params.token,
+            customerId: req.user?.id,
+            presenceSessionId: req.body?.presenceSessionId,
+        });
     } catch (err) {
         if (err.httpStatus) {
             return res.status(err.httpStatus).json({
@@ -264,6 +269,28 @@ exports.joinTable = async (req, res) => {
         logger.error({ err }, '[dineIn.joinTable] tab read failed');
         // The tab exists; the app can read it by id.
         return res.status(joined.created ? 201 : 200).json({ success: true, created: joined.created, role, tab: { id: joined.tabId } });
+    }
+};
+
+exports.confirmTable = async (req, res) => {
+    const prisma = req.prisma || req.app.get('prisma');
+    const customerId = req.user?.id;
+    try {
+        const seat = await prisma.$transaction(tx => tableScan.confirmTable(tx, {
+            customerId, presenceSessionId: req.body?.presenceSessionId, tableLabel: req.body?.tableLabel,
+        }));
+        const tab = await readTabView(req, prisma, { tabId: seat.tabId, customerId });
+        if (tab?.status !== 'OPEN' || tab.customerId !== customerId || tab.reservationId != null ||
+            tab.tableId !== seat.tableId || tab.locationId !== seat.locationId ||
+            tab.businessProfileId !== seat.businessProfileId || tab.table?.locationId !== seat.locationId ||
+            !tab.table.isActive) {
+            return res.status(409).json({ success: false, code: 'TABLE_NOT_CONFIRMED', message: 'Ask your waiter to confirm the table on your account.' });
+        }
+        return res.json({ success: true, tab });
+    } catch (err) {
+        if (err.httpStatus) return res.status(err.httpStatus).json({ success: false, code: err.code, message: err.message });
+        logger.error({ err }, '[dineIn.confirmTable] failed');
+        return res.status(500).json({ success: false, message: 'We could not confirm your table. Please ask a waiter.' });
     }
 };
 

@@ -90,6 +90,8 @@ const DENY_ROUTES = Object.freeze([
 // their path names money. The first group lists the exceptions inside DENY mounts; the second records the
 // routes in ALLOW mounts that were looked at on purpose.
 const ALLOW_ROUTES = Object.freeze([
+    // Resolves an already assigned open tab. No tab or guest is created.
+    'POST /api/dine-in/tables/confirm',
     // -- exceptions inside DENY mounts: settling, cancelling, reporting, reading --
     // Finish existing records during the cooling-off period. New obligations,
     // receiving details and reviewer grants remain frozen.

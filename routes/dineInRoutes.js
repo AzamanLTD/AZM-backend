@@ -88,6 +88,7 @@ router.get('/my-tabs',                     protect, ctrl.getMyTabs);
 // KYB refusals as the staff open-tab apply (services/dineInTableScanService).
 // Rate-limited per person by the generalLimiter on the /api/dine-in mount.
 router.post('/tables/:token/join',         protect, ctrl.joinTable);
+router.post('/tables/confirm',             protect, ctrl.confirmTable);
 router.post('/tabs/:tabId/customer-items', protect, ctrl.addCustomerItem);
 router.get('/tabs/:tabId',                 protect, ctrl.getTab);
 router.post('/tabs/:tabId/request-bill',   protect, ctrl.requestBill);
