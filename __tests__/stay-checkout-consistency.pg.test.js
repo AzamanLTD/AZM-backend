@@ -7,6 +7,7 @@ const { PrismaClient } = require('@prisma/client');
 const { HotelOpsService } = require('../services/businessOS/hotelOpsService');
 const { checkOutReservation } = require('../services/reservationLifecycleService');
 const folio = require('../services/stayFolioService');
+const requests = require('../services/stayRequestService');
 
 const url = process.env.TEST_DATABASE_URL;
 const run = url ? describe : describe.skip;
@@ -118,6 +119,58 @@ run('Stay room moves, first folio and checkout share a reservation', () => {
         await expect(move(other, review)).rejects.toMatchObject({ code: 'BOOKING_CHANGED' });
         expect(await checkOutReservation(other, ids)).toMatchObject({ status: 'CHECKED_OUT', serviceItemId: target.id });
         expect(await roomNow(target)).toMatchObject({ status: 'CLEANING', currentReservationId: null });
+    });
+
+    const beforeRequestLock = action => overlay(db, {
+        $transaction: work => db.$transaction(tx => work(overlay(tx, {
+            $executeRaw: async (...args) => {
+                await action();
+                return tx.$executeRaw(...args);
+            },
+        }))),
+    });
+
+    test.each([
+        ['checkout', () => checkOutReservation(other, ids), 'STAY_NOT_CHECKED_IN'],
+        ['room move', () => move(other), 'STAY_CHANGED'],
+        ['new guest', () => other.reservation.update({
+            where: { id: stay.id }, data: { customerId: null, guestName: 'Walk-in guest' },
+        }), 'RESERVATION_NOT_FOUND'],
+    ])('a guest repair waiting behind a %s cannot reach housekeeping', async (_, action, code) => {
+        const emit = jest.fn();
+        const io = { to: () => ({ emit }) };
+        await expect(requests.createRequest(beforeRequestLock(action), {
+            reservationId: stay.id, userId: guest.id, kind: 'MAINTENANCE', note: 'Tap drips', io,
+        })).rejects.toMatchObject({ code });
+        expect(emit).not.toHaveBeenCalled();
+        expect(await db.hotelHousekeepingTask.count({ where: { ...ids, taskType: 'MAINTENANCE' } })).toBe(0);
+    });
+
+    test('guest repairs stay separate from staff reports and a repeated note creates one task', async () => {
+        const current = { reservationId: stay.id, userId: guest.id };
+        const internal = await db.hotelHousekeepingTask.create({
+            data: { ...ids, roomId: source.id, taskType: 'MAINTENANCE', description: 'Something needs fixing in the bathroom' },
+        });
+        expect(await requests.listRequests(db, current)).toEqual([]);
+        const emit = jest.fn();
+        const io = { to: () => ({ emit }) };
+        const first = await requests.createRequest(db, { ...current, kind: 'MAINTENANCE', io });
+        expect(first.duplicate).toBe(false);
+        expect(first.request.id).not.toBe(internal.id);
+        expect(first.request.note).toBeNull();
+        expect(requests.guestAskedFor(internal)).toBeNull();
+        const saved = await db.hotelHousekeepingTask.findUnique({ where: { id: first.request.id } });
+        expect(requests.guestAskedFor(saved)).toBe('Something needs fixing');
+        const ask = (client, note) => requests.createRequest(client, { ...current, kind: 'MAINTENANCE', note, io });
+        const [one, two] = await Promise.all([ask(db, 'Tap  drips'), ask(other, 'Tap drips')]);
+        expect(one.request.id).toEqual(two.request.id);
+        expect(one.duplicate).not.toBe(two.duplicate);
+        expect(emit.mock.calls).toEqual([
+            ['hotel:guest_request', { refresh: true }],
+            ['hotel:guest_request', { refresh: true }],
+        ]);
+        expect((await requests.listRequests(db, current)).map(row => row.id).sort())
+            .toEqual([first.request.id, one.request.id].sort());
     });
 
     test('a guest opening the first bill after a racing checkout sees no payable folio', async () => {

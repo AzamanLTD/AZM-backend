@@ -216,6 +216,14 @@ async function goods(app, { businessProfileId, problemId, actor, ip, input = {} 
             }).filter((move) => move.productId),
             ...given.map((line) => ({ productId: line.productId, size: line.size, units: -line.quantity })),
         ];
+        // Compare only the lines being moved, under the product and order
+        // locks. A product can have changed outlets since the original sale.
+        for (const move of moves) {
+            const shelf = products.get(move.productId)?.locationId;
+            if (shelf && shelf !== order.locationId) {
+                fail(409, 'NOT_AT_THIS_BRANCH', 'This item belongs to another branch. Check the order and the stock before continuing.');
+            }
+        }
         const moved = await moveStock(tx, { businessProfileId, moves, actor, ip, why: { orderId: order.id, orderRef: order.orderRef, problemId: problem.id } });
         const nameOf = (id) => moved.find((one) => one.productId === id)?.name ?? null;
         await tx.shopOrderProblem.update({

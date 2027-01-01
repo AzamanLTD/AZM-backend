@@ -183,7 +183,7 @@ function requestView(task) {
         kind,
         label: REQUEST_KINDS[kind].label,
         // The guest's own words, kept apart from what staff add later.
-        note: task.guestNote ?? null,
+        note: task.guestNote || null,
         status: task.status,
         statusLabel: STATUS_WORDS[task.status] || task.status,
         done: !OPEN_TASK.includes(task.status),
@@ -197,6 +197,7 @@ function requestView(task) {
 function guestAskedFor(task) {
     const kind = task.reservationId ? KIND_OF_TASK[task.taskType] : null;
     if (!kind) return null;
+    if (kind === 'MAINTENANCE') return task.guestNote == null ? null : REQUEST_KINDS[kind].label;
     const { label } = REQUEST_KINDS[kind];
     return task.guestNote || String(task.description || '').startsWith(label) ? label : null;
 }
@@ -206,10 +207,24 @@ function guestAskedFor(task) {
 // own words, so nothing staff write reaches the guest.
 const NOTE_SEP = ' — ';
 
+// Staff also report repairs against an occupied room. Their tasks must
+// neither appear in the guest history nor suppress a guest's own request.
+// Filter before pagination so internal reports cannot bury guest requests.
+function guestTasks(reservation) {
+    return {
+        reservationId: reservation.id,
+        businessProfileId: reservation.businessProfileId,
+        OR: [
+            { taskType: { in: GUEST_TASK_TYPES.filter(type => type !== 'MAINTENANCE') } },
+            { taskType: 'MAINTENANCE', guestNote: { not: null } },
+        ],
+    };
+}
+
 async function listRequests(prisma, { reservationId, userId }) {
     const { reservation } = await guestStay(prisma, { reservationId, userId });
     const tasks = await prisma.hotelHousekeepingTask.findMany({
-        where: { reservationId: reservation.id, businessProfileId: reservation.businessProfileId, taskType: { in: GUEST_TASK_TYPES } },
+        where: guestTasks(reservation),
         orderBy: { createdAt: 'desc' },
         take: 50,
     });
@@ -230,16 +245,23 @@ async function createRequest(prisma, { reservationId, userId, username = null, k
     if (k === 'AMENITY' && !words) throw fail(400, 'NOTE_REQUIRED', 'Say what you would like brought to the room.');
 
     const result = await prisma.$transaction(async (tx) => {
+        // Authorise before taking a lock, then check again after waiting for
+        // checkout, a desk reassignment or a move. A fault in the old room
+        // must not turn into a repair request for the new room.
+        const first = await guestStay(tx, { reservationId, userId });
+        await lockStay(tx, first.reservation.id);
         const { reservation, room } = await guestStay(tx, { reservationId, userId });
         if (reservation.status !== 'CHECKED_IN') {
             throw fail(409, 'STAY_NOT_CHECKED_IN', 'Requests open when you have checked in.');
         }
         if (!room) throw fail(409, 'NO_ROOM', 'The hotel has not given this stay a room yet. Ask the front desk.');
-        await lockStay(tx, reservation.id);
+        if (first.room?.id !== room.id) {
+            throw fail(409, 'STAY_CHANGED', 'Your room changed. Check your room before asking again.');
+        }
         const open = await tx.hotelHousekeepingTask.findMany({
-            where: { reservationId: reservation.id, taskType: { in: GUEST_TASK_TYPES }, status: { in: OPEN_TASK } },
+            where: { ...guestTasks(reservation), roomId: room.id, status: { in: OPEN_TASK } },
         });
-        const same = open.find((t) => t.taskType === spec.taskType && !words);
+        const same = open.find((t) => t.taskType === spec.taskType && (t.guestNote || '') === words);
         if (same) return { task: same, duplicate: true, reservation };
         if (open.length >= MAX_OPEN_REQUESTS) {
             throw fail(429, 'TOO_MANY_REQUESTS', 'You have many requests waiting. The hotel will get to them; you can also message the front desk.');
@@ -253,16 +275,18 @@ async function createRequest(prisma, { reservationId, userId, username = null, k
                 taskType: spec.taskType,
                 priority: spec.priority,
                 description,
-                guestNote: words || null,
+                // Staff repairs have a null guestNote. Keep an explicit empty
+                // note for guest repairs so free text cannot establish origin.
+                guestNote: k === 'MAINTENANCE' ? words : words || null,
                 reservationId: reservation.id,
             },
         });
         return { task, duplicate: false, reservation, room };
     });
     if (!result.duplicate) {
-        tell(io, result.reservation.businessProfileId, 'hotel:guest_request', {
-            taskId: result.task.id, reservationId: result.reservation.id, kind: k, roomNumber: result.room?.roomNumber ?? null,
-        });
+        // Staff at other outlets may share this channel. The authorised
+        // board fetches the details for the current outlet.
+        tell(io, result.reservation.businessProfileId, 'hotel:guest_request', { refresh: true });
         if (app) {
             await notices.guestAsked(app, result.reservation.id, {
                 request: requestView(result.task), roomNumber: result.room?.roomNumber ?? null, askedBy: userId,

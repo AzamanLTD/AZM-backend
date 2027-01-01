@@ -47,7 +47,7 @@ function reasonFrom(raw, { required }) {
 /** The order's row, held until the transaction ends. */
 async function lockOrder(tx, orderId) {
     if (typeof orderId !== 'string' || !orderId || orderId.length > 64) return null;
-    const [row] = await tx.$queryRaw`SELECT id,"businessProfileId","customerId","orderRef",title,status::text AS status,"escrowId","ticketId","paymentMode",
+    const [row] = await tx.$queryRaw`SELECT id,"businessProfileId","locationId","customerId","orderRef",title,status::text AS status,"escrowId","ticketId","paymentMode",
         "shopStage","cancelReason" FROM "BusinessOrder" WHERE id=${orderId} FOR UPDATE`;
     return row ?? null;
 }

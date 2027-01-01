@@ -126,6 +126,14 @@ run('working on an order (PostgreSQL)', () => {
             expect((await db.businessOrder.findUnique({ where: { id: order.id } })).locationId).toBe(other.places[0].id);
         });
 
+        test('omitting the outlet cannot reserve the last unit from two different branches', async () => {
+            const first = await world.product(shop.biz, { locationId: osu.id, stockQty: 1 });
+            const second = await world.product(shop.biz, { locationId: tema.id, stockQty: 1 });
+            const result = await world.buy(ama, shop.biz, [[first, 1], [second, 1]]);
+            expect(result).toMatchObject({ status: 409, code: 'NOT_AT_THIS_BRANCH' });
+            expect([await world.stock(first), await world.stock(second)]).toEqual([1, 1]);
+        });
+
         test('an order from an app that does not ask waits for the shop to say, and each branch sees its own list', async () => {
             const order = await buy([[await world.product(shop.biz), 1]]);
             expect(await see(order)).toMatchObject({ branch: null, branchNeeded: true });

@@ -1,6 +1,7 @@
 'use strict';
 
 const { StoryError, storyIdOf } = require('./storyError');
+const { utc } = require('./stayEventDates');
 
 // A response is a free intention to attend, never a sale or admission token.
 async function respond(db, rawId, userId, body) {
@@ -23,15 +24,19 @@ async function respond(db, rawId, userId, body) {
                 businessProfile: { category: 'HOSPITALITY', isSuspended: false },
             },
             select: {
-                eventStartsAt: true, eventCapacity: true,
+                eventStartsAt: true, eventEndsAt: true, eventCapacity: true,
                 businessProfile: { select: { isPausedByOwner: true } },
                 eventRsvps: { where: { userId }, select: { userId: true } },
                 _count: { select: { eventRsvps: true } },
             },
         });
         if (!event) throw new StoryError(404, 'EVENT_UNAVAILABLE', 'This event is no longer available.');
-        if (writing && body.expectedStartsAt !== undefined &&
-            require('./stayEventDates').utc(body.expectedStartsAt)?.getTime() !== event.eventStartsAt.getTime()) {
+        // An organiser can move just the closing time. Compare both ends
+        // after the lock, while accepting older clients that sent only a start.
+        if (writing && (
+            (body.expectedStartsAt !== undefined && utc(body.expectedStartsAt)?.getTime() !== +event.eventStartsAt) ||
+            (body.expectedEndsAt !== undefined && utc(body.expectedEndsAt)?.getTime() !== +event.eventEndsAt)
+        )) {
             throw new StoryError(409, 'EVENT_CHANGED', 'Check the new event time before responding.');
         }
         const capacity = event.eventCapacity;
