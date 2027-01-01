@@ -17,6 +17,19 @@
 // =============================================================================
 
 const MAX_LOCAL_ID_LENGTH = 100;
+const { withCurrentQuotes } = require('./messageView');
+
+// Older clients can send the original text even when it has a timer.
+// Only look inside the active conversation. The other member may be the
+// author, so the sender portion of the idempotency scope does not belong here.
+async function checkedReply(table, scope, row) {
+    if (!row?.replyToText) return row;
+    const room = scope.friendshipId != null ? { friendshipId: scope.friendshipId }
+        : scope.groupId != null ? { groupId: scope.groupId } : null;
+    if (!room) return row;
+    const [safe] = await withCurrentQuotes(table, room, [row]);
+    return safe;
+}
 const PRINTABLE = /^[\x20-\x7e]+$/;
 
 const LOCAL_ID_REFUSAL = Object.freeze({
@@ -37,11 +50,12 @@ function readLocalId(raw) {
 /** The message this localId already stored, or null. */
 async function findSent(table, { scope, localId, include }) {
     if (!localId) return null;
-    return table.findFirst({
+    const stored = await table.findFirst({
         where: { ...scope, localId },
         orderBy: { createdAt: 'asc' },
         ...(include ? { include } : {}),
     });
+    return checkedReply(table, scope, stored);
 }
 
 /**
@@ -49,9 +63,10 @@ async function findSent(table, { scope, localId, include }) {
  * Returns { message, repeated }; when repeated, tell only the sender.
  */
 async function createOnce(table, { scope, localId, data, include }) {
+    const safe = await checkedReply(table, scope, data);
     try {
         const message = await table.create({
-            data: { ...data, ...scope, ...(localId ? { localId, sendOnceId: localId } : {}) },
+            data: { ...safe, ...scope, ...(localId ? { localId, sendOnceId: localId } : {}) },
             ...(include ? { include } : {}),
         });
         return { message, repeated: false };

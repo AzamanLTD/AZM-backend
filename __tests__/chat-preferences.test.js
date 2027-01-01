@@ -231,7 +231,10 @@ describe('lists carry muted / archived', () => {
         const fr = (id, other) => ({ id, requesterId: ME, addresseeId: other, status: 'ACCEPTED', createdAt: new Date(), updatedAt: new Date(), requester: user(ME), addressee: user(other) });
         const db = schemaCheckedPrisma({
             friendship: { findMany: async () => [fr('f-a', 21), fr('f-b', 22), fr('f-c', 23)] },
-            directMessage: { findMany: async () => [], groupBy: async () => [] },
+            directMessage: { findMany: async () => [
+                { friendshipId: 'f-a', messageType: 'TEXT', content: 'Private snippet', disappearAfterSeconds: 60 },
+                { friendshipId: 'f-b', messageType: 'TRANSFER_COMPLETED', content: 'receipt', expiresAt: new Date() },
+            ], groupBy: async () => [] },
             peerTransfer: { groupBy: async () => [] },
             ticket: { groupBy: async () => [] },
             chatPreference: { findMany },
@@ -243,6 +246,8 @@ describe('lists carry muted / archived', () => {
         expect(out.status).toBe(200);
         const byId = Object.fromEntries(out.body.friends.map((f) => [f.friendshipId, f]));
         expect(byId['f-a']).toMatchObject({ muted: true, archived: false });
+        expect(byId['f-a'].latestMessage).toMatchObject({ messageType: 'DISAPPEARING', content: 'Disappearing message' });
+        expect(byId['f-b'].latestMessage).toMatchObject({ messageType: 'TRANSFER_COMPLETED', content: '[TRANSFER COMPLETED]' });
         expect(byId['f-b']).toMatchObject({ muted: false, archived: true });
         expect(byId['f-c']).toMatchObject({ muted: false, archived: false });
         expect(findMany).toHaveBeenCalledTimes(1);

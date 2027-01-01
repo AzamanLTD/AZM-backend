@@ -25,6 +25,7 @@ const { mutedUserIds } = require('./chatPreferenceService');
 const { PUSH_FIELDS, pushTo } = require('./notificationChoices');
 const { personName } = require('./names/personName');
 const { activeApps, preview } = require('./chat/foregroundPreview');
+const { timedPreview } = require('./chat/inboxPreview');
 const notificationMessageId = require('./chat/notificationMessageId');
 
 const LINE_LENGTH = 100;
@@ -41,6 +42,8 @@ const MEDIA = Object.freeze({
 
 /** What a message says in one line. */
 function lineOf(message) {
+    const timed = timedPreview(message);
+    if (timed) return timed;
     const type = String(message.messageType || message.type || '').toUpperCase();
     if (type === 'STICKER' || message.stickerAssetPath) return 'Sticker';
     // The name of a document travels as its words.
@@ -101,7 +104,7 @@ async function pushDirectMessage({ prisma, io, message, line }) {
             recipients: [{ userId: receiverId, user }],
             noticeFor: () => ({
                 title: privateDelivery ? 'Azaman' : personName(message.sender, 'A friend'),
-                body: privateDelivery ? 'New message' : line || lineOf(message),
+                body: privateDelivery ? 'New message' : timedPreview(message) || line || lineOf(message),
                 withoutWords: privateDelivery ? 'New message' : 'Sent you a message',
                 data: {
                     type: 'FRIEND_CHAT', friendshipId,

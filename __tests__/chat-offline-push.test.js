@@ -385,6 +385,15 @@ describe.each(PATHS)('%s', (_name, send, { recipients, conversation, alert, with
     });
 });
 
+test('an explicit delivery line cannot disclose disappearing text', async () => {
+    await pushDirectMessage({
+        ...world(), line: SECRET,
+        message: { id: 'timed', friendshipId: 'f1', senderId: ME, receiverId: FRIEND, content: SECRET, disappearAfterSeconds: 60 },
+    });
+    expect(sendPushNotification.mock.calls[0][2]).toBe('Disappearing message');
+    expect(JSON.stringify(sendPushNotification.mock.calls)).not.toContain(SECRET);
+});
+
 test.each([undefined, '', 'bad id', { id: 'private' }])('invalid stored id %p is omitted without substituting a draft', async (id) => {
     await pushDirectMessage({
         ...world(),
@@ -451,6 +460,7 @@ describe('what a message says in one line', () => {
         [{ messageType: 'DOCUMENT', mediaUrl: 'u', content: 'lease.pdf' }, '📄 lease.pdf'],
         [{ messageType: 'STICKER', stickerAssetPath: 'a/b.webp' }, 'Sticker'],
         [{ mediaUrl: 'u' }, '📎 Attachment'],
+        [{ type: 'IMAGE', expiresAt: new Date(), content: SECRET }, 'Disappearing message'],
         [{}, 'New message'],
     ])('%j → %s', (message, line) => expect(lineOf(message)).toBe(line));
 

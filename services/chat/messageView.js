@@ -43,15 +43,31 @@ async function withCurrentQuotes(table, scope, messages) {
     // A reply sent before the quoted message was acknowledged names its localId.
     const quoted = quotedIds.length === 0 ? [] : await table.findMany({
         where: { ...scope, OR: [{ id: { in: quotedIds } }, { localId: { in: quotedIds } }] },
-        select: { id: true, localId: true, content: true, editedAt: true, deletedAt: true }
+        select: {
+            id: true, localId: true, content: true, editedAt: true, deletedAt: true,
+            expiresAt: true, disappearAfterSeconds: true,
+            ...(scope.friendshipId != null ? { messageType: true } : { type: true }),
+        }
     });
-    const byLocalId = new Map(quoted.map((q) => [q.localId, q]));
-    const byId = new Map(quoted.map((q) => [q.id, q]));
+    // Older clients can reuse local IDs. Never guess which message was
+    // quoted when the reference identifies more than one original.
+    const originals = new Map();
+    for (const row of quoted) {
+        for (const key of new Set([row.id, row.localId])) {
+            if (key) originals.set(key, originals.has(key) ? null : row);
+        }
+    }
 
     return messages.map((message) => {
         if (!message.replyToText) return message;
-        const original = byId.get(message.replyToId) || byLocalId.get(message.replyToId);
-        if (!original || original.deletedAt) return { ...message, replyToText: null };
+        const original = originals.get(message.replyToId);
+        // The copy has no independent deadline. Even a still-visible timed
+        // original must not leave a permanent preview in a later reply.
+        // Retained transaction records ignore obsolete timers, as in history.
+        if (!original || original.deletedAt ||
+            ((original.expiresAt != null || original.disappearAfterSeconds > 0) && !transactionRecords.isRecord(original))) {
+            return { ...message, replyToText: null };
+        }
         return original.editedAt ? { ...message, replyToText: original.content } : message;
     });
 }
