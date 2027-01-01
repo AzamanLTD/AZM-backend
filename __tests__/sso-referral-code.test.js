@@ -98,10 +98,14 @@ test('no code sent, no referral in the answer', async () => {
 
 test('provider name initializes the profile without replacing an edited name', async () => {
     const fresh = await signIn({}, prismaStub());
+    expect(fresh.body.user).toMatchObject({
+        identityRequired: true, handleChosen: false, phoneVerified: false, onboardingCompleted: false,
+    });
     expect(fresh.body.user.displayName).toBe('New Person');
     expect(fresh.body.user.azamanId).toMatch(/^AZM-/);
     const returning = await signIn({}, prismaStub({ existingUser: {
         id: 'u-2', email: 'new@example.com', displayName: 'Chosen name', googleId: 'u-1',
     } }));
+    expect(returning.body.user.identityRequired).toBe(false);
     expect(returning.body.user.displayName).toBe('Chosen name');
 });

@@ -12,6 +12,7 @@
 // =============================================================================
 
 const jwt = require('jsonwebtoken');
+const registration = require('../../services/onboarding/registration');
 const logger = require('../config/logger');
 const { throughDoor } = require('../../services/signIn/door');
 
@@ -52,7 +53,7 @@ function createSocketAuthMiddleware(JWT_SECRET, prisma) {
         try {
             const liveUser = await prisma.user.findUnique({
                 where: { id: decoded.id },
-                select: { tokenVersion: true, banStatus: true, isDeleted: true },
+                select: { tokenVersion: true, banStatus: true, isDeleted: true, onboardingStep: true },
             });
 
             if (!liveUser || liveUser.isDeleted) {
@@ -69,6 +70,9 @@ function createSocketAuthMiddleware(JWT_SECRET, prisma) {
 
             if (liveUser.tokenVersion > claimVersion) {
                 return next(new Error('Authentication failed: Token superseded. Please refresh.'));
+            }
+            if (registration.requiresIdentity(liveUser)) {
+                return next(new Error('Finish account setup before connecting.'));
             }
         } catch (dbErr) {
             logger.error({ err: dbErr }, '[socketAuth] live-user lookup failed');

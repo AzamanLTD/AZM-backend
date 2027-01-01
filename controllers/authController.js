@@ -555,6 +555,8 @@ exports.getUserDetails = async (req, res) => {
                 azmBalance: true,
                 loyaltyTier: true,
                 onboardingCompleted: true,
+                onboardingStep: true,
+                phoneVerified: true,
                 selectedTheme: true,
                 loginStreak: true,
                 tradesCompleted: true,
@@ -565,7 +567,14 @@ exports.getUserDetails = async (req, res) => {
 
         if (!user) return res.status(404).json({ message: "User not found" });
 
-        res.status(200).json({ success: true, data: user });
+        const { identityFields } = require('../services/onboarding/registration');
+        const flags = identityFields(user);
+        const { onboardingStep, ...account } = user;
+        res.status(200).json({ success: true, data: {
+            ...account,
+            ...flags,
+            onboardingCompleted: !flags.identityRequired && user.onboardingCompleted === true,
+        } });
     } catch (error) {
         logger.error({ err: error }, 'Get User Details Error');
         res.status(500).json({ success: false, message: "Failed to fetch user details." });

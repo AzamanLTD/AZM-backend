@@ -24,6 +24,7 @@ const BANNED = 2;
 const DELETED = 3;
 const ROTATED = 4;
 const MISSING = 5;
+const PENDING = 6;
 
 let server, io, bridge, prisma, port, clients;
 
@@ -33,6 +34,7 @@ beforeEach(async () => {
         [ACTIVE]: { tokenVersion: 0, banStatus: 'ACTIVE', isDeleted: false },
         [BANNED]: { tokenVersion: 0, banStatus: 'BANNED', isDeleted: false },
         [DELETED]: { tokenVersion: 0, banStatus: 'ACTIVE', isDeleted: true },
+        [PENDING]: { tokenVersion: 0, banStatus: 'ACTIVE', isDeleted: false, onboardingStep: -1 },
         [ROTATED]: { tokenVersion: 3, banStatus: 'ACTIVE', isDeleted: false },
     };
     prisma = {
@@ -140,6 +142,7 @@ describe('/ws sign-in', () => {
     });
 
     test.each([
+        ['an unfinished registration', () => sign(PENDING), 'Finish account setup before connecting'],
         ['a banned account', () => sign(BANNED), 'Account is banned'],
         ['a deleted account', () => sign(DELETED), 'User no longer exists'],
         ['an account that does not exist', () => sign(MISSING), 'User no longer exists'],

@@ -119,6 +119,7 @@ exports.ssoLogin = async (req, res) => {
             return refuse(res, 401, 'SSO_PROVIDER_MISMATCH', 'That sign-in does not match the chosen provider.');
         }
         const email = decodedToken.email || '';
+        const { PENDING_IDENTITY, identityFields } = require('../services/onboarding/registration');
         const { automaticHandle, accountName } = require('../services/accountNames');
         const { referralForNewAccount } = require('../services/onboarding/referralService');
         const name = decodedToken.name || decodedToken.displayName || '';
@@ -240,6 +241,7 @@ exports.ssoLogin = async (req, res) => {
 
             const createData = {
                 username: automaticHandle(),
+                onboardingStep: PENDING_IDENTITY,
                 displayName: accountName(name),
                 azamanId,
                 email: normalizedEmail,
@@ -346,7 +348,8 @@ exports.ssoLogin = async (req, res) => {
                 availableBalance: user.availableBalance || 0.0,
                 azmBalance: user.azmBalance || 0.0,
                 loyaltyTier: user.loyaltyTier || 'STANDARD',
-                onboardingCompleted: user.onboardingCompleted || false,
+                ...identityFields(user),
+                onboardingCompleted: user.onboardingStep !== PENDING_IDENTITY && user.onboardingCompleted === true,
                 selectedTheme: user.selectedTheme || 'dark',
                 loginStreak: user.loginStreak || 1,
                 tradesCompleted: user.tradesCompleted || 0
