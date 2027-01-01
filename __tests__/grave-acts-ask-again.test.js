@@ -30,6 +30,7 @@ test.each([
     ['adminControlPlaneRoutes.js', 'patch', '/staff/:id'],
     ['adminControlPlaneRoutes.js', 'put', '/staff/:id/permissions'],
     // who may use Azaman
+    ['adminRoutes.js', 'post', '/announcements'],
     ['adminRoutes.js', 'post', '/users/:id/ban'],
     ['adminRoutes.js', 'post', '/reports/:id/act'],
     ['adminRoutes.js', 'post', '/businesses/:bizId/suspend'],
