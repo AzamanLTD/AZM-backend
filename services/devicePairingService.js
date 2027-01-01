@@ -248,8 +248,28 @@ const countForPerson = (db, { businessProfileId, userId, now = new Date() }) => 
     },
 });
 
+// A user may also have other tabs or a phone in the room. Socket.IO supplies
+// partial replies at timeout. One matching portal receipt is sufficient.
+const RECEIPT_MS = 2000;
+function portalReceived(io, userId, scan) {
+    if (!io || userId == null) return false;
+    return new Promise((resolve) => {
+        const guard = setTimeout(() => resolve(false), RECEIPT_MS + 250);
+        const finish = (_, replies) => {
+            clearTimeout(guard);
+            resolve(Array.isArray(replies) && replies.some((reply) =>
+                reply?.received === true && reply.pairingId === scan.pairingId));
+        };
+        try {
+            io.to(`user_${userId}`).timeout(RECEIPT_MS).emit(EVENTS.DEVICE_SCAN, scan, finish);
+        } catch {
+            finish(null, []);
+        }
+    });
+}
+
 /** Phone: send what it scanned into the paired portal page. */
-async function relayScan(prisma, { userId, id, kind, value, io, now = new Date() }) {
+async function relayScan(prisma, { userId, id, kind, value, io, requireReceipt = false, now }) {
     const k = typeof kind === 'string' ? kind.toUpperCase() : '';
     if (!SCAN_KINDS.has(k)) throw fail('INVALID_SCAN', 'A scan is a barcode or a QR code.', 400);
     const text = typeof value === 'string' ? value.trim() : '';
@@ -258,21 +278,37 @@ async function relayScan(prisma, { userId, id, kind, value, io, now = new Date()
     }
     const p = typeof id === 'string' ? await prisma.devicePairing.findUnique({ where: { id } }) : null;
     if (!p || p.staffUserId !== userId) throw fail('PAIRING_NOT_FOUND', 'This phone is not paired.', 404);
-    if (!isLive(p, now)) throw fail('PAIRING_ENDED', 'This phone is no longer paired. Pair it again from the portal.', 409);
-    await prisma.devicePairing.update({
-        where: { id: p.id },
-        data: { lastScanAt: now, scanCount: { increment: 1 } },
-    });
+    const ended = () => fail('PAIRING_ENDED', 'This phone is no longer paired. Pair it again from the portal.', 409);
+    if (!isLive(p, now ?? new Date())) throw ended();
     const names = await namesOf(prisma, [userId]);
+    // Claim this scan against the still-active shift immediately before emit.
+    // The counter records scans, including those with an uncertain receipt.
+    const at = now ?? new Date();
+    const recorded = await prisma.devicePairing.updateMany({
+        where: {
+            id: p.id, staffUserId: userId, businessProfileId: p.businessProfileId,
+            createdById: p.createdById, status: 'PAIRED',
+            OR: [{ endsAt: null }, { endsAt: { gt: at } }],
+        },
+        data: { lastScanAt: at, scanCount: { increment: 1 } },
+    });
+    if (recorded.count !== 1) throw ended();
     const scan = {
         pairingId: p.id,
+        businessProfileId: p.businessProfileId,
         label: p.label,
         kind: k,
         value: text,
         staffUserId: userId,
         staffName: names.get(userId) || null,
-        at: now.toISOString(),
+        at: at.toISOString(),
     };
+    if (requireReceipt === true) {
+        if (!await portalReceived(io, p.createdById, scan)) {
+            throw fail('SCAN_UNCONFIRMED', 'Receipt was not confirmed. Check the portal before scanning again.', 409);
+        }
+        return { delivered: true, receivedByPortal: true, at: scan.at };
+    }
     emitTo(io, p.createdById, EVENTS.DEVICE_SCAN, scan);
     return { delivered: true, at: scan.at };
 }
