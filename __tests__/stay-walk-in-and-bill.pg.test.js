@@ -12,6 +12,7 @@
  *   E4. The desk and marketplace compete for the last room tonight.
  *   E4. Online and desk guests racing for the last room cannot both book.
  *   E5. Two requests for the same booking return the same reservation.
+ *   E6. A cancelled night can be blocked and reopened without reviving a stale request.
  *   F1. Nights paid straight to the hotel are not on the room bill.
  *   F2. A deposit the desk took comes off the nights, on the bill and in what
  *       the guest is asked to pay outside.
@@ -165,6 +166,41 @@ run('walk-ins and the room bill (real PostgreSQL)', () => {
         expect(replies.find(r => r.status === 200).body.replayed).toBe(true);
         expect(replies[0].body.reservation.id).toBe(replies[1].body.reservation.id);
         expect(await w.db.reservation.count({ where: { businessProfileId: h.profile.id } })).toBe(1);
+    });
+
+    test('E6: cancel, hold for repairs, reopen and retry across the checkout boundary', async () => {
+        const h = await w.hotel();
+        const room = await h.room('106');
+        const guest = await w.person('visitor');
+        const next = await w.person('next');
+        w.as(guest);
+        const reserve = (key, from = 2) => request(w.app)
+            .post(`/api/marketplace/business/${h.profile.bizId}/reservations`)
+            .set('Idempotency-Key', key)
+            .send({ roomId: room.id, checkInDate: day(from), checkOutDate: day(from + 1) });
+        const first = await reserve('original');
+        expect(first.status).toBe(201);
+        const originalId = first.body.reservation.id;
+        const cancel = await request(w.app).patch(`/api/reservations/${originalId}/cancel`).send({});
+        expect(cancel.status).toBe(200);
+        expect(cancel.body.reservation.status).toBe('CANCELLED_CUSTOMER');
+        const hold = await w.db.hotelRoomBlock.create({
+            data: { roomId: room.id, startDate: new Date(day(2)), endDate: new Date(day(3)), reason: 'Repair' },
+        });
+        w.as(next);
+        const blocked = await reserve('replacement');
+        expect(blocked.status).toBe(409);
+        expect(blocked.body.code).toBe('BLOCKED');
+        expect((await reserve('following-night', 3)).status).toBe(201);
+        await w.db.hotelRoomBlock.delete({ where: { id: hold.id } });
+        const replacement = await reserve('replacement');
+        expect(replacement.status).toBe(201);
+        expect(replacement.body.reservation.customerId).toBe(next.id);
+        w.as(guest);
+        const replay = await reserve('original');
+        expect(replay.status).toBe(200);
+        expect(replay.body.reservation).toMatchObject({ id: originalId, status: 'CANCELLED_CUSTOMER' });
+        expect(await w.db.reservation.count({ where: { serviceItemId: room.id, status: 'PENDING' } })).toBe(2);
     });
 
     /** A guest in the hotel for two nights at GH₵ 300. */
