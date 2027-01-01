@@ -116,6 +116,24 @@ run('something is wrong with an order (PostgreSQL)', () => {
         expect((await world.db.outsidePayment.findUnique({ where: { id: row.id } })).refundAmount.toFixed(2)).toBe('90.00');
     });
 
+    test('an exchange cannot spend a different outlet’s last unit or count the return twice', async () => {
+        const { problem, view } = await paidAndAsked([[bag, 1]]);
+        await answer(problem, { answer: 'EXCHANGE' });
+        const elsewhere = await world.db.businessLocation.create({
+            data: { businessProfileId: shop.biz.id, label: 'Other outlet', address: 'Tema' },
+        });
+        const last = await world.product(shop.biz, { locationId: elsewhere.id, stockQty: 1 });
+        const back = [{ itemId: view.items[0].id, quantity: 1 }];
+        const refused = await goods(problem, { back, given: [{ productId: last.id, quantity: 1 }] });
+        expect(refused.status).toBe(409);
+        expect(refused.body.code).toBe('NOT_AT_THIS_BRANCH');
+        expect([await world.stock(bag), await world.stock(last)]).toEqual([9, 1]);
+        const retry = await goods(problem, { back, given: [{ productId: cap.id, quantity: 1 }] });
+        expect(retry.status).toBe(200);
+        expect([await world.stock(bag), await world.stock(cap)]).toEqual([10, 4]);
+        await world.db.businessLocation.update({ where: { id: elsewhere.id }, data: { isActive: false } });
+    });
+
     test('back on the shelf and handed out instead: once, never more than was bought, and written down', async () => {
         const { problem, order, view } = await paidAndAsked([[bag, 2]]);
         expect(await world.stock(bag)).toBe(8);

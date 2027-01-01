@@ -429,6 +429,30 @@ run('business stories (real PostgreSQL)', () => {
         } finally { await peer.$disconnect(); }
     });
 
+    it('requires a fresh poster to join or withdraw after an end-only reschedule', async () => {
+        const businessProfileId = shops[0].id;
+        await db.businessProfile.update({ where: { id: businessProfileId }, data: { category: 'HOSPITALITY' } });
+        const eventStartsAt = new Date(Date.now() + 3600000);
+        const end = new Date(+eventStartsAt + 3600000);
+        const { id } = await story({ businessProfileId, eventStartsAt, eventEndsAt: end, expiresAt: end });
+        const app = appForTest();
+        const respond = (going, expectedEndsAt) => request(app).put('/api/stories/' + id + '/rsvp')
+            .set('x-member', String(friend.id)).send({ going, expectedStartsAt: eventStartsAt.toISOString(), expectedEndsAt });
+        const old = end.toISOString();
+        const revised = new Date(+end + 600000);
+        await db.story.update({ where: { id }, data: { eventEndsAt: revised, expiresAt: revised } });
+        for (const stale of [old, null, 'not a date']) {
+            const response = await respond(true, stale);
+            expect(response.status).toBe(409);
+            expect(response.body.code).toBe('EVENT_CHANGED');
+        }
+        expect(await db.stayEventRsvp.count({ where: { storyId: id } })).toBe(0);
+        expect((await respond(true, revised.toISOString())).body).toMatchObject({ going: true, attending: 1 });
+        expect((await respond(false, old)).body.code).toBe('EVENT_CHANGED');
+        expect(await db.stayEventRsvp.count({ where: { storyId: id } })).toBe(1);
+        expect((await respond(false, revised.toISOString())).body).toMatchObject({ going: false, attending: 0 });
+    });
+
     it('rejects non-events and non-boolean responses', async () => {
         const { respond } = require('../services/stayEventRsvp');
         const { id } = await story();

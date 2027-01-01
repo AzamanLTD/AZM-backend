@@ -111,3 +111,40 @@ describe('promotions on a cedi cart', () => {
             .toThrow(/cedi/);
     });
 });
+
+describe('the outlet holding the last unit', () => {
+    const { branchForOrder } = require('../services/shopOrderBranch');
+    const choose = (active, products, locationId) => branchForOrder({
+        businessLocation: { findMany: async () => active.map(id => ({ id, label: id })) },
+    }, { businessProfileId: 'shop', products: products.map(id => ({ name: 'Bag', locationId: id })), locationId });
+
+    test('a shared product can still await assignment, but one local shelf decides the branch', async () => {
+        expect(await choose(['a', 'b'], [null])).toBeNull();
+        expect(await choose(['a'], [null])).toBe('a');
+        expect(await choose(['a', 'b'], [null, 'b', 'b'])).toBe('b');
+        expect(await choose(['a', 'b'], [null, 'b'], 'b')).toBe('b');
+    });
+
+    test.each([
+        [['a'], ['closed']],
+        [[], ['closed']],
+        [['a', 'b'], ['closed', null]],
+        [['a', 'b'], ['a', 'b']],
+        [['a', 'b'], ['b', 'a']],
+        [['a', 'b'], ['b'], 'a'],
+    ])('open branches %j cannot fulfil the selected shelves %j', async (active, shelves, locationId = null) => {
+        await expect(choose(active, shelves, locationId)).rejects.toMatchObject({ status: 409, code: 'NOT_AT_THIS_BRANCH' });
+    });
+
+    test('an unsuccessful size adjustment cannot be recorded as a completed exchange', async () => {
+        const { moveStock } = require('../services/shopStock');
+        const product = { id: 'p', name: 'Shirt', stockQty: 1, sizeStock: { group: 'Size', left: { M: 1 } } };
+        const tx = { $queryRaw: async () => [product], $executeRaw: jest.fn(async () => 0) };
+        await expect(moveStock(tx, { businessProfileId: 'shop', moves: [
+            { productId: product.id, size: 'M', units: -1 },
+        ] })).rejects.toMatchObject({ status: 409, code: 'STOCK_CHANGED' });
+        expect(tx.$executeRaw).toHaveBeenCalledTimes(1);
+        expect(product.stockQty).toBe(1);
+        expect(product.sizeStock.left.M).toBe(1);
+    });
+});

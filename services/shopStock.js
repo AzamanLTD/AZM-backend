@@ -40,7 +40,9 @@ async function moveStock(tx, { businessProfileId, moves, actor, ip = null, why =
         const had = left ? left[size] : before;
         if (had + move.units < 0) throw new ShopFulfilmentError(409, 'INSUFFICIENT_STOCK', `Only ${had} of ${product.name}${left ? ` (${size})` : ''} in stock.`);
         if (left) {
-            await changeSize(tx, { productId: product.id, size, units: move.units });
+            if (!await changeSize(tx, { productId: product.id, size, units: move.units })) {
+                throw new ShopFulfilmentError(409, 'STOCK_CHANGED', 'The size count changed. Check the shelf and try again.');
+            }
             left[size] += move.units;
         } else {
             await tx.businessProduct.update({ where: { id: product.id }, data: { stockQty: after } });
