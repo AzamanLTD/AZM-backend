@@ -106,7 +106,7 @@ describe.each(ROUTES)('%s to %s', (from, to) => {
         expect(row).toMatchObject({ ...PAYLOADS[type], [to === 'direct' ? 'messageType' : 'type']: type, senderId: ME });
         expect(row).toMatchObject(to === 'direct'
             ? { friendshipId: 'f-dst', receiverId: FRIEND, forwardedFromId: 'src' }
-            : { groupId: 'g-dst', metadata: { forwarded: true, forwardedFromId: 'src' } });
+            : { groupId: 'g-dst', metadata: { forwarded: true, forwardedFromId: 'src', mentionsV1: [] } });
         // Unset columns are left out, never written as a JSON null.
         expect(Object.values(row)).not.toContain(null);
     });

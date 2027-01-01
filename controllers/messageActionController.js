@@ -639,7 +639,7 @@ exports.forwardMessage = async (req, res) => {
                     content: copy.content,
                     ...copy.media,
                     ...copy.sticker,
-                    metadata: { forwarded: true, forwardedFromId: messageId, forwardedFromUser: senderName },
+                    metadata: { forwarded: true, forwardedFromId: messageId, forwardedFromUser: senderName, mentionsV1: [] },
                     status: 'sent',
                     ...await groupExpiry(prisma, toConversationId),
                 },

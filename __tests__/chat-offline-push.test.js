@@ -417,6 +417,16 @@ describe('somebody named with @ in a group', () => {
     };
     const told = () => Object.fromEntries(sendPushNotification.mock.calls.map((c) => [c[0], c[2]]));
 
+    test.each([
+        [{ mentionsV1: [{ userId: MEMBER, handle: 'kofi' }] }, ['tok-3']],
+        [{ mentionsV1: [] }, []],
+        [{ forwarded: true }, []],
+    ])('muted groups use saved IDs, never the new handle owner or a forward: %j', async (metadata, expected) => {
+        const w = world({ muted: [FRIEND, MEMBER] });
+        await pushGroupMessage({ ...w, message: { groupId: 'g1', senderId: ME, content: '@kofi', metadata } });
+        expect(Object.keys(told())).toEqual(expected);
+    });
+
     test('is told so, and the others are told what was said', async () => {
         await say('@kofi bring the ball');
         expect(told()).toEqual({

@@ -53,6 +53,21 @@ describe('the group list', () => {
         return { prisma, asked };
     };
 
+    test.each([true, false])('only permanent previews include mention IDs, never other metadata (timed %s)', async (timed) => {
+        const mentionsV1 = [{ handle: 'kofi', userId: KOFI }];
+        const { prisma } = world({
+            groupMessage: {
+                findFirst: async () => message({
+                    content: 'Hello @kofi', metadata: { mentionsV1, private: true },
+                    disappearAfterSeconds: timed ? 60 : null,
+                }),
+                groupBy: async () => [],
+            },
+        });
+        const [row] = await withGroupActivity(prisma, ME, LIST);
+        expect(row.latestMessage.metadata).toEqual(timed ? undefined : { mentionsV1 });
+    });
+
     test('a timed photo never puts its caption in a lasting group preview', async () => {
         const { prisma } = world({
             groupMessage: {
