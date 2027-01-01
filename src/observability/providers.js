@@ -116,11 +116,25 @@ const time = (value) => {
 /** The payout failover service keeps its own record; read it in the same shape. */
 async function payoutRecord(failover) {
     if (!failover) return null;
-    const rows = Object.values(await failover.getHealthStatus() || {}).filter((row) => row && typeof row === 'object');
-    const latest = (field) => rows.map((row) => time(row[field])).filter(Boolean).sort().pop() || null;
+    const records = Object.values(await failover.getHealthStatus() || {});
+    const rows = records.filter((row) => row && typeof row === 'object' && !Array.isArray(row));
+    if (!rows.length) return null;
+    // Only a later success from the same service can resolve its failure.
+    const failing = rows.filter((row) => {
+        const at = time(row.lastFailureAt);
+        return row.healthy === false || (at && at >= (time(row.lastSuccessAt) || ''));
+    });
+    const incomplete = rows.length !== records.length || rows.some((row) =>
+        (typeof row.healthy !== 'boolean' && !row.lastFailureAt && !row.lastSuccessAt) ||
+        (row.lastFailureAt != null && !time(row.lastFailureAt)) ||
+        (row.lastSuccessAt != null && !time(row.lastSuccessAt)));
+    if (!failing.length && incomplete) return null;
+    const evidence = failing.length ? failing : rows;
+    const latest = (field) => evidence.map((row) => time(row[field])).filter(Boolean).sort().pop() || null;
     const lastFailureAt = latest('lastFailureAt');
-    const failed = rows.find((row) => lastFailureAt && time(row.lastFailureAt) === lastFailureAt);
+    const failed = evidence.find((row) => lastFailureAt && time(row.lastFailureAt) === lastFailureAt);
     return {
+        failing: failing.length > 0,
         lastSuccessAt: latest('lastSuccessAt'), lastFailureAt,
         lastError: failed && failed.lastError ? safeError(failed.lastError) : null,
     };
@@ -129,6 +143,7 @@ async function payoutRecord(failover) {
 function stateOf(setup, record) {
     if (setup.configured === null) return 'unknown';
     if (!setup.configured) return 'not_set_up';
+    if (record?.failing) return 'failing';
     if (!record || (!record.lastSuccessAt && !record.lastFailureAt)) return 'unused';
     return record.lastFailureAt && record.lastFailureAt >= (record.lastSuccessAt || '') ? 'failing' : 'working';
 }
@@ -138,14 +153,19 @@ async function listProviders({ failover = null, smsService = null, record = acti
     const items = await Promise.all(LIST.map(async ({ key, label, setup, tracked }) => {
         const found = setup({ smsService });
         const seen = !tracked ? null : key === 'payouts' ? await payoutRecord(failover).catch(() => null) : record.read(key);
-        const state = stateOf(found, seen);
+        const unavailable = key === 'payouts' && found.configured && !seen;
+        const state = unavailable ? 'unknown' : stateOf(found, seen);
         return {
             key, label, state,
             configured: found.configured, mode: found.mode || null, service: found.service || null,
             lastSuccessAt: seen ? seen.lastSuccessAt : null,
             lastFailureAt: seen ? seen.lastFailureAt : null,
             lastError: seen ? seen.lastError : null,
-            reason: found.reason || (state === 'working' && key === 'storage' ? storeSays() : null) || (state === 'unused' ? (tracked ? UNUSED : UNTRACKED) : null),
+            reason: found.reason ||
+                (unavailable ? 'Payout health could not be checked.' : null) ||
+                (seen?.failing ? 'At least one payout service needs attention.' : null) ||
+                (state === 'working' && key === 'storage' ? storeSays() : null) ||
+                (state === 'unused' ? (tracked ? UNUSED : UNTRACKED) : null),
         };
     }));
     return { since: record.since, items };
