@@ -537,7 +537,7 @@ exports.sendPhoneOtp = async (req, res) => {
         }
 
         if (typeof smsService.allowCodeText === 'function') await smsService.allowCodeText({ userId, phoneNumber, ipAddress: req.ip });
-        const result = await smsService.sendOTP(phoneNumber, 6, 5);
+        const result = await smsService.sendOTP(phoneNumber, 6, 5, { userId });
 
         // A 200 here must mean the provider ACCEPTED the message. The old
         // handler returned success unconditionally, so a mock or a refused
@@ -641,7 +641,7 @@ exports.verifyPhoneOtp = async (req, res) => {
             });
         }
 
-        const verification = await smsService.verifyOTP(phoneNumber, code);
+        const verification = await smsService.verifyOTP(phoneNumber, code, { userId });
 
         if (!verification.success) {
             return res.status(400).json({

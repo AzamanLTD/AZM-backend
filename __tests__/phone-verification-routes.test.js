@@ -271,3 +271,84 @@ describe('texts cost money, so asking for them is limited', () => {
         expect((await off.send()).status).toBe(503);
     });
 });
+
+describe('one pending phone change per signed-in member', () => {
+    const next = '+233900123457';
+    const env = { NODE_ENV: 'test', SMS_PROVIDER: 'mock' };
+
+    test('correcting the number retires the old destination even when the digits repeat', async () => {
+        const { send, verify, users, smsService } = setup({ env });
+        smsService._generateOTP = () => '123456';
+        expect((await send()).status).toBe(200);
+        expect((await send(next)).status).toBe(200);
+        expect((await verify('123456')).status).toBe(400);
+        expect(users[0].phoneVerified).toBeUndefined();
+        expect((await verify('123456', next)).status).toBe(200);
+        expect(users[0].phoneNumber).toBe(next);
+        expect((await verify('123456', next)).status).toBe(400);
+    });
+
+    test('only the requesting account can spend a code, even on a shared phone', async () => {
+        const { send, verify, smsService } = setup({ env });
+        const code = (await send()).body.testOtp;
+        expect(code).toMatch(/^\d{6}$/);
+        for (let i = 0; i < 4; i++) {
+            expect(await smsService.verifyOTP(PHONE, code, { userId: 2 })).toMatchObject({ success: false, code: 'OTP_NOT_FOUND' });
+        }
+        expect(await smsService.verifyOTP(PHONE, code)).toMatchObject({ success: false });
+        expect((await verify(code)).status).toBe(200);
+    });
+
+    test.each(['postgres', 'redis'])('%s reads the same private account slot after correction', async (store) => {
+        const { smsService } = setup({ env });
+        const writes = [];
+        const checks = [];
+        if (store === 'postgres') {
+            smsService._codeStore = {
+                reserveSend: async () => [1, 'RESERVED', 0],
+                put: async (key, item) => writes.push([key, item.codeHash]),
+                check: async (key, hash) => { checks.push([key, hash]); return [0, 'NOTFOUND', 0]; },
+            };
+        } else {
+            smsService._redisClient = {
+                set: async (key, json) => writes.push([key, JSON.parse(json).codeHash]),
+                eval: async (_, count, key, hash) => {
+                    if (count === 2) return [1, 'RESERVED', 0];
+                    checks.push([key, hash]);
+                    return [0, 'NOTFOUND', 0];
+                },
+            };
+        }
+        smsService._generateOTP = () => '123456';
+        for (const [phone, userId] of [[PHONE, 1], [next, 1], [next, 2]]) {
+            await smsService.sendOTP(phone, 6, 5, { userId });
+            await smsService.verifyOTP(phone, '123456', { userId });
+        }
+        expect(writes).toHaveLength(3);
+        expect(checks).toEqual(writes);
+        expect(writes[0][0]).toBe(writes[1][0]);
+        expect(writes[0][1]).not.toBe(writes[1][1]);
+        expect(writes[1][0]).not.toBe(writes[2][0]);
+        expect(JSON.stringify(writes)).not.toContain(PHONE);
+        expect(smsService.otpStore.size).toBe(0);
+    });
+
+    test('a late refusal for the old number leaves the corrected request usable', async () => {
+        const { send, verify, smsService } = setup({ env });
+        let entered;
+        const started = new Promise(resolve => { entered = resolve; });
+        let refuse;
+        const failed = new Promise(resolve => { refuse = resolve; });
+        jest.spyOn(smsService, 'sendSMS').mockImplementationOnce(() => {
+            entered();
+            return failed;
+        });
+        const earlier = send().then(r => r);
+        await started;
+        const accepted = await send(next);
+        refuse({ success: false });
+        expect((await earlier).status).toBe(502);
+        expect(accepted.status).toBe(200);
+        expect((await verify(accepted.body.testOtp, next)).status).toBe(200);
+    });
+});

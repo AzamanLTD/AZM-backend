@@ -73,12 +73,18 @@ class SmsCodeStore {
     /** Keep a code. A newer code replaces the older one and starts its attempts again. */
     put(key, { codeHash, maxAttempts, ttlMs }) {
         const ttl = seconds(ttlMs);
-        return this._run('put', () => this.prisma.$executeRaw`
+        // Keep the database precision. A retry to the same number may
+        // generate identical digits after the resend gap.
+        return this._run('put', async () => {
+            const [written] = await this.prisma.$queryRaw`
             INSERT INTO "SmsCode" ("key", "codeHash", "attempts", "maxAttempts", "expiresAt")
             VALUES (${key}, ${codeHash}, 0, ${maxAttempts}::int, clock_timestamp() + make_interval(secs => ${ttl}::double precision))
             ON CONFLICT ("key") DO UPDATE SET
                 "codeHash" = EXCLUDED."codeHash", "attempts" = 0,
-                "maxAttempts" = EXCLUDED."maxAttempts", "expiresAt" = EXCLUDED."expiresAt"`);
+                "maxAttempts" = EXCLUDED."maxAttempts", "expiresAt" = EXCLUDED."expiresAt"
+            RETURNING EXTRACT(EPOCH FROM "expiresAt")::text AS expiry`;
+            return written.expiry;
+        });
     }
 
     /**
@@ -108,10 +114,11 @@ class SmsCodeStore {
     }
 
     /** Forget a code that was never sent. A newer code under the same key is left alone. */
-    async discard(key, codeHash) {
+    async discard(key, codeHash, expiry) {
         try {
             await this._run('discard', () => this.prisma.$executeRaw`
-                DELETE FROM "SmsCode" WHERE "key" = ${key} AND "codeHash" = ${codeHash}`);
+                DELETE FROM "SmsCode" WHERE "key" = ${key} AND "codeHash" = ${codeHash}
+                  AND EXTRACT(EPOCH FROM "expiresAt") = ${expiry}::numeric`);
         } catch (_) { /* logged above; it must not hide why the text was not sent */ }
     }
 
