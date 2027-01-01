@@ -40,6 +40,7 @@ const logger = require('../../src/config/logger');
 // Customer chats are private. The owner and full-access admins read them;
 // an employee needs this right (every active employee could read every chat).
 const carts = require('../cartOffers');
+const completedCartPurchases = require('../completedCartPurchases');
 const MESSAGES_RIGHT = 'customers.messages';
 
 const fail = (status, code, message) => {
@@ -571,13 +572,7 @@ class BusinessDirectMessageService {
     async cartQuestions(args) {
         const { scope, canOffer } = await this._cartAccess(args);
         const rows = await this.prisma.cartOffer.findMany({ where: scope, orderBy: { createdAt: 'desc' }, take: 30 });
-        const completedPurchases = canOffer && rows.length ? await this.prisma.businessOrder.count({
-            where: {
-                businessProfileId: scope.businessProfileId, customerId: scope.customerId,
-                currency: 'GHS', status: 'COMPLETED', completedAt: { not: null }, amountGhs: { gt: 0 },
-                OR: [{ paymentMode: 'DIRECT', shopStage: 'HANDED_OVER' }, { escrow: { status: 'SETTLED', currency: 'GHS' } }],
-            },
-        }) : null;
+        const completedPurchases = canOffer && rows.length ? await completedCartPurchases(this.prisma, scope) : null;
         return { canOffer, completedPurchases, carts: rows.map(carts.view) };
     }
 
