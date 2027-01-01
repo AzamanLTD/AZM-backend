@@ -11,6 +11,7 @@ const { getReadPrisma } = require('../src/config/readReplica');
 const NotificationService = require('../services/notificationService');
 const { parsePagination, buildPageEnvelope, probeTake, splitProbe } = require('../utils/pagination');
 const chatPreferenceService = require('../services/chatPreferenceService');
+const { inboxPreview } = require('../services/chat/inboxPreview');
 const userBlocks = require('../services/userBlockService');
 const privacy = require('../services/privacyChoices');
 const { takeAllowance } = require('../services/dailyAllowance');
@@ -718,6 +719,8 @@ exports.getFriends = async (req, res) => {
                     friendshipId: true,
                     content: true,
                     messageType: true,
+                    expiresAt: true,
+                    disappearAfterSeconds: true,
                     createdAt: true,
                     senderId: true
                 }
@@ -867,14 +870,9 @@ exports.getFriends = async (req, res) => {
                         isVerifiedVendor
                     },
                     latestMessage: latest ? {
-                        content: ['TEXT', 'SYSTEM'].includes(latest.messageType)
-                            ? latest.content
-                            : `[${latest.messageType.replace(/_/g, ' ')}]`,
+                        ...inboxPreview(latest, true),
                         createdAt: latest.createdAt,
                         isFromMe: latest.senderId === userId,
-                        // The app's inbox shows money and request messages
-                        // with their own signal; it needs the type.
-                        messageType: latest.messageType,
                     } : null,
                     unreadCount: unreadByFriendship.get(f.id) || 0,
                     // The name the caller gave this friend, seen by nobody else.

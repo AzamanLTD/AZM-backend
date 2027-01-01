@@ -54,8 +54,8 @@ function fakePrisma(encryptionRequired = false, encryptionConsent = null) {
     });
     return {
         created,
-        directMessage: { create, findFirst: async () => null },
-        groupMessage: { create, findFirst: async () => null },
+        directMessage: { create, findFirst: async () => null, findMany: async () => [{ id: 'm0', content: 'Lunch?' }] },
+        groupMessage: { create, findFirst: async () => null, findMany: async () => [{ id: 'm0', content: 'Lunch?' }] },
         friendship: {
             findUnique: async ({ select }) => ({
                 requesterId: ME, addresseeId: FRIEND, status: 'ACCEPTED', encryptionRequired, requester: {}, addressee: {},

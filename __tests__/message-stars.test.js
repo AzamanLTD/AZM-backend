@@ -55,6 +55,7 @@ function store() {
         if (key === 'conversation') return participants.some((p) => p.id === want.participants.some.id);
         if (want && typeof want === 'object') {
             if (want.in) return want.in.includes(row[key]);
+            if (want.gt instanceof Date) return row[key] > want.gt;
             if (want.contains) return row[key].includes(want.contains);
             throw new Error(`Unknown filter on ${key}`);
         }
@@ -123,6 +124,58 @@ const READS = [
     ['direct search', 'direct', async (db, u) => (await call(db, actions.searchMessages, u, { body: { query: 'hello', context: 'direct' } })).body.data],
     ['group search', 'group', async (db, u) => (await call(db, actions.searchMessages, u, { body: { query: 'hello', context: 'group' } })).body.data],
 ];
+
+describe('deadlines on search results and starred messages', () => {
+    const search = (db) => call(db, actions.searchMessages, AMA, { body: { query: 'hello' } });
+    const stars = (db) => call(db, actions.getStarredMessages, AMA);
+
+    test.each([['search', search], ['stars', stars]])('%s drops hits expiring while badges are read', async (_, read) => {
+        const db = store();
+        await toggle(db, AMA, 'direct');
+        await toggle(db, AMA, 'group');
+        const expiry = new Date(Date.now() + 60000);
+        for (const row of [db.t.DirectMessage[0], db.t.GroupMessage[0]]) {
+            row.expiresAt = expiry;
+            row.mediaUrl = 'https://example.org/private';
+        }
+        const live = await read(db);
+        expect(live.status).toBe(200);
+        const hits = live.body.data.filter((m) => m.expiresAt != null);
+        expect(hits.map((m) => m.id).sort()).toEqual(['d1', 'g1']);
+        expect(hits.every((m) => m.expiresAt === expiry)).toBe(true);
+        const clock = jest.spyOn(Date, 'now');
+        try {
+            db.prisma.user = { findMany: async () => {
+                clock.mockReturnValue(expiry.getTime());
+                return [];
+            } };
+            const due = await read(db);
+            expect(due.status).toBe(200);
+            expect(due.body.data.some((m) => m.id === 'd1' || m.id === 'g1')).toBe(false);
+            expect(JSON.stringify(due.body)).not.toContain('example.org/private');
+        } finally {
+            clock.mockRestore();
+        }
+    });
+
+    test('retained records ignore old timers in stars but stay out of ordinary search', async () => {
+        const db = store();
+        await toggle(db, AMA, 'direct');
+        await toggle(db, AMA, 'group');
+        const expiresAt = new Date(0);
+        Object.assign(db.t.DirectMessage[0], { messageType: 'TICKET_LINK', expiresAt });
+        Object.assign(db.t.GroupMessage[0], { type: 'FINANCE_MOMENT', expiresAt });
+        const saved = await stars(db);
+        expect(saved.status).toBe(200);
+        expect(saved.body.data.map((m) => m.id).sort()).toEqual(['d1', 'g1']);
+        for (const row of saved.body.data) expect(row.expiresAt).toBeNull();
+        const matches = await search(db);
+        expect(matches.body.data.map((m) => m.id).sort()).toEqual(['d2', 'g2']);
+        for (const row of matches.body.data) expect(row.expiresAt).toBeNull();
+        db.t.DirectMessage[0].deletedAt = new Date();
+        expect(await listed(db, AMA)).toEqual(['g1']);
+    });
+});
 
 describe.each(READS)('%s', (_name, context, read) => {
     test('shows each person their own stars only, and never the old shared flag', async () => {

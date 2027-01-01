@@ -81,6 +81,21 @@ describe.each(['messages', 'messages-v2'])('GET /%s', (path) => {
         expect(gone.deletedAt).toBeTruthy();
     });
 
+    test('timed group words have no copied preview and retained records keep theirs', async () => {
+        rows.push(
+            row('timed', { expiresAt: new Date(Date.now() + 60000) }),
+            row('due', { expiresAt: new Date(0), editedAt: now }),
+            row('receipt', { type: 'FINANCE_MOMENT', expiresAt: new Date(0) }),
+            row('answer1', { replyToId: 'timed', replyToText: 'private copy' }),
+            row('answer2', { replyToId: 'local-due', replyToText: 'private copy' }),
+            row('answer3', { replyToId: 'receipt', replyToText: 'receipt' }),
+        );
+        const { body, text } = await read();
+        expect(text).not.toContain('private copy');
+        const quote = (id) => body.messages.find((m) => m.id === id).replyToText;
+        expect([quote('answer1'), quote('answer2'), quote('answer3')]).toEqual([null, null, 'receipt']);
+    });
+
     test('a quote shows the current text, or none when the message is gone', async () => {
         const { body } = await read();
         const quote = (id) => body.messages.find((m) => m.id === id).replyToText;

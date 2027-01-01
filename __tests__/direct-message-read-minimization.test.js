@@ -148,6 +148,33 @@ describe('text quoted by a reply', () => {
         expect(byId.reply).toMatchObject({ content: 'text of reply', replyToId: 'm1', replyToText: null });
     });
 
+    test.each([
+        ['pending', { expiresAt: new Date(Date.now() + 60000) }],
+        ['already due', { expiresAt: new Date(0) }],
+        ['timer only', { disappearAfterSeconds: 60 }],
+    ])('never copies a timed original (%s) into a later page', async (_, timer) => {
+        add('m1', { ...timer, content: 'SECRET edit', editedAt: new Date() });
+        reply({ replyToId: 'local-m1' });
+        const { raw, byId } = await read(KOJO, '?limit=1');
+        expect(raw).not.toContain('SECRET');
+        expect(byId.reply).toMatchObject({ content: 'text of reply', replyToId: 'local-m1', replyToText: null });
+    });
+
+    test('a retained ticket ignores a legacy timer but never its deletion', async () => {
+        add('m1', { messageType: 'TICKET_LINK', content: 'Receipt', expiresAt: new Date(0) });
+        reply({ replyToText: 'Receipt' });
+        expect((await read()).byId.reply.replyToText).toBe('Receipt');
+        rows[0].deletedAt = new Date();
+        expect((await read()).byId.reply.replyToText).toBeNull();
+    });
+
+    test('ambiguous local IDs never restore a copy of timed text', async () => {
+        add('m1', { localId: 'collision', expiresAt: new Date(Date.now() + 60000) });
+        add('m2', { localId: 'collision', senderId: KOJO, receiverId: AMA });
+        reply({ replyToId: 'collision' });
+        expect((await read()).byId.reply.replyToText).toBeNull();
+    });
+
     test('is dropped when the quoted message is gone', async () => {
         reply();
         expect((await read()).byId.reply.replyToText).toBeNull();

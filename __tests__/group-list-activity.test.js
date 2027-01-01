@@ -53,6 +53,17 @@ describe('the group list', () => {
         return { prisma, asked };
     };
 
+    test('a timed photo never puts its caption in a lasting group preview', async () => {
+        const { prisma } = world({
+            groupMessage: {
+                findFirst: async () => message({ type: 'IMAGE', expiresAt: new Date(Date.now() + 60000) }),
+                groupBy: async () => [],
+            },
+        });
+        const [group] = await withGroupActivity(prisma, ME, LIST);
+        expect(group.latestMessage).toMatchObject({ messageType: 'DISAPPEARING', content: 'Disappearing message' });
+    });
+
     test('carries the last message and the unread count of each group', async () => {
         const { prisma } = world();
         const [read, fresh, quiet] = await withGroupActivity(prisma, ME, LIST);

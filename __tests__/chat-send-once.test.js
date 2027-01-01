@@ -50,6 +50,7 @@ function table(name, world) {
     const rows = world.rows[name] = [];
     const withSender = (row, include) => ({ ...row, ...(include?.sender ? { sender: { id: row.senderId, username: 'ama', profilePictureUrl: null } } : {}) });
     return {
+        findMany: async () => [{ id: 'q1', content: 'Lunch?' }, { id: 'timed', content: 'Private', disappearAfterSeconds: 60 }],
         findFirst: jest.fn(async ({ where, include }) => {
             known(Object.keys(where));
             const row = rows.find((r) => Object.entries(where).every(([k, v]) => r[k] === v));
@@ -271,6 +272,21 @@ test('readLocalId keeps the id as sent, up to the limit', () => {
 });
 
 describe('what the sender hears on a socket', () => {
+    test.each([
+        ['send_friend_message_v2', 'directMessage'],
+        ['send_group_message', 'groupMessage'],
+    ])('%s discards a timed quote on write and on repeat', async (name, tableName) => {
+        const w = world();
+        const [[, , send]] = only(name);
+        const reply = { replyToId: 'timed', replyToText: 'Private', replyToSenderName: 'Kojo' };
+        await send(w, LOCAL, reply);
+        expect(w.rows[tableName][0]).toMatchObject({ replyToId: 'timed', replyToText: null });
+        // Reproduce a row saved by the previous writer.
+        w.rows[tableName][0].replyToText = 'Private';
+        const again = await send(w, LOCAL, reply);
+        expect(again.answer[1].payload).toMatchObject({ replyToId: 'timed', replyToText: null });
+        expect(w.rows[tableName]).toHaveLength(1);
+    });
     test.each([
         ['send_friend_message_v2', 'new_friend_message', 'directMessage'],
         ['send_group_message', 'new_group_message', 'groupMessage'],
