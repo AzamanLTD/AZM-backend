@@ -29,6 +29,21 @@ exports.undoShowLess = async (req, res) => {
     }
 };
 
+exports.resetShowLess = async (req, res) => {
+    // The confirmation belongs to the member who opened the sheet. A
+    // refreshed session must never apply it to another account.
+    if (req.body?.expectedMember !== String(req.user.id)) {
+        return res.status(409).json({ success: false, code: 'MEMBER_CHANGED' });
+    }
+    try {
+        const service = new RecommendationFeedbackService(req.prisma);
+        const removed = await service.resetShowLess(req.user.id);
+        return res.json({ success: true, state: 'NONE', removed });
+    } catch {
+        return res.status(500).json({ success: false, code: 'INTERNAL_ERROR' });
+    }
+};
+
 exports.checkSuppressed = async (req, res) => {
     try {
         const svc = new RecommendationFeedbackService(req.prisma);

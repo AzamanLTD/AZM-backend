@@ -112,6 +112,30 @@ describe('the customer order read', () => {
 // A line also says its size (options) and shows its picture since the shop asked
 // to see what it packs; prices and the colour still stay out of the staff list.
 describe('staff reads of the same order', () => {
+    const destination = {
+        deliveryAddress: { line1: 'Delivery lane', phone: '0244123456', landmark: 'Private gate' },
+        deliveryNotes: 'Use gate four', customerNotes: 'Call the side entrance',
+    };
+
+    test.each([
+        ['PAID', 'HANDED_OVER'], ['COMPLETED', null], ['CANCELLED', 'PACKED'],
+        ['REFUNDED', 'OUT_FOR_DELIVERY'], ['EXPIRED', null],
+    ])('closed delivery %s / %s leaves contact details on the customer receipt only', async (status, shopStage) => {
+        const prisma = prismaWith([orderRow({ ...destination, fulfilment: 'DELIVERY', status, shopStage })]);
+        const [summary] = await service.listStaffOrders(prisma, { businessProfileId: 'biz-1', view: 'done' });
+        const details = await service.staffOrder(prisma, { businessProfileId: 'biz-1', orderId: 'ord-1' });
+        for (const row of [summary, details]) {
+            expect(row).toMatchObject({ deliveryAddress: null, deliveryNotes: null, customerNotes: null, amount: '47.50' });
+            expect(JSON.stringify(row)).not.toMatch(/Delivery lane|0244123456|Private gate|Use gate four|Call the side entrance/);
+        }
+        expect(await service.customerOrder(prisma, { userId: 7, orderId: 'ord-1' })).toMatchObject(destination);
+    });
+
+    test('staff can still reach the destination of an active delivery', async () => {
+        const prisma = prismaWith([orderRow({ ...destination, fulfilment: 'DELIVERY', shopStage: 'OUT_FOR_DELIVERY' })]);
+        expect(await service.staffOrder(prisma, { businessProfileId: 'biz-1', orderId: 'ord-1' })).toMatchObject(destination);
+    });
+
     test('the staff list says what to pack, with no prices and no colour', async () => {
         const prisma = prismaWith([orderRow()]);
         const out = await service.listStaffOrders(prisma, { businessProfileId: 'biz-1' });

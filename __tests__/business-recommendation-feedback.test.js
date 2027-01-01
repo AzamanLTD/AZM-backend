@@ -336,6 +336,26 @@ describeOrSkip('Business recommendation feedback (Backend D)', () => {
         await asAlice(request(app).delete(`/api/recommendation-feedback/${b.id}`));
     });
 
+    test('reset requires the confirming member, affects only their choices and is idempotent', async () => {
+        const root = '/api/recommendation-feedback';
+        const reset = () => request(app).post(root + '/reset');
+        expect((await reset().send({})).status).toBe(401);
+        for (const asMember of [asAlice, asBob]) {
+            expect([200, 201]).toContain((await asMember(request(app).post(root).send({ businessProfileId: biz1.id }))).status);
+        }
+        const count = () => prisma.businessRecommendationFeedback.count({ where: { userId: aliceId } });
+        const before = await count();
+        expect(before).toBeGreaterThan(0);
+        await asAlice(reset().send({})).expect(409);
+        await asAlice(reset().send({ expectedMember: String(bobId) })).expect(409);
+        expect(await count()).toBe(before);
+        const clear = () => asAlice(reset().send({ expectedMember: String(aliceId) }));
+        expect((await clear()).body).toMatchObject({ success: true, removed: before, state: 'NONE' });
+        expect(await count()).toBe(0);
+        expect((await clear()).body.removed).toBe(0);
+        expect((await asBob(request(app).get(root + '/check/' + biz1.id))).body.applied).toBe(true);
+    });
+
     test('own-business feedback is allowed but never a ranking shortcut (documented behaviour)', async () => {
         // Feedback on your own business is stored (honest); it is not
         // treated as eligibility or safety state.

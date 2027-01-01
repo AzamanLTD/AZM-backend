@@ -213,6 +213,10 @@ function requireDispatch(order) {
 }
 
 function staffView(order) {
+    // A return or dispute does not reopen permission to contact the driver
+    // or customer at the original drop-off. Keep the order and receipt intact.
+    const delivery = fulfilmentOf(order) === 'DELIVERY';
+    const showDestination = delivery && workable(order);
     return {
         id: order.id,
         orderRef: order.orderRef,
@@ -244,9 +248,9 @@ function staffView(order) {
         canHandOver: workable(order) && !order.awaitingShop,
         // Five wrong codes: the customer must ask for a new code first.
         pickupLocked: Boolean(order.pickupLockedAt),
-        deliveryAddress: order.deliveryAddress || null,
-        deliveryNotes: order.deliveryNotes || null,
-        customerNotes: order.customerNotes || null,
+        deliveryAddress: showDestination ? order.deliveryAddress || null : null,
+        deliveryNotes: showDestination ? order.deliveryNotes || null : null,
+        customerNotes: delivery && !showDestination ? null : order.customerNotes || null,
         customer: order.customer ? { id: order.customer.id, displayName: order.customer.displayName || null } : null,
         items: (order.items || []).map(work.lineOf),
         ...moneyOf(order),
@@ -278,6 +282,10 @@ const STORE_SELECT = Object.freeze({ id: true, businessName: true, isTesting: tr
 
 function customerView(order) {
     const view = staffView(order);
+    // The customer can still review their own original delivery instructions.
+    view.deliveryAddress = order.deliveryAddress || null;
+    view.deliveryNotes = order.deliveryNotes || null;
+    view.customerNotes = order.customerNotes || null;
     delete view.courier;
     delete view.dispatchRequired;
     delete view.customer;
