@@ -3,7 +3,7 @@
 // What the chat list shows for a group: the last message, and how many messages
 // the member has not read.
 //
-//   GET /api/group-chats      each group carries latestMessage and unreadCount
+//   GET /api/group-chats      latestMessage, unreadCount and recentSenderIds
 //   event group_activity      { groupId, latestMessage } to every active member,
 //                             in or out of the chat
 //
@@ -76,7 +76,41 @@ async function unreadOf(prisma, userId, groups, now) {
     return new Map(rows.map((r) => [r.groupId, r._count._all]));
 }
 
-/** The caller's groups with latestMessage and unreadCount on each. */
+/**
+ * Use the same active member snapshots as the portraits in the list.
+ * The database returns one timestamp per author across the caller's groups,
+ * so one prolific author cannot crowd everyone else out of a message window.
+ * A lasting portrait must not record activity from a disappearing message.
+ */
+async function recentSendersOf(prisma, groups, now) {
+    const active = new Map(groups.map((g) => [
+        g.id, new Set((g.members || []).filter((m) => !m.removedAt).map((m) => m.userId)),
+    ]));
+    const rows = await prisma.groupMessage.groupBy({
+        by: ['groupId', 'senderId'],
+        where: {
+            ...visible(now),
+            groupId: { in: groups.map((g) => g.id) },
+            type: { notIn: ['SYSTEM', 'GROUP_EVENT', 'SUSU_EVENT'] },
+            senderId: { not: null },
+            expiresAt: null,
+            OR: [{ disappearAfterSeconds: null }, { disappearAfterSeconds: 0 }],
+        },
+        _max: { createdAt: true },
+    });
+    const byGroup = new Map();
+    for (const row of rows) {
+        if (!active.get(row.groupId)?.has(row.senderId)) continue;
+        const recent = byGroup.get(row.groupId) || [];
+        recent.push(row);
+        recent.sort((a, b) => b._max.createdAt - a._max.createdAt || b.senderId - a.senderId);
+        if (recent.length > 3) recent.pop();
+        byGroup.set(row.groupId, recent);
+    }
+    return byGroup;
+}
+
+/** The caller's groups with their inbox activity. */
 async function withGroupActivity(prisma, userId, groups) {
     if (groups.length === 0) return groups;
     const now = new Date();
@@ -84,9 +118,10 @@ async function withGroupActivity(prisma, userId, groups) {
         logger.warn({ err }, `[groupActivity] ${what} lookup failed; the list shows it as unknown`);
         return null;
     };
-    const [latest, unread] = await Promise.all([
+    const [latest, unread, recent] = await Promise.all([
         Promise.all(groups.map((g) => latestOf(prisma, g.id, now))).catch(unknown('last message')),
         unreadOf(prisma, userId, groups, now).catch(unknown('unread')),
+        recentSendersOf(prisma, groups, now).catch(unknown('recent senders')),
     ]);
     return groups.map((g, i) => {
         const message = latest?.[i];
@@ -97,6 +132,7 @@ async function withGroupActivity(prisma, userId, groups) {
                 latestMessage: message ? { ...summary(message), isFromMe: message.senderId === userId } : null,
             } : {}),
             unreadCount: unread ? unread.get(g.id) || 0 : null,
+            ...(recent ? { recentSenderIds: (recent.get(g.id) || []).map((row) => row.senderId) } : {}),
         };
     });
 }

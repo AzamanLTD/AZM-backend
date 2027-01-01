@@ -45,7 +45,11 @@ describe('the group list', () => {
                     asked.latest = args;
                     return { read: message({ id: 'mine', senderId: ME, sender: { username: 'me' } }), new: message() }[args.where.groupId] || null;
                 },
-                groupBy: async (args) => { asked.unread = args; return [{ groupId: 'new', _count: { _all: 4 } }]; },
+                groupBy: async (args) => {
+                    if (args._max) return [];
+                    asked.unread = args;
+                    return [{ groupId: 'new', _count: { _all: 4 } }];
+                },
             },
             groupReadCursor: { findMany: async () => [{ groupId: 'read', lastReadMsgAt: at(4) }] },
             ...handlers,
@@ -104,6 +108,50 @@ describe('the group list', () => {
         });
         expect(asked.unread.where.AND[0].OR).toEqual([{ expiresAt: null }, { expiresAt: { gt: expect.any(Date) } }]);
         expect(asked.latest.where).toMatchObject({ deletedAt: null, type: { not: 'SYSTEM' } });
+    });
+
+    test('one aggregate selects the last three distinct active senders per group, including me', async () => {
+        const row = (groupId, senderId, minute) => ({ groupId, senderId, _max: { createdAt: at(minute) } });
+        const aggregate = jest.fn(async () => [
+            row('new', KOFI, 4), row('new', 4, 1), row('new', ME, 2),
+            row('new', AMA, 3), row('new', 5, 6), row('read', ME, 5),
+            row('read', AMA, 4), row('other', KOFI, 8),
+        ]);
+        const { prisma } = world({
+            groupMessage: { groupBy: (args) => args._max ? aggregate(args) : [] },
+        });
+        const groups = [LIST[0], {
+            ...LIST[1], members: [
+                ...LIST[1].members, { userId: KOFI }, { userId: 4 }, { userId: 5, removedAt: at(7) },
+            ],
+        }, LIST[2]];
+        const result = await withGroupActivity(prisma, ME, groups);
+        expect(result.map((g) => g.recentSenderIds)).toEqual([[ME], [KOFI, AMA, ME], []]);
+        expect(aggregate).toHaveBeenCalledTimes(1);
+        expect(aggregate).toHaveBeenCalledWith({
+            by: ['groupId', 'senderId'],
+            where: expect.objectContaining({
+                groupId: { in: ['read', 'new', 'quiet'] }, senderId: { not: null },
+                deletedAt: null, type: { notIn: ['SYSTEM', 'GROUP_EVENT', 'SUSU_EVENT'] }, expiresAt: null,
+                OR: [{ disappearAfterSeconds: null }, { disappearAfterSeconds: 0 }],
+            }),
+            _max: { createdAt: true },
+        });
+    });
+
+    test('missing portrait data does not interrupt the last message or unread count', async () => {
+        const { prisma } = world({
+            groupMessage: {
+                findFirst: async () => message(),
+                groupBy: async (args) => {
+                    if (args._max) throw new Error('unavailable');
+                    return [{ groupId: 'new', _count: { _all: 2 } }];
+                },
+            },
+        });
+        const [, fresh] = await withGroupActivity(prisma, ME, LIST);
+        expect(fresh).not.toHaveProperty('recentSenderIds');
+        expect(fresh).toMatchObject({ unreadCount: 2, latestMessage: { senderId: AMA } });
     });
 
     test('a count that cannot be read is unknown, not zero, and the list still comes', async () => {
