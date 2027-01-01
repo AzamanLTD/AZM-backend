@@ -319,6 +319,23 @@ describe('the outside services', () => {
         expect(record.read('sms')).toMatchObject({ successes: 0, failures: 1, lastError: 'Sender not approved' });
     });
 
+    test('only the affected provider can clear a payout warning', async () => {
+        Object.assign(process.env, { MOOLRE_API_USER: 'u', MOOLRE_API_KEY: 'k', MOOLRE_PROVIDER: 'LIVE' });
+        const rows = { first: { healthy: true, lastFailureAt: '2026-12-01T00:00:00Z' },
+            other: { healthy: true, lastSuccessAt: '2026-12-02T00:00:00Z' } };
+        const failover = { getHealthStatus: async () => rows };
+        const status = async () => (await read({ failover })).payouts;
+        expect(await status()).toMatchObject({ state: 'failing', lastSuccessAt: null });
+        rows.first.lastSuccessAt = '2026-12-03T00:00:00Z';
+        expect((await status()).state).toBe('working');
+        rows.first = { healthy: true, lastSuccessAt: 'not recorded' };
+        expect((await status()).state).toBe('unknown');
+        rows.first = { healthy: false };
+        expect((await status()).state).toBe('failing');
+        failover.getHealthStatus = async () => { throw new Error('private details'); };
+        expect(await status()).toMatchObject({ state: 'unknown', reason: 'Payout health could not be checked.' });
+    });
+
     test('money out reads the payout service record', async () => {
         Object.assign(process.env, { MOOLRE_API_USER: 'u', MOOLRE_API_KEY: 'k', MOOLRE_PROVIDER: 'LIVE' });
         const failover = { getHealthStatus: async () => ({ moolre: { lastSuccessAt: '2026-12-20T00:00:00.000Z', lastFailureAt: '2026-12-21T00:00:00.000Z', lastError: 'timeout to 0244123456' } }) };
