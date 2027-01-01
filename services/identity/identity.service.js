@@ -29,6 +29,7 @@
 const logger = require('../../src/config/logger');
 const crypto = require('crypto');
 const { hashPhone } = require('./phoneHash');
+const { PENDING_IDENTITY, requiresIdentity } = require('../onboarding/registration');
 const { isBlockedBetween, hiddenUserIds } = require('../userBlockService');
 const { takeAllowance } = require('../dailyAllowance');
 const { teamBadgeOf, teamBadgesFor } = require('../teamBadgeService');
@@ -104,6 +105,7 @@ class IdentityService {
     const user = await this.prisma.user.findUnique({
       where: { azamanId: value },
       select: {
+        onboardingStep: true,
         id: true,
         azamanId: true,
         username: true,
@@ -112,7 +114,7 @@ class IdentityService {
         isDeleted: true,
       },
     });
-    if (!user || user.isDeleted) {
+    if (!user || user.isDeleted || requiresIdentity(user)) {
       throw new IdentityError('USER_NOT_FOUND', 'No user with that Azaman ID.', 404);
     }
     if (callerId != null && user.id === callerId) {
@@ -196,6 +198,7 @@ class IdentityService {
     const found = await this.prisma.user.findMany({
       where: {
         phoneHash: { in: hashes },
+        onboardingStep: { not: PENDING_IDENTITY },
         phoneVerified: true,
         discoverable: true,
         isDeleted: false,

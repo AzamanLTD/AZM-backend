@@ -17,6 +17,7 @@ const privacy = require('../services/privacyChoices');
 const { takeAllowance } = require('../services/dailyAllowance');
 const { isKnownTo } = require('../services/identity/knownPerson');
 const { keptFor } = require('../services/onboarding/pastUsernames');
+const { PENDING_IDENTITY, requiresIdentity } = require('../services/onboarding/registration');
 const { closeFriendRoom } = require('../src/sockets/groupRoom');
 const { teamBadgeOf, teamBadgesFor, addTeamBadges } = require('../services/teamBadgeService');
 const { personName } = require('../services/names/personName');
@@ -76,6 +77,7 @@ exports.searchUsers = async (req, res) => {
             const userById = await prisma.user.findUnique({
                 where: { azamanId: `AZM-${azamanId}` },
                 select: {
+                    onboardingStep: true,
                     id: true,
                     username: true,
                     displayName: true,
@@ -88,7 +90,7 @@ exports.searchUsers = async (req, res) => {
                 }
             });
 
-            if (userById && !userById.isDeleted && userById.id !== userId && !hidden.has(userById.id)) {
+            if (userById && !requiresIdentity(userById) && !userById.isDeleted && userById.id !== userId && !hidden.has(userById.id)) {
                 users = [userById];
             }
         }
@@ -99,6 +101,7 @@ exports.searchUsers = async (req, res) => {
         // contains and startsWith use LIKE, so handle underscores are literal.
         const usersByUsername = azamanId ? [] : await prisma.user.findMany({
             where: {
+                onboardingStep: { not: PENDING_IDENTITY },
                 AND: [
                     { id: { not: userId, ...(hidden.size > 0 ? { notIn: [...hidden] } : {}) } },
                     { isDeleted: false },
