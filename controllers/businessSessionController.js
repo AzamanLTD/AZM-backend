@@ -1,4 +1,6 @@
 const logger = require('../src/config/logger');
+// Initialise the shared sign-in limits before the first portal request.
+const { ssoLogin } = require('./ssoController');
 const { rotateRefreshToken, revokeRefreshToken } = require('../services/authTokenService');
 const { BUSINESS } = require('../services/signIn/door');
 
@@ -83,7 +85,7 @@ exports.login = bridge((req, res) => require('./authController').login(req, res)
 // it never creates an account.
 exports.sso = bridge((req, res) => {
   req.ssoExistingAccountsOnly = true;
-  return require('./ssoController').ssoLogin(req, res);
+  return ssoLogin(req, res);
 }, 'That sign-in could not be confirmed.');
 
 exports.bootstrap = async (req, res) => {

@@ -11,6 +11,14 @@
 
 jest.mock('../src/config/logger', () => ({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() }));
 
+// The sign-in controller queues a security notice after returning the session.
+// Keep that callback inside its test and capture delivery without a provider.
+const mockNotice = jest.fn(async () => {});
+jest.mock('../services/notificationService', () => class {
+    sendNotification(payload) { return mockNotice(payload); }
+});
+const drainNotices = () => new Promise(resolve => setImmediate(resolve));
+
 const bcrypt = require('bcryptjs');
 const express = require('express');
 const request = require('supertest');
@@ -25,7 +33,12 @@ const DENIED = { success: false, code: 'SSO_TOTP_DENIED', message: 'Use a fresh 
 
 let hash;
 beforeAll(async () => { hash = await bcrypt.hash(PASSWORD, 4); });
-afterEach(() => { delete process.env.ADMIN_SEED_EMAIL; delete process.env.ADMIN_SEED_PASSWORD; });
+afterEach(async () => {
+    await drainNotices();
+    mockNotice.mockClear();
+    delete process.env.ADMIN_SEED_EMAIL;
+    delete process.env.ADMIN_SEED_PASSWORD;
+});
 
 function world(over = {}) {
     const user = {
@@ -189,7 +202,12 @@ describe('the seeded admin', () => {
         const res = await login('/admin-session/login');
         expect([res.status, res.body]).toEqual([403, ASKED]);
         expectNoSession(res, prisma);
+        await drainNotices();
+        expect(mockNotice).not.toHaveBeenCalled();
         expect((await login('/admin-session/login', { totpToken: code() })).status).toBe(200);
+        await drainNotices();
+        expect(mockNotice).toHaveBeenCalledTimes(1);
+        expect(mockNotice).toHaveBeenCalledWith(expect.objectContaining({ category: 'SECURITY_ACCOUNT' }));
     });
 
     test('an account is not raised to admin before its code is accepted', async () => {
