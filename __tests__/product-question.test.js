@@ -181,6 +181,45 @@ describe('POST /product-question', () => {
     });
 });
 
+describe('merchant purchase history in cart discussions', () => {
+    const history = () => request(app()).get('/api/direct-messages/cart-questions')
+        .set('x-test-user', String(OWNER)).query({ businessId: 'bp-1', userId: CUSTOMER });
+
+    beforeEach(() => {
+        state.support = SUPPORT;
+        require('../middleware/requirePermission').resolveBusinessContext.mockResolvedValue({
+            businessProfileId: 'bp-1', isBusinessOwner: true,
+        });
+        prisma.cartOffer = { findMany: jest.fn(async () => [{
+            id: 'cart-1', messageId: 'm-1', subtotalGhs: '20.00', totalGhs: '20.00',
+            expiresAt: new Date(Date.now() + 10000), items: [],
+        }]) };
+        prisma.$queryRaw.mockResolvedValue([{ purchases: 2 }]);
+    });
+
+    test('the owner sees the scoped count without customer order details', async () => {
+        const res = await history();
+        expect(res.status).toBe(200);
+        expect(res.body).toMatchObject({ canOffer: true, completedPurchases: 2 });
+        expect(prisma.$queryRaw).toHaveBeenCalledWith(expect.any(Array), 'bp-1', CUSTOMER, 'POS-%');
+    });
+
+    test('a chat reader cannot fetch a purchase count without promotions access', async () => {
+        const roles = require('../middleware/requirePermission');
+        roles.resolveBusinessContext.mockResolvedValue({ businessProfileId: 'bp-1', isBusinessOwner: false });
+        roles.resolvePermissions.mockResolvedValue(['customers.messages']);
+        prisma.businessEmployee.findFirst = jest.fn(async () => ({ id: 'staff' }));
+        expect((await history()).body).toMatchObject({ canOffer: false, completedPurchases: null });
+        expect(prisma.$queryRaw).not.toHaveBeenCalled();
+    });
+
+    test('an empty discussion does not expose a customer history', async () => {
+        prisma.cartOffer.findMany.mockResolvedValue([]);
+        expect((await history()).body).toMatchObject({ completedPurchases: null });
+        expect(prisma.$queryRaw).not.toHaveBeenCalled();
+    });
+});
+
 describe('GET /my-thread', () => {
     const question = (id, changes = {}) => ({
         id, conversationId: SUPPORT.conversationId, content: 'Could we agree a price?',
