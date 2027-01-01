@@ -26,7 +26,9 @@ describe('GET /api/handles/check', () => {
     test('is public (no sign-in) and answers available or taken', async () => {
         const app = buildApp(makeFakePrisma({ users: [{ username: 'Ama_K' }] }));
         const ip = freshAddress();
-        const free = await request(app).get('/api/handles/check?handle=kofi').set('X-Forwarded-For', ip);
+        const short = await request(app).get('/api/handles/check?handle=kofi').set('X-Forwarded-For', ip);
+        expect(short.body).toMatchObject({ available: false, status: 'INVALID' });
+        const free = await request(app).get('/api/handles/check?handle=kofi9').set('X-Forwarded-For', ip);
         expect(free.statusCode).toBe(200);
         expect(free.body.available).toBe(true);
         const taken = await request(app).get('/api/handles/check?handle=ama_k').set('X-Forwarded-For', ip);

@@ -10,7 +10,7 @@
 // name is theirs only when the account is created (register claims the hold).
 // =============================================================================
 const crypto = require('crypto');
-const { validateHandle, refuseNewHandle, suggestionCandidates } = require('./handlePolicy');
+const { validateHandle, validateNewHandle, suggestionCandidates } = require('./handlePolicy');
 const { isAutomaticHandle } = require('../accountNames');
 const past = require('./pastUsernames');
 
@@ -45,12 +45,15 @@ async function activeHold(prisma, key, now) {
  * know, and `refusal` with the code and the words for it.
  * @returns {Promise<{status: 'AVAILABLE'|'TAKEN'|'INVALID', reason?: string, refusal?: object, handle: string}>}
  */
-async function checkHandle(prisma, raw, { holdId = null, exceptFor = null, now = new Date() } = {}) {
-    const v = validateHandle(raw);
-    const refusal = refuseNewHandle(raw);
-    if (!v.ok || refusal) return { status: 'INVALID', reason: v.reason || 'RESERVED', refusal, handle: v.handle };
+async function checkHandle(prisma, raw, { holdId = null, exceptFor = null, current = null, now = new Date() } = {}) {
+    const v = validateNewHandle(raw);
+    const invalid = { status: 'INVALID', reason: v.reason, refusal: v.refusal, handle: v.handle };
+    if (!v.ok && !v.legacyShape) return invalid;
     if (await accountHasHandle(prisma, v.handle, { exceptFor, now })) return { status: 'TAKEN', handle: v.handle };
-    const hold = await activeHold(prisma, v.key, now);
+    const key = v.handle.toLowerCase();
+    if (!v.ok && !(exceptFor != null && (current?.toLowerCase() === key ||
+        await past.keptFor(prisma, key, { now }) === exceptFor))) return invalid;
+    const hold = await activeHold(prisma, key, now);
     if (hold && hold.id !== holdId) return { status: 'TAKEN', handle: v.handle };
     return { status: 'AVAILABLE', handle: v.handle };
 }
@@ -83,10 +86,11 @@ async function holdHandle(prisma, raw, deviceId, { now = new Date() } = {}) {
     if (typeof deviceId !== 'string' || !DEVICE_ID_RE.test(deviceId)) {
         return { held: false, code: 'DEVICE_INVALID' };
     }
-    const v = validateHandle(raw);
-    const refusal = refuseNewHandle(raw);
-    if (!v.ok || refusal) return { held: false, code: 'HANDLE_INVALID', reason: v.reason || 'RESERVED', refusal };
+    const v = validateNewHandle(raw);
+    const invalid = { held: false, code: 'HANDLE_INVALID', reason: v.reason, refusal: v.refusal };
+    if (!v.ok && !v.legacyShape) return invalid;
     if (await accountHasHandle(prisma, v.handle, { now })) return { held: false, code: 'HANDLE_TAKEN' };
+    if (!v.ok) return invalid;
 
     const mine = await prisma.handleHold.findFirst({
         where: { deviceId },
@@ -139,9 +143,9 @@ async function releaseHold(prisma, raw) {
 
 const REASONS = Object.freeze({
     HANDLE_REQUIRED: 'Type a username.',
-    TOO_SHORT: 'Use at least 3 characters.',
-    TOO_LONG: 'Use 30 characters or fewer.',
-    BAD_CHARACTERS: 'Use letters, numbers and _ only.',
+    TOO_SHORT: 'Use at least 5 characters.',
+    TOO_LONG: 'Use 24 characters or fewer.',
+    BAD_CHARACTERS: 'Start with a letter and use only letters, numbers and _.',
 });
 
 /**
@@ -167,16 +171,15 @@ async function chooseHandle(prisma, userId, raw, { now = new Date() } = {}) {
     const { username, chosen, mayChangeFrom } = await handleOf(prisma, userId, { now });
     // The name they have, or the answer to a choice whose reply was lost.
     if (chosen && typeof raw === 'string' && raw.trim() === username) return { ok: true, handle: username };
+    const choice = validateNewHandle(raw);
+    if (chosen && choice.ok && choice.key === username) return { ok: true, handle: username };
     if (mayChangeFrom) {
         return {
             ok: false, status: 409, code: 'HANDLE_CHANGED_LATELY', mayChangeFrom,
             message: `You changed your username lately. You can change it again on ${dayInWords(mayChangeFrom)}.`,
         };
     }
-    // Nobody may take a name that reads as one nobody chose.
-    const check = isAutomaticHandle(String(raw ?? '').trim().toLowerCase())
-        ? { status: 'INVALID', reason: 'RESERVED', handle: raw }
-        : await checkHandle(prisma, raw, { exceptFor: userId, now });
+    const check = await checkHandle(prisma, raw, { exceptFor: userId, current: username, now });
     if (check.status === 'INVALID') {
         const refusal = check.refusal || { code: 'HANDLE_INVALID', message: REASONS[check.reason] || 'That username is not available. Choose a different one.' };
         return { ok: false, status: 400, ...refusal };
@@ -186,12 +189,13 @@ async function chooseHandle(prisma, userId, raw, { now = new Date() } = {}) {
         suggestions: await suggestFree(prisma, check.handle),
     });
     if (check.status === 'TAKEN') return taken();
+    const handle = choice.ok ? choice.key : check.handle;
     try {
         const done = chosen
-            ? await past.exchange(prisma, userId, username, check.handle, { now })
-            : (await prisma.user.updateMany({ where: { id: userId, username }, data: { username: check.handle } })).count === 1;
+            ? await past.exchange(prisma, userId, username, handle, { now })
+            : (await prisma.user.updateMany({ where: { id: userId, username }, data: { username: handle } })).count === 1;
         // Chosen on another phone in the same moment: say what it is now.
-        return done ? { ok: true, handle: check.handle } : chooseHandle(prisma, userId, raw, { now });
+        return done ? { ok: true, handle } : chooseHandle(prisma, userId, raw, { now });
     } catch (err) {
         if (err && err.code === 'P2002') return taken();
         throw err;

@@ -132,7 +132,9 @@ run('names that read as Azaman (real PostgreSQL)', () => {
             const res = await request(app).post('/api/auth/sso').send({ provider, idToken: 'token' });
             return [res.status, res.body.user?.displayName];
         };
-        expect(await sign('google', `${TAG}.kofi`, 'Azaman Support')).toEqual([201, 'Ngtest Kofi']);
+        expect(await sign('google', `${TAG}.kofi`, 'Azaman Support')).toEqual([201, null]);
+        // An unsafe name must not be replaced with the email prefix. A real later name can fill it.
+        expect(await sign('google', `${TAG}.kofi`, 'Kofi Mensah')).toEqual([200, 'Kofi Mensah']);
         expect(await sign('apple', `${TAG}.admin`, 'Kofi \u2714\ufe0f')).toEqual([201, null]);
         expect(await sign('google', `${TAG}.ama`, 'Ama Serwaa')).toEqual([201, 'Ama Serwaa']);
         // A later sign-in fills an empty display name, by the same rule.

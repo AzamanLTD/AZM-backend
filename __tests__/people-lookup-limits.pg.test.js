@@ -63,6 +63,16 @@ run('looking people up (real PostgreSQL)', () => {
         expect(await search(other.azamanId.slice(4))).toEqual([other.id]);
     });
 
+    it('search treats an underscore literally and never combines an ID with username results', async () => {
+        const digits = String(600000000 + Math.floor(Math.random() * 1e8));
+        const named = await person({ username: `${TAG}_Ama`, azamanId: `AZM-${digits}` });
+        await person({ username: `${TAG}xAma` });
+        await person({ username: `${TAG}-${digits}` });
+        expect(await search(`@${TAG}_ama`)).toEqual([named.id]);
+        expect(await search(digits)).toEqual([named.id]);
+        expect(await search(named.email)).toEqual([]);
+    });
+
     const FULL = { positiveReviews: 7, negativeReviews: 3, memberSince: expect.any(String) };
     const SHORT = { positiveReviews: 7, negativeReviews: null, loyaltyTier: null, memberSince: null };
 

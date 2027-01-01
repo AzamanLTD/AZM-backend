@@ -158,6 +158,68 @@ describe('the caller\'s standing with a match', () => {
 });
 
 describe('friend routes', () => {
+    function directory({ idMatch = null, blocks = [] } = {}) {
+        const searchHandles = jest.fn(async () => []);
+        const lookup = jest.fn(async () => idMatch);
+        const past = jest.fn(async () => null);
+        const db = schemaCheckedPrisma({
+            user: {
+                findUnique: lookup,
+                findMany: async (args) => args.where.AND ? searchHandles(args) : [],
+            },
+            userBlock: { findMany: async () => blocks },
+            pastUsername: { findUnique: past },
+            friendship: { findMany: async () => [] },
+        });
+        const app = express();
+        app.set('prisma', db);
+        app.get('/search', protect, friendController.searchUsers);
+        return { searchHandles, lookup, past, find: (q) => request(app).get('/search').query({ q }) };
+    }
+
+    test.each(['AZM-000000002', '000000002'])('exact ID %s cannot return username substrings', async (input) => {
+        const { lookup, searchHandles, past, find } = directory({ idMatch: member({ email: 'never@example.com' }) });
+        const res = await find(input).expect(200);
+        expect(res.body.users.map(u => u.id)).toEqual([2]);
+        expect(res.body.users[0]).not.toHaveProperty('email');
+        expect(lookup.mock.calls[0][0].where).toEqual({ azamanId: 'AZM-000000002' });
+        expect(searchHandles).not.toHaveBeenCalled();
+        expect(past).not.toHaveBeenCalled();
+    });
+
+    test.each([
+        [null, []], [member({ id: ME }), []], [member({ isDeleted: true }), []],
+        [member(), [{ blockerId: ME, blockedId: 2 }]], [member(), [{ blockerId: 2, blockedId: ME }]],
+    ])('missing and hidden ID results do not fall through to a handle search %#', async (idMatch, blocks) => {
+        const { find, searchHandles } = directory({ idMatch, blocks });
+        const res = await find('AZM-000000002').expect(200);
+        expect(res.body.users).toEqual([]);
+        expect(searchHandles).not.toHaveBeenCalled();
+    });
+
+    test('addresses, full names, malformed values and wildcard patterns never query the directory', async () => {
+        const { lookup, searchHandles, past, find } = directory();
+        for (const q of ['ama@example.com', 'Ama Mensah', '%%', '@@ama', 'a'.repeat(65)]) {
+            const res = await find(q).expect(200);
+            expect(res.body.users).toEqual([]);
+        }
+        await find(['ama', 'kojo']).expect(400);
+        expect(searchHandles).not.toHaveBeenCalled();
+        expect(lookup).not.toHaveBeenCalled();
+        expect(past).not.toHaveBeenCalled();
+    });
+
+    test.each([['@Ama_1', 'Ama\\_1'], ['@000000002', '000000002'], ['old-name', 'old-name'], ['Ama', 'Ama']])(
+        'handle lookup accepts %s and searches literal text', async (q, literal) => {
+            const { find, lookup, searchHandles } = directory();
+            await find(q).expect(200);
+            expect(lookup).not.toHaveBeenCalled();
+            expect(searchHandles.mock.calls[0][0].where.AND[2].OR).toEqual([
+                { username: { contains: literal, mode: 'insensitive' } },
+            ]);
+        },
+    );
+
     test.each([['BLOCKED', 403, []], ['ACCEPTED', 200, ['f-1']]])('removing a %s row answers %i', async (status, code, gone) => {
         const { app, deleted } = setup({ friendships: [row(status)] });
         const res = await request(app).delete('/api/friends/f-1');

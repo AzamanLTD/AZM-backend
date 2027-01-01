@@ -20,8 +20,8 @@ const { rememberPhone } = require('../services/signIn/trustedDevices');
 const { mayMakeAccount } = require('../middleware/rateLimitMiddleware');
 const { sendTotpUnavailable, TotpClaimStoreUnavailableError } = require('../src/services/totpStepClaimService');
 const { checkSignInCode } = require('../services/signIn/signInCode');
-const { automaticHandle, accountName } = require('../services/accountNames');
-const { refuseNewHandle } = require('../services/onboarding/handlePolicy');
+const { automaticHandle } = require('../services/accountNames');
+const { validateNewHandle } = require('../services/onboarding/handlePolicy');
 const handleService = require('../services/onboarding/handleService');
 const { referralForNewAccount } = require('../services/onboarding/referralService');
 
@@ -122,12 +122,17 @@ exports.register = async (req, res) => {
         }
 
         const normalizedEmail = email.trim().toLowerCase();
-        const trimmedUsername = username.trim();
+        const choice = automatic ? null : validateNewHandle(username);
+        const trimmedUsername = automatic ? username : choice.key;
 
         // Names the platform keeps for itself (admin, support, the verticals...)
         // and names that read as Azaman staff. The app shows the message.
-        const nameRefusal = automatic ? null : refuseNewHandle(trimmedUsername);
-        if (nameRefusal) {
+        if (choice && !choice.ok) {
+            const nameRefusal = choice.refusal || {
+                code: 'HANDLE_INVALID',
+                message: choice.reason === 'RESERVED' ? 'That username is not available.' :
+                    'Start with a letter and use 5 to 24 letters, numbers or underscores.',
+            };
             return res.status(400).json({
                 success: false,
                 ...nameRefusal,
@@ -197,7 +202,7 @@ exports.register = async (req, res) => {
             data: {
                 ...referralData,
                 username: trimmedUsername,
-                ...(automatic ? { displayName: accountName(null, normalizedEmail) } : {}),
+                ...(automatic ? { displayName: null } : {}),
                 email: normalizedEmail,
                 password: hashedPassword,
                 availableBalance: 0.0,

@@ -34,10 +34,10 @@ function prismaStub({ existingUser = null, influencers = ['KOFI10'] } = {}) {
     };
 }
 
-async function signIn(body, prisma) {
+async function signIn(body, prisma, name = 'New Person') {
     const saved = { ...process.env };
     process.env.SSO_EXPECTED_AUD = PROJECT;
-    mockVerify = jest.fn(async () => ({ uid: 'u-1', sub: 'u-1', email: 'new@example.com', name: 'New Person', aud: PROJECT, email_verified: true, firebase: { sign_in_provider: 'google.com' } }));
+    mockVerify = jest.fn(async () => ({ uid: 'u-1', sub: 'u-1', email: 'new@example.com', name, aud: PROJECT, email_verified: true, firebase: { sign_in_provider: 'google.com' } }));
     try {
         let controller;
         jest.isolateModules(() => { controller = require('../controllers/ssoController'); });
@@ -48,6 +48,14 @@ async function signIn(body, prisma) {
         process.env = saved;
     }
 }
+
+test.each(['', 'new@example.com', 'Azaman Support'])('no email fallback for an unusable provider name (%s)', async (name) => {
+    const prisma = prismaStub();
+    const res = await signIn({}, prisma, name);
+    expect(res.body.success).toBe(true);
+    expect(res.body.user.displayName).toBeNull();
+    expect(prisma.user.create.mock.calls[0][0].data).toMatchObject({ email: 'new@example.com', displayName: null });
+});
 
 test("a real influencer's code is applied to a new account, in the influencer's own spelling", async () => {
     const prisma = prismaStub();

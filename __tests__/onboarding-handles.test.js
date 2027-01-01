@@ -36,6 +36,53 @@ describe('handle rules', () => {
     });
 });
 
+describe('new choices and older identities', () => {
+    const automatic = 'member_0123456789ab';
+
+    test.each([
+        ['Kofi', 'TOO_SHORT'], ['_kofi', 'BAD_CHARACTERS'], ['9kofi', 'BAD_CHARACTERS'],
+        ['a'.repeat(25), 'TOO_LONG'], [automatic, 'RESERVED'], [automatic.toUpperCase(), 'RESERVED'],
+        ['developer', 'RESERVED'], ['de_vel_oper7', 'RESERVED'], ['d3v3l0per', 'RESERVED'],
+        ['dev_12', 'RESERVED'], ['ama_dev', 'RESERVED'], ['kofi_official', 'RESERVED'],
+    ])('a fresh %s is refused consistently', async (raw, reason) => {
+        const prisma = makeFakePrisma({ users: [{ id: 1, username: automatic }] });
+        expect(await handles.checkHandle(prisma, raw)).toMatchObject({ status: 'INVALID', reason });
+        expect(await handles.holdHandle(prisma, raw, DEVICE_A)).toMatchObject({ held: false, reason });
+        expect(await handles.chooseHandle(prisma, 1, raw)).toMatchObject({ ok: false, status: 400 });
+        expect(prisma._writes).toEqual([]);
+    });
+
+    test.each(['Kofi9', 'A' + 'a'.repeat(23), 'Devon_7'])('a new %s becomes a canonical username', async (raw) => {
+        const prisma = makeFakePrisma({ users: [{ id: 1, username: automatic }] });
+        const handle = raw.toLowerCase();
+        expect(await handles.chooseHandle(prisma, 1, raw)).toEqual({ ok: true, handle });
+        expect(prisma._db.users[0].username).toBe(handle);
+        prisma.pastUsername.findFirst = async () => ({ leftAt: T0 });
+        expect(await handles.chooseHandle(prisma, 1, raw, { now: minutes(1) })).toEqual({ ok: true, handle });
+        expect(await handles.chooseHandle(prisma, 1, 'other_name', { now: minutes(1) }))
+            .toMatchObject({ code: 'HANDLE_CHANGED_LATELY' });
+        expect(prisma._writes).toHaveLength(1);
+    });
+
+    test('an older short name cannot be issued again after its protection expires', async () => {
+        const prisma = makeFakePrisma({ pastNames: [{ nameKey: 'kojo', userId: 7, leftAt: T0 }] });
+        const after = days => ({ exceptFor: 7, now: minutes(days * 24 * 60) });
+        expect((await handles.checkHandle(prisma, 'kojo', after(31))).status).toBe('AVAILABLE');
+        expect((await handles.checkHandle(prisma, 'kojo', after(181))).status).toBe('INVALID');
+        expect((await handles.checkHandle(prisma, 'kojo', { now: minutes(1) })).status).toBe('TAKEN');
+    });
+
+    test('old invite syntax stays intact and suggestions meet the new limits', () => {
+        for (const old of ['Yaw', '1234', '_Kofi', 'a'.repeat(30)]) {
+            expect(policy.validateHandle(old).ok).toBe(true);
+            expect(policy.validateNewHandle(old).ok).toBe(false);
+            for (const suggestion of policy.suggestionCandidates(old)) {
+                expect(policy.validateNewHandle(suggestion).ok).toBe(true);
+            }
+        }
+    });
+});
+
 describe('GET /handles/check', () => {
     test('a free name is available and echoes the text that was checked', async () => {
         const prisma = makeFakePrisma();
@@ -88,41 +135,41 @@ describe('GET /handles/check', () => {
 describe('POST /handles/hold', () => {
     test('holds a free name for ten minutes and says when it ends', async () => {
         const prisma = makeFakePrisma();
-        const r = await handles.holdHandle(prisma, 'Kofi', DEVICE_A, { now: T0 });
+        const r = await handles.holdHandle(prisma, 'Kofi9', DEVICE_A, { now: T0 });
         expect(r.held).toBe(true);
         expect(r.expiresAt).toEqual(minutes(10));
         expect(r.holdId).toEqual(expect.any(String));
-        expect(prisma._db.holds[0]).toMatchObject({ handle: 'Kofi', handleKey: 'kofi', deviceId: DEVICE_A });
+        expect(prisma._db.holds[0]).toMatchObject({ handle: 'Kofi9', handleKey: 'kofi9', deviceId: DEVICE_A });
     });
 
     test('the route answers 201 with the hold, server-confirmed', async () => {
         const prisma = makeFakePrisma();
-        const res = await call(controller.holdHandle, { body: { handle: 'Kofi', deviceId: DEVICE_A }, prisma });
+        const res = await call(controller.holdHandle, { body: { handle: 'Kofi9', deviceId: DEVICE_A }, prisma });
         expect(res.statusCode).toBe(201);
-        expect(res.body).toMatchObject({ success: true, held: true, handle: 'Kofi', holdSeconds: 600 });
+        expect(res.body).toMatchObject({ success: true, held: true, handle: 'Kofi9', holdSeconds: 600 });
         expect(typeof res.body.holdId).toBe('string');
         expect(typeof res.body.expiresAt).toBe('string');
     });
 
     test('another device cannot hold a name that is held, in any letter case', async () => {
         const prisma = makeFakePrisma();
-        await handles.holdHandle(prisma, 'Kofi', DEVICE_A, { now: T0 });
-        const r = await handles.holdHandle(prisma, 'KOFI', DEVICE_B, { now: minutes(5) });
+        await handles.holdHandle(prisma, 'Kofi9', DEVICE_A, { now: T0 });
+        const r = await handles.holdHandle(prisma, 'KOFI9', DEVICE_B, { now: minutes(5) });
         expect(r).toMatchObject({ held: false, code: 'HANDLE_TAKEN' });
         // The route reads the live clock, so hold again from "now" for it.
         prisma._db.holds = [];
-        await handles.holdHandle(prisma, 'Kofi', DEVICE_A, { now: new Date() });
-        const res = await call(controller.holdHandle, { body: { handle: 'KOFI', deviceId: DEVICE_B }, prisma });
+        await handles.holdHandle(prisma, 'Kofi9', DEVICE_A, { now: new Date() });
+        const res = await call(controller.holdHandle, { body: { handle: 'KOFI9', deviceId: DEVICE_B }, prisma });
         expect(res.statusCode).toBe(409);
         expect(res.body).toMatchObject({ held: false, code: 'HANDLE_TAKEN' });
     });
 
     test('after ten minutes the name is free again for someone else', async () => {
         const prisma = makeFakePrisma();
-        await handles.holdHandle(prisma, 'kofi', DEVICE_A, { now: T0 });
-        expect((await handles.checkHandle(prisma, 'kofi', { now: minutes(9) })).status).toBe('TAKEN');
-        expect((await handles.checkHandle(prisma, 'kofi', { now: minutes(10) })).status).toBe('AVAILABLE');
-        const r = await handles.holdHandle(prisma, 'kofi', DEVICE_B, { now: minutes(11) });
+        await handles.holdHandle(prisma, 'kofi9', DEVICE_A, { now: T0 });
+        expect((await handles.checkHandle(prisma, 'kofi9', { now: minutes(9) })).status).toBe('TAKEN');
+        expect((await handles.checkHandle(prisma, 'kofi9', { now: minutes(10) })).status).toBe('AVAILABLE');
+        const r = await handles.holdHandle(prisma, 'kofi9', DEVICE_B, { now: minutes(11) });
         expect(r.held).toBe(true);
         expect(prisma._db.holds).toHaveLength(1);
         expect(prisma._db.holds[0].deviceId).toBe(DEVICE_B);
@@ -130,18 +177,18 @@ describe('POST /handles/hold', () => {
 
     test('asking again for the same name does not stretch the hold', async () => {
         const prisma = makeFakePrisma();
-        const first = await handles.holdHandle(prisma, 'kofi', DEVICE_A, { now: T0 });
-        const again = await handles.holdHandle(prisma, 'kofi', DEVICE_A, { now: minutes(8) });
+        const first = await handles.holdHandle(prisma, 'kofi9', DEVICE_A, { now: T0 });
+        const again = await handles.holdHandle(prisma, 'kofi9', DEVICE_A, { now: minutes(8) });
         expect(again.holdId).toBe(first.holdId);
         expect(again.expiresAt).toEqual(minutes(10));
     });
 
     test('one hold per device: choosing a new name lets go of the old one', async () => {
         const prisma = makeFakePrisma();
-        await handles.holdHandle(prisma, 'kofi', DEVICE_A, { now: T0 });
+        await handles.holdHandle(prisma, 'kofi9', DEVICE_A, { now: T0 });
         await handles.holdHandle(prisma, 'ama_k', DEVICE_A, { now: minutes(1) });
         expect(prisma._db.holds.map((h) => h.handleKey)).toEqual(['ama_k']);
-        expect((await handles.checkHandle(prisma, 'kofi', { now: minutes(2) })).status).toBe('AVAILABLE');
+        expect((await handles.checkHandle(prisma, 'kofi9', { now: minutes(2) })).status).toBe('AVAILABLE');
     });
 
     test('a name an account owns cannot be held', async () => {
@@ -156,8 +203,8 @@ describe('POST /handles/hold', () => {
         const realFind = prisma.handleHold.findFirst;
         let first = true;
         prisma.handleHold.findFirst = async (args) => { if (first && args.where.handleKey) { first = false; return null; } return realFind(args); };
-        await prisma.handleHold.create({ data: { id: 'x', handle: 'kofi', handleKey: 'kofi', deviceId: DEVICE_B, expiresAt: minutes(10) } });
-        const r = await handles.holdHandle(prisma, 'kofi', DEVICE_A, { now: T0 });
+        await prisma.handleHold.create({ data: { id: 'x', handle: 'kofi9', handleKey: 'kofi9', deviceId: DEVICE_B, expiresAt: minutes(10) } });
+        const r = await handles.holdHandle(prisma, 'kofi9', DEVICE_A, { now: T0 });
         expect(r).toMatchObject({ held: false, code: 'HANDLE_TAKEN' });
     });
 
@@ -166,7 +213,7 @@ describe('POST /handles/hold', () => {
         const bad = await call(controller.holdHandle, { body: { handle: 'a.b', deviceId: DEVICE_A }, prisma });
         expect(bad.statusCode).toBe(400);
         expect(bad.body).toMatchObject({ held: false, code: 'HANDLE_INVALID', reason: 'BAD_CHARACTERS' });
-        const noDevice = await call(controller.holdHandle, { body: { handle: 'kofi', deviceId: 'short' }, prisma });
+        const noDevice = await call(controller.holdHandle, { body: { handle: 'kofi9', deviceId: 'short' }, prisma });
         expect(noDevice.statusCode).toBe(400);
         expect(noDevice.body.code).toBe('DEVICE_INVALID');
         expect(prisma._db.holds).toHaveLength(0);
@@ -174,18 +221,18 @@ describe('POST /handles/hold', () => {
 
     test('a hold only blocks other people at registration: the holder passes with the holdId', async () => {
         const prisma = makeFakePrisma();
-        const r = await handles.holdHandle(prisma, 'kofi', DEVICE_A, { now: T0 });
-        expect(await handles.holdBlocksHandle(prisma, 'KOFI', r.holdId, { now: minutes(1) })).toBe(false);
-        expect(await handles.holdBlocksHandle(prisma, 'KOFI', 'other-id', { now: minutes(1) })).toBe(true);
-        expect(await handles.holdBlocksHandle(prisma, 'KOFI', null, { now: minutes(1) })).toBe(true);
-        expect(await handles.holdBlocksHandle(prisma, 'KOFI', null, { now: minutes(11) })).toBe(false);
+        const r = await handles.holdHandle(prisma, 'kofi9', DEVICE_A, { now: T0 });
+        expect(await handles.holdBlocksHandle(prisma, 'KOFI9', r.holdId, { now: minutes(1) })).toBe(false);
+        expect(await handles.holdBlocksHandle(prisma, 'KOFI9', 'other-id', { now: minutes(1) })).toBe(true);
+        expect(await handles.holdBlocksHandle(prisma, 'KOFI9', null, { now: minutes(1) })).toBe(true);
+        expect(await handles.holdBlocksHandle(prisma, 'KOFI9', null, { now: minutes(11) })).toBe(false);
     });
 });
 
 describe('written columns exist in schema.prisma', () => {
     test('HandleHold writes use real columns', async () => {
         const prisma = makeFakePrisma();
-        await handles.holdHandle(prisma, 'kofi', DEVICE_A, { now: T0 });
+        await handles.holdHandle(prisma, 'kofi9', DEVICE_A, { now: T0 });
         const fields = schemaFields('HandleHold');
         for (const k of writtenKeys(prisma, 'HandleHold')) expect(fields.has(k)).toBe(true);
     });
