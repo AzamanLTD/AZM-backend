@@ -21,6 +21,7 @@ const { friendModeFields, plainWritesPaused } = require('../services/chat/friend
 const userBlocks = require('../services/userBlockService');
 const { teamBadgesFor, addTeamBadges } = require('../services/teamBadgeService');
 const { StarsUnavailable, toggleStar, withOwnStars, listStarred } = require('../services/messageStarService');
+const transactionRecords = require('../services/chat/transactionRecords');
 const { expiryOf, groupExpiry } = require('../services/chat/disappearing');
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -87,7 +88,11 @@ async function authorizeTrade(prisma, messageId, userId) {
 // Each row names its sender in flat fields; the badge goes beside the name.
 async function withSenderBadges(prisma, rows) {
     const badges = await teamBadgesFor(prisma, rows.map((r) => r.senderId));
-    return rows.map((r) => ({ ...r, senderTeamBadge: badges.get(r.senderId) || null }));
+    // An attachment or its caption may expire while we read memberships,
+    // private stars or badges. Check once more after the last async read.
+    const now = Date.now();
+    return rows.filter((r) => r.expiresAt == null || new Date(r.expiresAt).getTime() > now)
+        .map((r) => ({ ...r, senderTeamBadge: badges.get(r.senderId) || null }));
 }
 
 // What people wrote. Money cards, tickets and lines the server writes have
@@ -96,7 +101,10 @@ const WRITTEN = ['TEXT', 'LINK', 'IMAGE', 'VIDEO', 'AUDIO', 'DOCUMENT'];
 
 // Not taken back, and not past its time: a disappearing message is gone when
 // its time is up, before the sweeper has come round to it.
-const stillThere = () => ({ deletedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] });
+const stillThere = (retained) => ({
+    deletedAt: null,
+    OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }, ...(retained ? [retained] : [])],
+});
 
 // ── SEARCH ───────────────────────────────────────────────────────────────
 
@@ -126,6 +134,7 @@ exports.searchMessages = async (req, res) => {
         const formatMsg = (msg, ctx, senderName, senderAvatar) => ({
             id: msg.id,
             context: ctx,
+            expiresAt: msg.expiresAt ?? null,
             // Never editedContent: it is the text the author replaced.
             content: msg.deletedAt ? null : msg.content,
             messageType: msg.messageType || msg.type,
@@ -328,7 +337,7 @@ exports.getStarredMessages = async (req, res) => {
             where: {
                 AND: [
                     { OR: [{ senderId: userId }, { receiverId: userId }] },
-                    stillThere(),
+                    stillThere({ messageType: { in: transactionRecords.direct } }),
                 ],
             },
             include: {
@@ -342,6 +351,7 @@ exports.getStarredMessages = async (req, res) => {
             results.push({
                 id: msg.id,
                 context: 'direct',
+                expiresAt: transactionRecords.isRecord(msg) ? null : msg.expiresAt ?? null,
                 content: msg.content,
                 messageType: msg.messageType,
                 createdAt: msg.createdAt,
@@ -365,7 +375,7 @@ exports.getStarredMessages = async (req, res) => {
                 where: {
                     AND: [
                         { groupId: { in: groupIds } },
-                        stillThere(),
+                        stillThere({ type: { in: transactionRecords.group } }),
                     ],
                 },
                 include: {
@@ -380,6 +390,7 @@ exports.getStarredMessages = async (req, res) => {
                 results.push({
                     id: msg.id,
                     context: 'group',
+                    expiresAt: transactionRecords.isRecord(msg) ? null : msg.expiresAt ?? null,
                     content: msg.content,
                     messageType: msg.type,
                     createdAt: msg.createdAt,
