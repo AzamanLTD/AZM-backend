@@ -240,7 +240,7 @@ exports.ssoLogin = async (req, res) => {
 
             const createData = {
                 username: automaticHandle(),
-                displayName: accountName(name, normalizedEmail),
+                displayName: accountName(name),
                 azamanId,
                 email: normalizedEmail,
                 password: '', // SSO users don't have a password
@@ -270,7 +270,7 @@ exports.ssoLogin = async (req, res) => {
             // Existing user — link provider if not already linked
             const updateData = { lastLoginAt: new Date() };
             if (!user.displayName && typeof name === 'string' && name.trim()) {
-                updateData.displayName = accountName(name, normalizedEmail, {
+                updateData.displayName = accountName(name, {
                     ours: await require('../services/names/nameGuard').isAzamanAccount(prisma, user.id),
                 });
             }

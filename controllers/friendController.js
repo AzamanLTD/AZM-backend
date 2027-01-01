@@ -51,17 +51,22 @@ exports.searchUsers = async (req, res) => {
         const { q } = req.query;
         const userId = req.user.id;
 
-        if (!q || q.trim().length < 2) {
+        const input = typeof q === 'string' ? q.trim() : '';
+        const query = input.replace(/^@/, '');
+        if (query.length < 2) {
             return res.status(400).json({
                 success: false,
                 message: 'Search query must be at least 2 characters.'
             });
         }
 
-        const query = q.trim();
-        // An Azaman ID, with or without its AZM-. The number an account has in
-        // the database is not something to search by.
-        const azamanId = /^(?:AZM-)?(\d{9})$/i.exec(query)?.[1];
+        // A leading @ explicitly searches legacy handles, including numeric
+        // ones. Never pass addresses, full names or LIKE patterns to Prisma.
+        // Older handles may include dots and hyphens.
+        if (!/^[a-zA-Z0-9_.-]{2,64}$/.test(query)) {
+            return res.status(200).json({ success: true, users: [], count: 0 });
+        }
+        const azamanId = /^(?:AZM-)?(\d{9})$/i.exec(input)?.[1];
 
         const hidden = await userBlocks.hiddenUserIds(primary(req), userId);
         let users = [];
@@ -88,16 +93,17 @@ exports.searchUsers = async (req, res) => {
         }
 
         // The whole of a name somebody left lately still finds them.
-        const before = await keptFor(prisma, query);
-        // Also search by username (case-insensitive contains)
-        const usersByUsername = await prisma.user.findMany({
+        const before = azamanId ? null : await keptFor(prisma, query);
+        // An ID match is exclusive, including when hidden or absent. Prisma
+        // contains and startsWith use LIKE, so handle underscores are literal.
+        const usersByUsername = azamanId ? [] : await prisma.user.findMany({
             where: {
                 AND: [
                     { id: { not: userId, ...(hidden.size > 0 ? { notIn: [...hidden] } : {}) } },
                     { isDeleted: false },
                     {
                         OR: [
-                            { username: { contains: query, mode: 'insensitive' } },
+                            { username: { contains: query.replace(/_/g, '\\_'), mode: 'insensitive' } },
                             ...(before ? [{ id: before }] : [])
                         ]
                     },
@@ -105,7 +111,7 @@ exports.searchUsers = async (req, res) => {
                     // would list strangers. A whole one still finds its owner.
                     {
                         OR: [
-                            { username: { not: { startsWith: 'member_' } } },
+                            { username: { not: { startsWith: 'member\\_' } } },
                             { username: query.toLowerCase() },
                             ...(before ? [{ id: before }] : [])
                         ]

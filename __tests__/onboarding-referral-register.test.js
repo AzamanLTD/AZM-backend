@@ -281,19 +281,22 @@ describe('written columns exist in schema.prisma', () => {
     });
 });
 
-test('automatic email registration generates a handle and an editable name', async () => {
+test.each(['ama.mensah+shop@example.com', 'abcdefgh@privaterelay.appleid.com', '0240000000@example.com'])('automatic registration generates a handle without deriving a public name from %s', async (email) => {
     const { registerSchema } = require('../services/validation/authSchemas');
-    const body = goodBody({ username: undefined, automaticHandle: true, email: 'ama.mensah+shop@example.com' });
+    const body = goodBody({ username: undefined, automaticHandle: true, email });
     expect(registerSchema.safeParse(body).success).toBe(true);
     expect(registerSchema.safeParse({ ...body, automaticHandle: false }).success).toBe(false);
     const res = await register(body, makeFakePrisma({ users: [] }));
     expect(res.statusCode).toBe(201);
     expect(res.body.user.username).toMatch(/^member_[a-f0-9]{12}$/);
-    expect(res.body.user.displayName).toBe('Ama Mensah');
+    expect(res.body.user.displayName).toBeNull();
 });
 
-test('relay and numeric addresses stay out of profile names', () => {
+test('addresses, missing names and staff impersonation stay out of profile names', () => {
     const { accountName } = require('../services/accountNames');
-    expect(accountName('', 'abcdefgh@privaterelay.appleid.com')).toBeNull();
-    expect(accountName('', '0240000000@example.com')).toBeNull();
+    expect(accountName('abcdefgh@privaterelay.appleid.com')).toBeNull();
+    expect(accountName('0240000000@example.com')).toBeNull();
+    expect(accountName('  ')).toBeNull();
+    expect(accountName('Azaman Support')).toBeNull();
+    expect(accountName('  Ama   Mensah ')).toBe('Ama Mensah');
 });

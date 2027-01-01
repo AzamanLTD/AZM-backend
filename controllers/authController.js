@@ -20,7 +20,7 @@ const { rememberPhone } = require('../services/signIn/trustedDevices');
 const { mayMakeAccount } = require('../middleware/rateLimitMiddleware');
 const { sendTotpUnavailable, TotpClaimStoreUnavailableError } = require('../src/services/totpStepClaimService');
 const { checkSignInCode } = require('../services/signIn/signInCode');
-const { automaticHandle, accountName } = require('../services/accountNames');
+const { automaticHandle } = require('../services/accountNames');
 const { refuseNewHandle } = require('../services/onboarding/handlePolicy');
 const handleService = require('../services/onboarding/handleService');
 const { referralForNewAccount } = require('../services/onboarding/referralService');
@@ -197,7 +197,7 @@ exports.register = async (req, res) => {
             data: {
                 ...referralData,
                 username: trimmedUsername,
-                ...(automatic ? { displayName: accountName(null, normalizedEmail) } : {}),
+                ...(automatic ? { displayName: null } : {}),
                 email: normalizedEmail,
                 password: hashedPassword,
                 availableBalance: 0.0,
