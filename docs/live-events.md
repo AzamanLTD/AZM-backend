@@ -63,11 +63,20 @@ and `businessOrder { id, orderRef, status, customer { id, username } }`.
 | `device_paired` | `{ pairing }` | the `user_<id>` of the portal user who showed the code | a staff phone claimed the pairing code |
 | `device_ended` | `{ pairing }` | that portal user's `user_<id>`, and the phone user's `user_<id>` | the portal or the phone ended the pairing |
 | `work_access_changed` | `{ businessProfileId }` | the `user_<id>` of that member of staff | they were paused, resumed, removed, brought back, or their role or rights changed; read `GET /employees/me` and `/employees/my-workplaces` again. Their phones have already left the rooms they may no longer be in |
-| `device_scan` | `{ pairingId, label, kind: 'BARCODE'\|'QR', value, staffUserId, staffName, at }` | that portal user's `user_<id>` | the paired phone scanned something; the scan itself is not stored |
+| `device_scan` | `{ pairingId, businessProfileId, label, kind: 'BARCODE'\|'QR', value, staffUserId, staffName, at }` | that portal user's `user_<id>` | the paired phone scanned something; the scan itself is not stored |
 | `shop_order_new` (also `storefront:order:new`) | `{ orderId, orderRef, itemCount, fulfilment, currency, amount }` (cedi amount only; null for a USDC-kept order) | `biz_<bp>_orders` | a customer placed a store order: the staff buzz, sent once any promotion is applied (the amount is what the customer pays) |
 | `till_basket_changed`, `till_customer_changed`, `till_receipt_changed` | see `docs/till-on-the-phone.md` | the customer's, the cashier's or the keeper's `user_<id>` | a till rang something up for a customer who shows their code |
 | `shop_order_updated` | `{ orderId, orderRef, fulfilment, stage, stageAt, status, pickupLocked }` | `biz_<bp>_orders` and the customer's `user_<id>` | staff moved the order a step, handed it over, or five wrong pickup codes locked its handover |
 | `outside_payment_updated` | `{ kind, billId, businessId, state, version }` | the payer's and each reviewer's `user_<id>`, `biz_<bp>_orders` | a payment made outside Azaman moved: proof sent, a reminder, confirmed, or a problem. Read `GET /api/external-payments/bills/:kind/:id` again |
+
+For a phone scan sent with `requireReceipt: true`, the matching portal page should
+acknowledge `{ received: true, pairingId }` only after handling the event for its
+active business. The API accepts one matching receipt within two seconds, even
+if another tab is silent. A response with `receivedByPortal: true` only confirms
+receipt by the page. Check the till separately for the actual cart change.
+On `409 SCAN_UNCONFIRMED` check the portal before retrying. The scan may have
+arrived even if the acknowledgement was lost. Older callers still receive a
+best-effort relay response without the receipt field.
 
 Earlier events (`order_*`, `balance_update`, trade, chat, `biz_notification`,
 `transit_booking_update`, ...) are unchanged.

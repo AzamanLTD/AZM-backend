@@ -77,6 +77,7 @@ exports.scan = handle('scan', async (req, res, prisma) => {
         id: req.params.id,
         kind: req.body?.kind,
         value: req.body?.value,
+        requireReceipt: req.body?.requireReceipt === true,
         io: ioOf(req),
     });
     res.json({ success: true, ...out });
