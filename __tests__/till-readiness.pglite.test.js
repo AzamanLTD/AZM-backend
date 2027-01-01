@@ -8,7 +8,7 @@ test('the read-only till gate checks actual migration structure in the selected 
     const run = async () => {
         const { PGlite } = require('@electric-sql/pglite');
         const read = file => require('node:fs').readFileSync(file, 'utf8');
-        const db = new PGlite();
+        let db = new PGlite();
         const sql = read('infra/check-till-readiness.sql');
         const missing = async () => {
             await db.exec('BEGIN READ ONLY');
@@ -27,9 +27,32 @@ test('the read-only till gate checks actual migration structure in the selected 
                 CREATE TABLE "StockTransferAction" ("businessProfileId" text, "requestId" varchar(100),
                     PRIMARY KEY ("businessProfileId", "requestId"));
             `);
-            for (const migration of ['20270106140000_till_nearby', '20270106150000_shop_unit_receipts', '20270106160000_shop_transfer_units', '20270106170000_shop_sale_units']) {
-                await db.exec(read('prisma/migrations/' + migration + '/migration.sql'));
-            }
+            // The old app can still read and write its original columns. A
+            // backup taken before the batch must also exclude later writes.
+            await db.exec(`INSERT INTO "TillBasket" (id) VALUES ('before')`);
+            const baskets = async () => (await db.query('SELECT id FROM "TillBasket" ORDER BY id')).rows.map(row => row.id);
+            const backup = await db.dumpDataDir('none');
+            const migrate = async (inspect = false) => {
+                const remaining = [];
+                for (const migration of ['20270106140000_till_nearby', '20270106150000_shop_unit_receipts', '20270106160000_shop_transfer_units', '20270106170000_shop_sale_units']) {
+                    await db.exec(read('prisma/migrations/' + migration + '/migration.sql'));
+                    if (inspect) remaining.push((await missing()).length);
+                }
+                return remaining;
+            };
+            await db.exec('BEGIN');
+            await migrate();
+            await db.exec(`INSERT INTO "TillBasket" (id) VALUES ('aborted')`);
+            await db.exec('ROLLBACK');
+            const rollback = { missing: (await missing()).length, ids: await baskets() };
+            await migrate();
+            await db.exec(`INSERT INTO "TillBasket" (id) VALUES ('after')`);
+            const upgraded = { missing: await missing(), ids: await baskets() };
+            await db.close();
+            db = new PGlite({ loadDataDir: backup });
+            const restored = { missing: (await missing()).length, ids: await baskets() };
+            const stages = await migrate(true);
+            const recovered = await baskets();
             const complete = await missing();
             await db.exec('CREATE SCHEMA other; SET search_path TO other, public;');
             const wrong = await missing();
@@ -46,7 +69,7 @@ test('the read-only till gate checks actual migration structure in the selected 
                 ALTER TABLE "ShopTransferUnit" ALTER COLUMN "sequence" DROP DEFAULT;
                 ALTER TABLE "ShopTransferUnit" DROP CONSTRAINT "ShopTransferUnit_businessProfileId_requestId_fkey";
             `);
-            console.log(JSON.stringify({ empty: empty.length, wrong: wrong.length, complete, damaged: await missing() }));
+            console.log(JSON.stringify({ rollback, upgraded, restored, recovered, stages, empty: empty.length, wrong: wrong.length, complete, damaged: await missing() }));
         } finally {
             await db.close();
         }
@@ -54,6 +77,18 @@ test('the read-only till gate checks actual migration structure in the selected 
     const result = JSON.parse(execFileSync(process.execPath, ['-e', '(' + run.toString() + ')()'], {
         cwd: path.resolve(__dirname, '..'), encoding: 'utf8', timeout: 90000,
     }));
+    expect(result.rollback).toEqual({ missing: 45, ids: ['before'] });
+    expect(result.upgraded).toEqual({ missing: [], ids: ['after', 'before'] });
+    expect(result.restored).toEqual({ missing: 45, ids: ['before'] });
+    expect(result.recovered).toEqual(['before']);
+    expect(result.stages).toHaveLength(4);
+    let previous = 45;
+    for (const pending of result.stages.slice(0, 3)) {
+        expect(pending).toBeGreaterThan(0);
+        expect(pending).toBeLessThan(previous);
+        previous = pending;
+    }
+    expect(result.stages[3]).toBe(0);
     expect(result.empty).toBe(45);
     expect(result.wrong).toBe(45);
     expect(result.complete).toEqual([]);
