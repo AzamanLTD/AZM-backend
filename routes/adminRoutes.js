@@ -43,6 +43,10 @@ const {
 router.use(protect);
 router.use(adminOnly);
 
+const memberNotices = require('../controllers/memberNoticeController');
+router.post('/announcements/preview', requireEffectivePermission('platform.settings'), memberNotices.previewAnnouncement);
+router.post('/announcements', requireEffectivePermission('platform.settings'), requireAdminProof(), memberNotices.publishAnnouncement);
+
 // ─── THE CALLER'S OWN ADMIN RIGHTS ───────────────────────────────────────────
 // GET /api/admin/me/permissions — the caller's effective admin role and the
 // permissions it holds, resolved exactly as requireEffectivePermission does

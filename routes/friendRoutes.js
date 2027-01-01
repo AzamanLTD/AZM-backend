@@ -69,6 +69,7 @@ router.post('/chat/messages/:id/react', protect, directMessageController.reactTo
 // =============================================================================
 // CHAT PROFILE + VAULT (Phase UI-5) + TRUST METRICS (Phase UI-6)
 // =============================================================================
+router.post('/:friendshipId/phone-reminder', protectActive, require('../controllers/memberNoticeController').remindFriend);
 router.get('/:friendshipId/profile', protect, chatProfileController.getProfile);
 router.patch('/:friendshipId/nickname', protect, chatProfileController.setNickname);
 router.get('/:friendshipId/media', protect, chatProfileController.getMedia);
