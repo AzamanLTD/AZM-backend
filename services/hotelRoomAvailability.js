@@ -189,7 +189,15 @@ async function whyNotFree(db, { room, businessProfileId, start, end, dayStay = f
     return whyNotBookable(seen, { checkInDay: start, guests, blocked: blocked.has(room.id), booked: booked.has(room.id), now, dayGuests });
 }
 
+// Take the same hotel lock as the reservation capacity trigger and paid
+// stays. Under READ COMMITTED the next query sees the previous holder's
+// commit, even if both channels passed their earlier availability checks.
+async function lockStayCalendar(tx, businessProfileId) {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${businessProfileId}::text, 91731))`;
+}
+
 module.exports = {
+    lockStayCalendar,
     REASON_WORDS,
     reasonText,
     staysClash,

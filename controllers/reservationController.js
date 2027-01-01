@@ -15,7 +15,7 @@ const reservationLifecycle = require('../services/reservationLifecycleService');
 const notices = require('../services/reservationNotices');
 const offers = require('../services/reservationOffers');
 const view = require('../services/reservationView');
-const { findOverlappingStay } = require('../services/hotelRoomAvailability');
+const { findOverlappingStay, lockStayCalendar } = require('../services/hotelRoomAvailability');
 
 /** A check-in or check-out answer: a day stay says so, with its hours. */
 const withDayHours = (r) => (r && r.dayStay ? { ...r, ...view.stayKind(r) } : r);
@@ -135,9 +135,9 @@ exports.createReservation = async (req, res) => {
             });
         }
 
-        const reservation = await prisma.reservation.create({
+        const create = async (db) => db.reservation.create({
             data: {
-                reservationRef:    await genRef(prisma),
+                reservationRef:    await genRef(db),
                 clientRequestKey,
                 requestFingerprint: fingerprint,
                 businessProfileId: biz.id,
@@ -158,10 +158,29 @@ exports.createReservation = async (req, res) => {
                 // released (services/bookingExpiryService). Other reservation
                 // types keep the existing request expiry.
                 ...(biz.category === 'HOSPITALITY'
-                    ? { expiresAt: await require('../services/bookingExpiryService').stayAcceptDeadline(prisma, { businessProfileId: biz.id, dayStay, endDatetime: end }) }
+                    ? { expiresAt: await require('../services/bookingExpiryService').stayAcceptDeadline(db, { businessProfileId: biz.id, dayStay, endDatetime: end }) }
                     : {}),
             },
         });
+
+        const reservation = hotel ? await prisma.$transaction(async (tx) => {
+            await lockStayCalendar(tx, biz.id);
+            const taken = await findOverlappingStay(tx, { businessProfileId: biz.id, roomId: serviceItemId, start, end, dayStay });
+            if (taken) return null;
+            return create(tx);
+        }) : await create(prisma);
+
+        if (!reservation) {
+            // A simultaneous retry should get the original response without
+            // sending a second webhook or alert to the front desk.
+            const saved = await prisma.reservation.findUnique({ where: {
+                businessProfileId_customerId_clientRequestKey: { businessProfileId: biz.id, customerId, clientRequestKey },
+            } });
+            if (saved && saved.requestFingerprint === fingerprint) {
+                return res.status(200).json({ success: true, reservation: saved, replayed: true });
+            }
+            return res.status(409).json({ success: false, code: 'BOOKED', message: 'Another guest just booked this room. Please choose another room.' });
+        }
 
         // Fire-and-forget webhook for reservation creation
         emitWebhookEvent(biz.id, 'reservation.created', {

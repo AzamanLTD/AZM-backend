@@ -9,6 +9,10 @@
  *       name on the desk and the rack, and checks out.
  *   E3. What cannot be: no guest named, a bad phone, too many nights, too many
  *       people, a deposit over the price, another hotel's room.
+ *   E4. The desk and marketplace compete for the last room tonight.
+ *   E4. Online and desk guests racing for the last room cannot both book.
+ *   E5. Two requests for the same booking return the same reservation.
+ *   E6. A cancelled night can be blocked and reopened without reviving a stale request.
  *   F1. Nights paid straight to the hotel are not on the room bill.
  *   F2. A deposit the desk took comes off the nights, on the bill and in what
  *       the guest is asked to pay outside.
@@ -16,13 +20,19 @@
  *       Brought or settled with them on it, they are paid there and nowhere else.
  *   F4. While proof of that payment waits, the bill is not brought or settled.
  */
+// Keep the two concurrent requests independent of the suite's single w.as user.
+const mockActors = new Map();
+function mockSignIn(req, _res, next) {
+    req.user = mockActors.get(req.get('x-test-actor')) ?? global.__STAY_USER__;
+    next();
+}
 jest.mock('../middleware/authMiddleware', () => ({
-    protect: (req, _res, next) => { req.user = global.__STAY_USER__; next(); },
+    protect: mockSignIn,
     adminOnly: (_req, _res, next) => next(),
 }));
 jest.mock('../middleware/banGuardMiddleware', () => {
     const actual = jest.requireActual('../middleware/banGuardMiddleware');
-    return { ...actual, protectActive: (req, _res, next) => { req.user = global.__STAY_USER__; next(); }, checkBan: (_req, _res, next) => next() };
+    return { ...actual, protectActive: mockSignIn, checkBan: (_req, _res, next) => next() };
 });
 jest.mock('../services/webhookDispatcher', () => ({ dispatch: async () => {} }));
 
@@ -104,6 +114,93 @@ run('walk-ins and the room bill (real PostgreSQL)', () => {
         }
         expect(await w.db.hotelRoom.findUnique({ where: { id: room.id } })).toMatchObject({ status: 'AVAILABLE', currentReservationId: null });
         expect(await w.db.reservation.count({ where: { businessProfileId: h.profile.id } })).toBe(0);
+    });
+
+    test('E4: a walk-in and online guest cannot both take the last room tonight', async () => {
+        const h = await w.hotel();
+        const room = await h.room('104');
+        const desk = await h.staff('RECEPTIONIST');
+        const visitor = await w.person('visitor');
+        const online = await w.person('online');
+        w.as(null);
+        mockActors.set('desk', { id: desk.id, username: desk.username });
+        mockActors.set('online', { id: online.id, username: online.username });
+        try {
+            const [counter, web] = await Promise.all([
+                walkIn({ customerId: visitor.id, roomId: room.id, nights: 1 }).set('x-test-actor', 'desk'),
+                request(w.app).post(`/api/marketplace/business/${h.profile.bizId}/reservations`)
+                    .set('x-test-actor', 'online')
+                    .send({ roomId: room.id, checkInDate: day(0), checkOutDate: day(1) }),
+            ]);
+            expect([[200, 409], [409, 201]]).toContainEqual([counter.status, web.status]);
+            const deskWon = counter.status === 200;
+            const rows = await w.db.reservation.findMany({ where: { businessProfileId: h.profile.id } });
+            expect(rows).toHaveLength(1);
+            expect(rows[0]).toMatchObject({
+                id: deskWon ? counter.body.data.id : web.body.reservation.id,
+                customerId: deskWon ? visitor.id : online.id,
+                serviceItemId: room.id,
+                status: deskWon ? 'CHECKED_IN' : 'PENDING',
+                currency: 'GHS',
+            });
+            expect(rows[0].amountGhs.toFixed(2)).toBe('300.00');
+            expect(await w.db.hotelRoom.findUnique({ where: { id: room.id } })).toMatchObject({
+                currentReservationId: deskWon ? rows[0].id : null,
+                status: deskWon ? 'OCCUPIED' : 'AVAILABLE',
+            });
+        } finally {
+            mockActors.clear();
+        }
+    });
+
+    test('E5: concurrent retries return the same reservation and one billable stay', async () => {
+        const h = await w.hotel();
+        const room = await h.room('105');
+        const guest = await w.person('guest');
+        w.as(guest);
+        const book = () => request(w.app).post(`/api/marketplace/business/${h.profile.bizId}/reservations`)
+            .set('Idempotency-Key', 'one-request')
+            .send({ roomId: room.id, checkInDate: day(2), checkOutDate: day(3) });
+        const replies = await Promise.all([book(), book()]);
+        expect(replies.map(r => r.status).sort()).toEqual([200, 201]);
+        expect(replies.find(r => r.status === 200).body.replayed).toBe(true);
+        expect(replies[0].body.reservation.id).toBe(replies[1].body.reservation.id);
+        expect(await w.db.reservation.count({ where: { businessProfileId: h.profile.id } })).toBe(1);
+    });
+
+    test('E6: cancel, hold for repairs, reopen and retry across the checkout boundary', async () => {
+        const h = await w.hotel();
+        const room = await h.room('106');
+        const guest = await w.person('visitor');
+        const next = await w.person('next');
+        w.as(guest);
+        const reserve = (key, from = 2) => request(w.app)
+            .post(`/api/marketplace/business/${h.profile.bizId}/reservations`)
+            .set('Idempotency-Key', key)
+            .send({ roomId: room.id, checkInDate: day(from), checkOutDate: day(from + 1) });
+        const first = await reserve('original');
+        expect(first.status).toBe(201);
+        const originalId = first.body.reservation.id;
+        const cancel = await request(w.app).patch(`/api/reservations/${originalId}/cancel`).send({});
+        expect(cancel.status).toBe(200);
+        expect(cancel.body.reservation.status).toBe('CANCELLED_CUSTOMER');
+        const hold = await w.db.hotelRoomBlock.create({
+            data: { roomId: room.id, startDate: new Date(day(2)), endDate: new Date(day(3)), reason: 'Repair' },
+        });
+        w.as(next);
+        const blocked = await reserve('replacement');
+        expect(blocked.status).toBe(409);
+        expect(blocked.body.code).toBe('BLOCKED');
+        expect((await reserve('following-night', 3)).status).toBe(201);
+        await w.db.hotelRoomBlock.delete({ where: { id: hold.id } });
+        const replacement = await reserve('replacement');
+        expect(replacement.status).toBe(201);
+        expect(replacement.body.reservation.customerId).toBe(next.id);
+        w.as(guest);
+        const replay = await reserve('original');
+        expect(replay.status).toBe(200);
+        expect(replay.body.reservation).toMatchObject({ id: originalId, status: 'CANCELLED_CUSTOMER' });
+        expect(await w.db.reservation.count({ where: { serviceItemId: room.id, status: 'PENDING' } })).toBe(2);
     });
 
     /** A guest in the hotel for two nights at GH₵ 300. */

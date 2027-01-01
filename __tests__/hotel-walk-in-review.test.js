@@ -19,6 +19,7 @@ function hotel(change = {}) {
     };
     const tx = {
         ...db,
+        $executeRaw: jest.fn(),
         businessProfile: { findUnique: async () => ({ ...prices, ...change.hours }) },
         hotelRateOverride: { findMany: async () => change.rates || [] },
         hotelRoom: {
@@ -26,6 +27,7 @@ function hotel(change = {}) {
             updateMany: jest.fn(async () => ({ count: change.count ?? 1 })),
         },
         reservation: {
+            findMany: async () => [],
             findUnique: async () => null,
             findFirst: async () => null,
             create: jest.fn(async ({ data }) => ({ id: 'visit', ...data })),
