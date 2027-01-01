@@ -92,3 +92,11 @@ test('an authenticator is still asked for', async () => {
 test('it is counted as a sign-in attempt', () => {
     expect(AUTH_CREDENTIAL_ROUTES).toContainEqual(['post', '/business-session/sso']);
 });
+
+test.each(['business', 'admin'])('%s portal prepares sign-in limits before serving a request', (kind) => {
+    jest.isolateModules(() => {
+        const session = require('../controllers/' + kind + 'SessionController');
+        expect(typeof session.sso).toBe('function');
+        expect(require.cache[require.resolve('../middleware/rateLimitMiddleware')]).toBeDefined();
+    });
+});

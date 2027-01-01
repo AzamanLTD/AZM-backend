@@ -1,4 +1,6 @@
 const logger = require('../src/config/logger');
+// Initialise the shared sign-in limits before the first portal request.
+const { ssoLogin } = require('./ssoController');
 const { rotateRefreshToken, revokeRefreshToken, signAccessToken } = require('../services/authTokenService');
 const { ADMIN } = require('../services/signIn/door');
 const adminProof = require('../services/signIn/adminProof');
@@ -117,7 +119,7 @@ exports.login = bridge((req, res) => require('./authController').login(req, res)
 // account, and never links or changes one that is not an admin's.
 exports.sso = bridge((req, res) => {
   req.ssoAdminOnly = true;
-  return require('./ssoController').ssoLogin(req, res);
+  return ssoLogin(req, res);
 }, 'That sign-in could not be confirmed.');
 
 exports.bootstrap = async (req, res) => {
