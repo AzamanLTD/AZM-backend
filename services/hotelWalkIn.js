@@ -101,6 +101,10 @@ async function createWalkIn(prisma, businessProfileId, body, { actorId = null, n
     const said = [phone && !guest.guestName ? `Phone: ${phone}.` : null, notes || null].filter(Boolean).join(' ').slice(0, 500) || null;
 
     return prisma.$transaction(async (tx) => {
+        await roomAvailability.lockStayCalendar(tx, businessProfileId);
+        if (await roomAvailability.findOverlappingStay(tx, { businessProfileId, roomId: room.id, start, end, dayStay })) {
+            throw fail(409, 'BOOKED', 'Another guest just booked this room. Please refresh the room list.');
+        }
         const reservation = await tx.reservation.create({
             data: {
                 reservationRef: await newBillNumber((ref) => tx.reservation.findUnique({ where: { reservationRef: ref }, select: { id: true } })),
