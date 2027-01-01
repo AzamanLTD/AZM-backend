@@ -31,7 +31,7 @@ const PHONE = '+233244123456';
 
 const member = (over = {}) => ({
     id: 2, azamanId: 'AZM-000000002', username: 'ama', displayName: 'Ama', profilePictureUrl: null,
-    phoneHash: hashPhone(PHONE), phoneVerified: true, discoverable: true, isDeleted: false, ...over,
+    phoneHash: hashPhone(PHONE), phoneVerified: true, discoverable: true, isDeleted: false, onboardingStep: 0, ...over,
 });
 
 // Applies the where clause the service really sends, so dropping a condition
@@ -113,6 +113,7 @@ describe('who can be found', () => {
     test.each([
         ['not discoverable', { discoverable: false }],
         ['not verified', { phoneVerified: false }],
+        ['verified but still setting up', { onboardingStep: -1 }],
         ['deleted', { isDeleted: true }],
         ['the caller', { id: ME }],
     ])('%s is hidden from both routes', async (_name, over) => {
@@ -174,14 +175,35 @@ describe('friend routes', () => {
         const app = express();
         app.set('prisma', db);
         app.get('/search', protect, friendController.searchUsers);
-        return { searchHandles, lookup, past, find: (q) => request(app).get('/search').query({ q }) };
+        app.get('/lookup/:azamanId', protect, identityController.lookup);
+        return { searchHandles, lookup, past, find: (q) => request(app).get('/search').query({ q }),
+            byId: () => request(app).get('/lookup/AZM-000000002') };
     }
+
+    test('pending registration is indistinguishable from an unknown ID through either directory', async () => {
+        const pending = directory({ idMatch: member({ onboardingStep: -1 }) });
+        const missing = directory();
+        expect((await pending.byId().expect(404)).body).toEqual((await missing.byId().expect(404)).body);
+        expect((await pending.find('000000002').expect(200)).body).toEqual((await missing.find('000000002').expect(200)).body);
+        expect(pending.lookup).toHaveBeenCalledTimes(2);
+        for (const [query] of pending.lookup.mock.calls) expect(query.select.onboardingStep).toBe(true);
+        expect(pending.searchHandles).not.toHaveBeenCalled();
+    });
+
+    test('the registration filter applies to both current and previous usernames before limiting results', async () => {
+        const { find, past, searchHandles } = directory();
+        past.mockResolvedValueOnce({ userId: 2, leftAt: new Date() });
+        await find('oldname').expect(200);
+        expect(searchHandles.mock.calls[0][0].where.onboardingStep).toEqual({ not: -1 });
+        expect(searchHandles.mock.calls[0][0].where.AND[2].OR).toContainEqual({ id: 2 });
+    });
 
     test.each(['AZM-000000002', '000000002'])('exact ID %s cannot return username substrings', async (input) => {
         const { lookup, searchHandles, past, find } = directory({ idMatch: member({ email: 'never@example.com' }) });
         const res = await find(input).expect(200);
         expect(res.body.users.map(u => u.id)).toEqual([2]);
         expect(res.body.users[0]).not.toHaveProperty('email');
+        expect(res.body.users[0]).not.toHaveProperty('onboardingStep');
         expect(lookup.mock.calls[0][0].where).toEqual({ azamanId: 'AZM-000000002' });
         expect(searchHandles).not.toHaveBeenCalled();
         expect(past).not.toHaveBeenCalled();
