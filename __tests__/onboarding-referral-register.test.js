@@ -84,6 +84,20 @@ describe('email register: referral code', () => {
 });
 
 describe('email register: handles', () => {
+    test.each(['kofi', '8kofi', '_kofi', 'a'.repeat(25), 'developer', 'member_0123456789ab'])(
+        'manual registration cannot issue %s', async (username) => {
+            const prisma = makeFakePrisma();
+            const res = await register(goodBody({ username }), prisma);
+            expect(res.statusCode).toBe(400);
+            expect(prisma._writes).toEqual([]);
+        },
+    );
+
+    test('manual registration saves the lowercase username', async () => {
+        const res = await register(goodBody(), makeFakePrisma());
+        expect(res.statusCode).toBe(201);
+        expect(res.body.user.username).toBe('kofi_99');
+    });
     test('a name differing only in letter case is already taken', async () => {
         const prisma = makeFakePrisma({ users: [{ id: 9, username: 'kofi_99', email: 'other@x.test' }] });
         const res = await register(goodBody({ username: 'KOFI_99' }), prisma);
