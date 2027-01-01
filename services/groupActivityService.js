@@ -18,7 +18,8 @@
 'use strict';
 
 const logger = require('../src/config/logger');
-const { inboxPreview } = require('./chat/inboxPreview');
+const { inboxPreview, timedPreview } = require('./chat/inboxPreview');
+const { mentionPayload } = require('./chat/groupMentions');
 
 const visible = (now) => ({
     deletedAt: null,
@@ -29,6 +30,7 @@ const visible = (now) => ({
 const summary = (message, sender = message.sender) => ({
     id: message.id,
     ...inboxPreview(message),
+    ...(!timedPreview(message) ? mentionPayload(message) : {}),
     createdAt: message.createdAt,
     senderId: message.senderId ?? null,
     senderUsername: sender?.username ?? null,
@@ -42,7 +44,7 @@ async function latestOf(prisma, groupId, now) {
         orderBy: { createdAt: 'desc' },
         select: {
             id: true, type: true, content: true, createdAt: true, senderId: true,
-            expiresAt: true, disappearAfterSeconds: true,
+            expiresAt: true, disappearAfterSeconds: true, metadata: true,
             sender: { select: { username: true, displayName: true } },
         },
     });

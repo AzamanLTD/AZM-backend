@@ -172,6 +172,48 @@ const heard = async (w) => { await settle(); return { emitted: w.emitted.length,
 
 beforeEach(() => sendPushNotification.mockClear());
 
+test.each(only('send_group_message', 'POST /group-chats/:id/messages'))(
+    '%s keeps the dimensions and verified caption together',
+    async (_name, tableName, send) => {
+        const w = world();
+        w.prisma.groupMember.findMany = async ({ where }) => where.user
+            ? [{ userId: FRIEND, user: { username: 'kojo' } }] : [];
+        const url = '/uploads/chat/file';
+        const size = { width: 480, height: 640 };
+        await send(w, LOCAL, {
+            type: 'IMAGE', content: 'Hi @kojo!', mediaUrl: url, mediaWidth: size.width, mediaHeight: size.height,
+            media: { ...size, url, type: 'IMAGE' },
+        });
+        expect(w.rows[tableName][0].metadata).toEqual({
+            media: size, mentionsV1: [{ userId: FRIEND, handle: 'kojo' }],
+        });
+    },
+);
+
+test.each(only('send_group_message', 'POST /group-chats/:id/messages'))(
+    '%s binds a group handle once, including retries after it changes hands',
+    async (name, tableName, send) => {
+        const w = world();
+        const lookup = jest.fn(async () => [{ userId: FRIEND, user: { username: 'Kojo' } }]);
+        w.prisma.groupMember.findMany = (query) => query.where.user ? lookup(query) : [];
+        const body = { content: 'Hello @KoJo!', metadata: { mentionsV1: [{ userId: ME, handle: 'kojo' }] } };
+        const expected = { mentionsV1: [{ userId: FRIEND, handle: 'kojo' }] };
+        const first = await send(w, LOCAL, body);
+        expect(w.rows[tableName][0].metadata).toEqual(expected);
+        lookup.mockResolvedValue([{ userId: 999, user: { username: 'kojo' } }]);
+        const again = await send(w, LOCAL, body);
+        expect(lookup).toHaveBeenCalledTimes(1);
+        expect(again.id).toBe(first.id);
+        if (name === 'send_group_message') {
+            expect(first.answer[0].payload.metadata).toEqual(expected);
+            expect(again.answer.map((entry) => entry.payload.metadata)).toEqual([expected, expected]);
+        } else {
+            expect(first.answer.message.metadata).toEqual(expected);
+            expect(again.answer.message.metadata).toEqual(expected);
+        }
+    },
+);
+
 test('an online recipient alone does not confirm delivery of a direct message', async () => {
     const w = world();
     w.io.in = () => ({ allSockets: async () => new Set(['online']) });

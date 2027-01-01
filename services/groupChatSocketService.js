@@ -13,6 +13,7 @@ const { LOCAL_ID_REFUSAL, readLocalId, findSent, createOnce } = require('./chat/
 const { addTeamBadges } = require('./teamBadgeService');
 const { previewFor } = require('./messagePreview');
 const { groupExpiry } = require('./chat/disappearing');
+const { bindMentions, mentionPayload } = require('./chat/groupMentions');
 
 class GroupChatSocketService {
   constructor(io, prisma) {
@@ -92,6 +93,7 @@ class GroupChatSocketService {
           senderAvatar: stored.sender?.profilePictureUrl,
           senderTeamBadge: stored.sender?.teamBadge ?? null,
           type: stored.type, content: stored.content,
+          ...mentionPayload(stored),
           createdAt: stored.createdAt, status: 'sent',
           replyToId: stored.replyToId, replyToText: stored.replyToText,
           replyToSenderName: stored.replyToSenderName,
@@ -106,7 +108,8 @@ class GroupChatSocketService {
           expiresAt: stored.expiresAt,
         });
         const acknowledge = (stored) => socket.emit('message_ack', {
-          localId, id: stored.id, status: 'sent', createdAt: stored.createdAt
+          localId, id: stored.id, status: 'sent', createdAt: stored.createdAt,
+          ...mentionPayload(stored),
         });
         // A repeat is answered on the connection that sent it, nowhere else.
         const answerRepeat = async (stored) => {
@@ -126,6 +129,8 @@ class GroupChatSocketService {
         const expiry = await groupExpiry(this.prisma, groupId, disappearAfterSeconds);
 
         const mediaDims = readMediaDimensions(mediaWidth, mediaHeight);
+        const bindings = await bindMentions(this.prisma, groupId, content);
+        const metadata = withMediaDimensions(bindings.mentionsV1 ? bindings : null, mediaDims);
         const { message, repeated } = await createOnce(this.prisma.groupMessage, {
           ...once,
           data: {
@@ -141,7 +146,7 @@ class GroupChatSocketService {
             mediaDuration: mediaDuration || null,
             mediaWaveformPeaks: mediaWaveformPeaks || null,
             linkPreview: await previewFor(this.prisma, { type: checked.type, content, mediaUrl, linkPreview }),
-            ...(mediaDims ? { metadata: withMediaDimensions(null, mediaDims) } : {}),
+            ...(metadata ? { metadata } : {}),
             stickerAssetPath: stickerAssetPath || null,
             stickerIsAnimated: stickerIsAnimated === true ? true : null,
             ...expiry,

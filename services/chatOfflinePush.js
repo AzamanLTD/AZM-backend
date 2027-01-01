@@ -26,6 +26,7 @@ const { PUSH_FIELDS, pushTo } = require('./notificationChoices');
 const { personName } = require('./names/personName');
 const { activeApps, preview } = require('./chat/foregroundPreview');
 const { timedPreview } = require('./chat/inboxPreview');
+const { handles } = require('./chat/groupMentions');
 const notificationMessageId = require('./chat/notificationMessageId');
 
 const LINE_LENGTH = 100;
@@ -55,9 +56,7 @@ function lineOf(message) {
 
 /** Whether `text` names this person with @. */
 function names(text, username) {
-    if (!username || !String(text || '').includes('@')) return false;
-    const name = String(username).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    return new RegExp(`(^|[^A-Za-z0-9_])@${name}(?![A-Za-z0-9_]|\\.[A-Za-z0-9])`, 'i').test(text);
+    return Boolean(username && handles(text).has(username.toLowerCase()));
 }
 
 // `recipients` is [{ userId, user, named }], the user read with PUSH_FIELDS.
@@ -131,10 +130,16 @@ async function pushGroupMessage({ prisma, io, message }) {
         const group = await prisma.groupChat.findUnique({ where: { id: groupId }, select: { name: true } });
         const who = personName(message.sender, 'Someone');
         const line = lineOf(message);
+        const bindings = message.metadata?.mentionsV1;
+        const ids = Array.isArray(bindings) ? new Set(bindings.map((entry) => entry.userId)) : null;
+        const legacy = ids || message.metadata?.forwarded ? new Set() : handles(message.content);
         await tellRecipients({
             prisma, io, senderId, sender: message.sender,
             conversation: { groupId },
-            recipients: members.map((m) => ({ ...m, named: names(message.content, m.user?.username) })),
+            recipients: members.map((m) => ({
+                ...m,
+                named: ids ? ids.has(m.userId) : legacy.has(m.user?.username?.toLowerCase()),
+            })),
             noticeFor: ({ named }) => ({
                 title: group?.name || 'Group message',
                 body: named ? `${who} named you: ${line}` : `${who}: ${line}`,

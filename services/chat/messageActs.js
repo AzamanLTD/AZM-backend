@@ -1,4 +1,5 @@
 const transactionRecords = require('./transactionRecords');
+const { bindMentions } = require('./groupMentions');
 // services/chat/messageActs.js
 // =============================================================================
 // Reacting to, editing and deleting one chat message, from the live connection.
@@ -141,10 +142,16 @@ async function edit({ prisma, io }, userId, { messageId, newContent, context } =
     } else {
         return no('invalid');
     }
+    const bindings = context === 'group' ? await bindMentions(prisma, msg.groupId, content, msg) : {};
     const editedAt = new Date();
-    await model.update({ where: { id: messageId }, data: { content, editedAt, editedContent: msg.content } });
-    io.to(rooms).emit('message_edited', { messageId, newContent: content, editedAt, context });
-    return OK;
+    const data = { content, editedAt, editedContent: msg.content };
+    if (bindings.mentionsV1) data.metadata = { ...msg.metadata, ...bindings };
+    await model.update({ where: { id: messageId }, data });
+    io.to(rooms).emit('message_edited', {
+        messageId, newContent: content, editedAt, context,
+        ...(bindings.mentionsV1 ? { metadata: bindings } : {}),
+    });
+    return bindings.mentionsV1 ? { ok: true, metadata: bindings } : OK;
 }
 
 /** Deletes for everyone in the chat. The row stays, without its words. */

@@ -23,6 +23,7 @@ const { pushGroupMessage } = require('./chatOfflinePush');
 const { announceGroupActivity } = require('./groupActivityService');
 const { withOwnStars } = require('./messageStarService');
 const { visibleMessage, withCurrentQuotes } = require('./chat/messageView');
+const { bindMentions } = require('./chat/groupMentions');
 const { evictFromGroupRoom } = require('../src/sockets/groupRoom');
 const { CannotContactError, assertCanContact, hiddenUserIds } = require('./userBlockService');
 const { addTeamBadges } = require('./teamBadgeService');
@@ -429,7 +430,7 @@ class GroupChatService {
         const sent = await findSent(this.prisma.groupMessage, once);
         if (sent) {
             await addTeamBadges(this.prisma, [sent.sender]);
-            return sent;
+            return visibleMessage(sent);
         }
 
         const data = {
@@ -461,11 +462,13 @@ class GroupChatService {
             data.stickerIsAnimated = stickerIsAnimated === true ? true : null;
         }
 
+        const bindings = await bindMentions(this.prisma, groupId, content);
+        if (bindings.mentionsV1) data.metadata = { ...data.metadata, ...bindings };
         Object.assign(data, await groupExpiry(this.prisma, groupId));
 
         const { message: msg, repeated } = await createOnce(this.prisma.groupMessage, { ...once, data });
         await addTeamBadges(this.prisma, [msg.sender]);
-        if (repeated) return msg;
+        if (repeated) return visibleMessage(msg);
 
         // Update group updatedAt for ordering
         await this.prisma.groupChat.update({
