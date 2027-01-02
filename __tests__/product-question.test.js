@@ -139,6 +139,24 @@ describe('POST /product-question', () => {
         nothingWritten();
     });
 
+    test('a diner can ask about a visible dish in a current restaurant menu', async () => {
+        state.business.category = 'FOOD_BEVERAGE';
+        expect((await ask({ menu: true })).status).toBe(200);
+        expect(prisma.businessProduct.findFirst.mock.calls[0][0].where).toEqual({
+            id: 'p-1', businessProfileId: 'bp-1', isActive: true, isAvailable: true, AND: [shelfVisibleWhere()],
+            OR: [{ catalogSectionId: null }, { catalogSection: { businessProfileId: 'bp-1', isActive: true } }],
+        });
+    });
+
+    test('a menu claim cannot open a conversation for a different vertical or an unavailable dish', async () => {
+        state.business.category = 'HOSPITALITY';
+        expect((await ask({ menu: true })).status).toBe(404);
+        state.business.category = 'FOOD_BEVERAGE';
+        state.product = null;
+        expect((await ask({ menu: true })).status).toBe(404);
+        nothingWritten();
+    });
+
     test('a business that chose to open as a shop accepts questions', async () => {
         Object.assign(state.business, { category: 'FOOD_BEVERAGE', offeredCategories: ['RETAIL'], businessMeta: { experienceVertical: 'RETAIL' } });
         expect((await ask()).status).toBe(200);
@@ -307,6 +325,16 @@ describe('GET /my-thread', () => {
         expect(res.body.messages).toEqual([
             { id: 'm1', senderType: 'user', text: 'Could we agree a price?', createdAt: AT },
         ]);
+    });
+
+    test('the public storefront code follows the server profile, never the query or a suspended store', async () => {
+        state.business.bizId = 'BIZ-BAY';
+        const empty = await read({ businessId: 'bp-1', bizId: 'BIZ-WRONG' });
+        expect(empty.body).toEqual({ success: true, bizId: 'BIZ-BAY', messages: [] });
+        state.support = SUPPORT;
+        expect((await read()).body.bizId).toBe('BIZ-BAY');
+        state.business.isSuspended = true;
+        expect((await read()).body).toEqual({ success: true, messages: [] });
     });
 
     test('returns the caller\'s own support thread, with staff replies as the business', async () => {

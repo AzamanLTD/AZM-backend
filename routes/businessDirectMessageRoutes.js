@@ -135,7 +135,7 @@ router.post('/cart-offer', protect, protectActive, cartRoute('offerCart'));
 // The customer is always the caller; a userId in the body is not read.
 router.post('/product-question', protect, protectActive, refuseStickers, wrap(async (req, res) => {
     const { businessId, productId, text } = req.body || {};
-    const result = await getService(req).askAboutProduct({ user: req.user, businessId, productId, text });
+    const result = await getService(req).askAboutProduct({ user: req.user, businessId, productId, text, menu: req.body?.menu === true });
     res.json({ success: true, message: result.message });
 }));
 
@@ -153,7 +153,7 @@ router.post('/trip-question', protect, protectActive, refuseStickers, wrap(async
 // The signed-in customer's own support thread with a business.
 router.get('/my-thread', protect, protectActive, wrap(async (req, res) => {
     const result = await getService(req).myThread({ user: req.user, businessId: req.query.businessId });
-    res.json({ success: true, messages: result.messages });
+    res.json({ success: true, bizId: result.bizId, messages: result.messages });
 }));
 
 module.exports = router;

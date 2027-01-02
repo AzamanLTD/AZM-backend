@@ -484,7 +484,7 @@ class BusinessDirectMessageService {
     // public shelf. The caller is always the customer. This is the customer
     // counterpart of guestOpensThread: the product is the reason the caller
     // may open the support thread, and the business side of it is the owner.
-    async askAboutProduct({ user, businessId, productId, text }) {
+    async askAboutProduct({ user, businessId, productId, text, menu = false }) {
         const bizId = requireId(businessId, 'businessId');
         const itemId = requireId(productId, 'productId');
         const question = requireId(text, 'Message text').slice(0, 4000);
@@ -493,15 +493,24 @@ class BusinessDirectMessageService {
             where: { id: bizId },
             select: { ...PROFILE_SELECT, userId: true, isSuspended: true },
         });
-        // A shop is a business the app opens into the Shop experience.
-        if (!business || business.isSuspended || resolveExperience(business).vertical !== 'RETAIL') {
+        // The client may ask about a menu item, but only the server can
+        // decide whether this business actually operates a restaurant.
+        const vertical = business && resolveExperience(business).vertical;
+        const dish = menu === true && vertical === 'FOOD_BEVERAGE';
+        if (!business || business.isSuspended || (!dish && vertical !== 'RETAIL')) {
             throw fail(404, 'STORE_NOT_FOUND', 'Store not found.');
         }
         if (business.userId === user.id) {
             throw fail(403, 'OWN_STORE', 'You cannot send a question to your own store.');
         }
         const product = await this.prisma.businessProduct.findFirst({
-            where: onShelfWhere(bizId, { id: itemId }),
+            where: onShelfWhere(bizId, {
+                id: itemId,
+                ...(dish ? { OR: [
+                    { catalogSectionId: null },
+                    { catalogSection: { businessProfileId: bizId, isActive: true } },
+                ] } : {}),
+            }),
             select: { name: true },
         });
         if (!product) throw fail(404, 'PRODUCT_NOT_FOUND', 'This product is not in the shop.');
@@ -758,17 +767,19 @@ class BusinessDirectMessageService {
     // stays readable after a product is unlisted or the store is suspended.
     async myThread({ user, businessId }) {
         const bizId = requireId(businessId, 'businessId');
-        const business = await this.prisma.businessProfile.findUnique({ where: { id: bizId }, select: { userId: true } });
+        const business = await this.prisma.businessProfile.findUnique({ where: { id: bizId }, select: { userId: true, bizId: true, isSuspended: true } });
         if (!business) throw fail(404, 'STORE_NOT_FOUND', 'Store not found.');
         if (business.userId === user.id) throw fail(403, 'OWN_STORE', 'Read your store messages in the business inbox.');
 
+        // Public storefront links use the advertised code. Never route with the internal chat key.
+        const storefront = business.bizId && !business.isSuspended ? { bizId: business.bizId } : {};
         const conv = await this.prisma.businessConversation.findFirst({
             where: { businessProfileId: bizId, channel: 'CUSTOMER_SUPPORT', participantBId: user.id },
             orderBy: { createdAt: 'asc' },
         });
         if (!conv) {
             await this._refuseLegacyThread(this.prisma, bizId, user.id);
-            return { messages: [] };
+            return { ...storefront, messages: [] };
         }
         const messages = await this.prisma.message.findMany({
             where: { conversationId: conv.conversationId },
@@ -777,7 +788,7 @@ class BusinessDirectMessageService {
         const orders = await carts.customerOrderLinks(this.prisma, {
             businessProfileId: bizId, customerId: user.id, conversationId: conv.conversationId, messages,
         });
-        return { messages: messages.map(msg => {
+        return { ...storefront, messages: messages.map(msg => {
             const message = customerMessage(this._messageSummary(msg, user.id, false));
             const cartOrder = orders.get(msg.id);
             return cartOrder ? { ...message, cartOrder } : message;
