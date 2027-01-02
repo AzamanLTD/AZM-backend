@@ -26,6 +26,7 @@
 
 'use strict';
 
+const { isTillOrder } = require('../../src/lib/tillOrder');
 const { chatPreview } = require('../../utils/chatPreview');
 const { Prisma } = require('@prisma/client');
 const { resolveBusinessContext, resolvePermissions } = require('../../middleware/requirePermission');
@@ -721,7 +722,7 @@ class BusinessDirectMessageService {
         const id = requireId(businessId, 'businessId');
         const content = requireId(text, 'Message text');
         if (content.length > 4000) throw fail(400, 'TOO_LONG', 'Keep messages to 4000 characters.');
-        const conv = await this.prisma.businessConversation.findFirst({
+        let conv = await this.prisma.businessConversation.findFirst({
             where: {
                 participantBId: user.id, channel: 'CUSTOMER_SUPPORT', businessProfileId: id,
                 lastMessagePreview: { not: null },
@@ -729,8 +730,26 @@ class BusinessDirectMessageService {
             },
             orderBy: { createdAt: 'asc' },
         });
-        if (!conv) throw fail(404, 'NO_THREAD', 'No active support conversation.');
-        await assertRiderNotBlocked(this.prisma, { businessProfileId: id, riderId: user.id });
+        if (!conv) {
+            // Existing clients prefix the first order question with the public
+            // reference. It is a lookup hint only. Check the signed-in buyer,
+            // shop and fulfilment against the same order before opening chat.
+            const orderRef = /^Order ([A-Za-z0-9][A-Za-z0-9_-]{1,63}): \S/.exec(content)?.[1];
+            const order = orderRef && !isTillOrder({ orderRef }) && await this.prisma.businessOrder.findFirst({
+                where: {
+                    orderRef, customerId: user.id, businessProfileId: id, fulfilment: { not: null },
+                    businessProfile: { isSuspended: false, userId: { not: user.id } },
+                },
+                select: { businessProfile: { select: { userId: true } } },
+            });
+            if (!order) throw fail(404, 'NO_THREAD', 'No active support conversation.');
+            await assertRiderNotBlocked(this.prisma, { businessProfileId: id, riderId: user.id });
+            conv = await this._ensureSupportThread(id, user.id, {
+                openerId: order.businessProfile.userId, createdById: user.id, supportOnly: true,
+            });
+        } else {
+            await assertRiderNotBlocked(this.prisma, { businessProfileId: id, riderId: user.id });
+        }
         const { message } = await this._appendMessage({ conv, senderId: user.id, content, viewerIsStaff: false });
         return { message: customerMessage(message) };
     }

@@ -371,6 +371,43 @@ describe('Marketplace inbox', () => {
     });
     const reply = () => request(app()).post('/api/direct-messages/my-thread')
         .set('x-test-user', String(CUSTOMER)).send({ businessId: 'bp-1', userId: 9, text: 'Thanks' });
+    const orderQuestion = (text = 'Order AZM-001: When can I collect?') =>
+        request(app()).post('/api/direct-messages/my-thread').set('x-test-user', String(CUSTOMER))
+            .send({ businessId: 'bp-1', userId: 9, text });
+
+    test('a purchase opens its own support thread before acceptance without exposing private pickup details', async () => {
+        prisma.businessOrder = { findFirst: jest.fn(async () => ({ businessProfile: { userId: OWNER } })) };
+        const response = await orderQuestion();
+        expect(response.status).toBe(200);
+        expect(prisma.businessOrder.findFirst).toHaveBeenCalledWith({
+            where: {
+                orderRef: 'AZM-001', customerId: CUSTOMER, businessProfileId: 'bp-1', fulfilment: { not: null },
+                businessProfile: { isSuspended: false, userId: { not: CUSTOMER } },
+            },
+            select: { businessProfile: { select: { userId: true } } },
+        });
+        expect(prisma.businessConversation.create.mock.calls[0][0].data).toMatchObject({
+            participantAId: OWNER, participantBId: CUSTOMER, channel: 'CUSTOMER_SUPPORT', createdBy: CUSTOMER,
+        });
+        expect(response.body.message.text).toBe('Order AZM-001: When can I collect?');
+        expect(emit).toHaveBeenCalledWith('user_' + OWNER, 'biz_new_message', expect.any(Object));
+    });
+
+    test('a foreign purchase cannot start a conversation', async () => {
+        prisma.businessOrder = { findFirst: jest.fn(async () => null) };
+        expect((await orderQuestion()).status).toBe(404);
+        nothingWritten();
+    });
+
+    test.each(['Order POS-123: Hello', 'Order AZM-001: ', 'Order ???: Hello'])(
+        'an invalid or till reference is never looked up: %s', async text => {
+            prisma.businessOrder = { findFirst: jest.fn() };
+            expect((await orderQuestion(text)).status).toBe(404);
+            expect(prisma.businessOrder.findFirst).not.toHaveBeenCalled();
+            nothingWritten();
+        },
+    );
+
     test('reply cannot start a new conversation', async () => {
         state.support = null;
         expect((await reply()).status).toBe(404);
