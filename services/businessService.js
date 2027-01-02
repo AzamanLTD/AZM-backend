@@ -9,6 +9,7 @@
 // =============================================================================
 
 const crypto = require('crypto');
+const { stayVenue } = require('./validation/stayVenue');
 const { findOwnedBusiness } = require('./ownedBusiness');
 const categoryAvailability = require('./businessCategoryAvailability');
 const { attachCardFacts } = require('./businessCardFactsService');
@@ -31,7 +32,7 @@ const UPDATABLE_FIELDS = new Set([
     'selfServiceDineIn', 'acceptsReservations',
     // Ride livery (2026-12-21): the short name printed on a generic vehicle.
     // Stored inside businessMeta (no new column); see the handler below.
-    'rideLiveryName'
+    'rideLiveryName', 'stayVenue'
 ]);
 
 // Ride livery name — the short text an operator's vehicles carry when the app
@@ -509,6 +510,19 @@ const updateBusinessProfile = async (prisma, { businessProfileId = null, userId,
                 };
                 continue;
             }
+            if (key === 'stayVenue') {
+                if (profile.userId !== userId || profile.category !== 'HOSPITALITY') {
+                    throw new ProfileValidationError('Only the hotel owner can update venue settings.');
+                }
+                const parsed = stayVenue.safeParse(value);
+                if (!parsed.success) throw new ProfileValidationError('Invalid venue settings.');
+                const base = data.businessMeta ?? profile.businessMeta ?? {};
+                if (typeof base !== 'object' || Array.isArray(base)) {
+                    throw new ProfileValidationError('Existing business settings could not be read.');
+                }
+                data.businessMeta = { ...base, stayVenue: parsed.data };
+                continue;
+            }
             if (key === 'rideLiveryName') {
                 // The short name printed on a generic Ride vehicle. Stored at
                 // businessMeta.rideLivery.name (no new column). null or '' (or
@@ -556,6 +570,9 @@ const updateBusinessProfile = async (prisma, { businessProfileId = null, userId,
         // offerings-then-category behave identically). Omission preserves the
         // existing list; explicit null already resolved to [] above.
         const finalCategory = data.category ?? profile.category;
+        if (finalCategory !== 'HOSPITALITY' && data.businessMeta?.stayVenue && Object.hasOwn(updates, 'stayVenue')) {
+            throw new ProfileValidationError('A venue requires a hotel profile.');
+        }
         const finalOfferings = data.offeredCategories !== undefined
             ? data.offeredCategories
             : (profile.offeredCategories || []);

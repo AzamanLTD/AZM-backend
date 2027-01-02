@@ -253,7 +253,7 @@ async function businessDetail(req, res) {
                 // `featured` from the one read rule; the stored columns are
                 // not published (services/marketplace/featuredBusiness).
                 ...withPublicDineInSwitches(withPublicFeatured(shown)),
-                businessMeta: toPublicBusinessMeta(business.businessMeta),
+                businessMeta: toPublicBusinessMeta(business.businessMeta, business.category),
                 // The nights a hotel's weekend price is for (0 Sunday to 6
                 // Saturday); none when it has no weekend price.
                 weekendNights: isHotel ? chargedWeekendNightsOf(business) : undefined,
