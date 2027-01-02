@@ -90,6 +90,45 @@ const remove = (user, id) => as(user, 'delete', `/api/stories/${id}`);
 const reply = (user, id, body) => as(user, 'post', `/api/stories/${id}/reply`, { localId: 'once-1', ...body });
 const ids = (table) => db.tables[table].map((r) => r.id);
 
+describe('checking a reply without opening a chat', () => {
+    const context = (user, id = 10) => as(user, 'get', '/api/stories/' + id + '/reply-context');
+
+    test('an accepted friend needs neither a chat history nor a profile picture', async () => {
+        const res = await context(KOJO);
+        expect(res.status).toBe(200);
+        expect(res.headers['cache-control']).toContain('no-store');
+        expect(res.body).toEqual({ success: true, context: {
+            storyId: 10, senderId: KOJO, authorId: AMA, friendshipId: 'f-kojo', mode: 'ORDINARY',
+        } });
+        expect([db.tables.directMessage.length, emitted.length, sendPushNotification.mock.calls.length]).toEqual([0, 0, 0]);
+        db.tables.friendship[0].encryptionRequired = true;
+        expect((await reply(KOJO, 10, { text: 'hold' })).body.code).toBe('E2EE_REQUIRED');
+        expect(db.tables.directMessage).toHaveLength(0);
+    });
+
+    test.each([[ESI, 10, 'NOT_FRIENDS'], [KOJO, 11, 'BUSINESS_STORY'], [AMA, 10, 'OWN_STORY'], [KOJO, 90, 'STORY_GONE']])(
+        'rejects an ineligible viewer %i or story %i', async (user, id, code) => {
+            const res = await context(user, id);
+            expect(res.body.code).toBe(code);
+            expect(res.body).not.toHaveProperty('context');
+        },
+    );
+
+    test('a deleted author is not a reply destination even with an active friendship', async () => {
+        db.tables.user.find(u => u.id === AMA).isDeleted = true;
+        expect((await context(KOJO)).body.code).toBe('STORY_GONE');
+        expect((await reply(KOJO, 10, { text: 'Hi' })).body.code).toBe('STORY_GONE');
+        expect(db.tables.directMessage).toHaveLength(0);
+    });
+
+    test('never exposes the last message or permits an encrypted envelope to be answered in plain text', async () => {
+        db.tables.directMessage.push({ id: 'locked', friendshipId: 'f-kojo', metadata: { e2ee: { ct: 'hidden' } } });
+        const res = await context(KOJO);
+        expect(res.body.context.mode).toBe('PRIVATE');
+        expect(res.text).not.toContain('hidden');
+    });
+});
+
 describe('deleting a story', () => {
     test.each([AMA, OWNER])('scheduled events cannot be deleted like ordinary stories by member %i', async (member) => {
         db.tables.story.push(story(13, { businessProfileId: 'shop', eventStartsAt: LATER, eventEndsAt: new Date(+LATER + 60000) }));
@@ -246,6 +285,8 @@ describe('replying to a person\'s story', () => {
             friendshipId: 'f-kojo', requesterEnrollment: 'device-1', addresseeEnrollment: 'device-2',
             requesterApproved: true, addresseeApproved: required,
         } });
+        const mode = await as(KOJO, 'get', '/api/stories/10/reply-context');
+        expect(mode.body.context.mode).toBe('PRIVATE');
         for (const body of [{ text: 'Private' }, { reaction: REACTIONS[0] }]) {
             const res = await reply(KOJO, 10, body);
             expect([res.status, res.body.code]).toEqual([409, 'E2EE_REQUIRED']);
@@ -326,6 +367,9 @@ describe('replying to a person\'s story', () => {
     test.each([['they blocked the author', KOJO, AMA], ['the author blocked them', AMA, KOJO]])(
         'refused in the same neutral words when %s', async (_who, blockerId, blockedId) => {
             db.tables.userBlock.push({ id: 'b', blockerId, blockedId });
+            const check = await as(KOJO, 'get', '/api/stories/10/reply-context');
+            expect(check.status).toBe(403);
+            expect(check.body).not.toHaveProperty('context');
             const res = await reply(KOJO, 10, { text: 'Hi' });
             expect([res.status, res.body]).toEqual([403, { success: false, code: 'CANNOT_CONTACT', message: 'You cannot send this to them.' }]);
             expect(db.tables.directMessage).toHaveLength(0);
@@ -337,6 +381,9 @@ describe('replying to a person\'s story', () => {
     ])('an author who shows stories to %s (listed: %j) decides whether a friend may reply', async (stories, listed, may) => {
         db.tables.privacyChoice.push({ userId: AMA, stories });
         for (const friendId of listed) db.tables.storyCloseFriend.push({ id: friendId, userId: AMA, friendId });
+        const check = await as(KOJO, 'get', '/api/stories/10/reply-context');
+        expect(check.status).toBe(may ? 200 : 410);
+        expect(Boolean(check.body.context)).toBe(may);
         const res = await reply(KOJO, 10, { text: 'Hi' });
         expect([res.status, res.body.code]).toEqual(may ? [201, undefined] : [410, 'STORY_GONE']);
         expect(db.tables.directMessage).toHaveLength(may ? 1 : 0);

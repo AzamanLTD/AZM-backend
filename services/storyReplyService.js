@@ -47,7 +47,7 @@ function readReply({ text, reaction }) {
 }
 
 /** The story, when this person may answer it, and the chat the answer goes to. */
-async function openStory(prisma, id, senderId) {
+async function verifyStory(prisma, id, senderId) {
     const story = await prisma.story.findUnique({
         where: { id },
         select: { id: true, userId: true, businessProfileId: true, mediaUrl: true, expiresAt: true, hiddenAt: true, audience: true },
@@ -57,6 +57,13 @@ async function openStory(prisma, id, senderId) {
     }
     if (story.businessProfileId) throw new StoryError(409, 'BUSINESS_STORY', 'This story does not take replies.');
     if (story.userId === senderId) throw new StoryError(400, 'OWN_STORY', 'This is your own story.');
+
+    // A soft-deleted account may still have a live story and relationship.
+    // Preserve the exclusion formerly enforced by the client profile read.
+    const author = await prisma.user.findUnique({ where: { id: story.userId }, select: { isDeleted: true } });
+    if (!author || author.isDeleted !== false) {
+        throw new StoryError(410, 'STORY_GONE', 'This story is no longer available.');
+    }
 
     const friendship = await prisma.friendship.findFirst({
         where: {
@@ -75,6 +82,34 @@ async function openStory(prisma, id, senderId) {
     if (!(await maySeeStory(prisma, senderId, story))) {
         throw new StoryError(410, 'STORY_GONE', 'This story is no longer available.');
     }
+    return { story, friendship };
+}
+
+// A story reply should not depend on loading a profile, message history,
+// delivery receipts or avatars. Return only the authenticated pair and
+// whether this sender must continue in private chat. Never reveal who
+// approved encryption. Sending still repeats the full policy check.
+async function replyContext(prisma, { storyId, senderId }) {
+    const id = storyIdOf(storyId);
+    const { story, friendship } = await verifyStory(prisma, id, senderId);
+    let privateOnly = plainWritesPaused(friendship, senderId);
+    if (!privateOnly) {
+        // Keep the existing client's defensive check on the latest envelope.
+        const last = await prisma.directMessage.findFirst({
+            where: { friendshipId: friendship.id },
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            select: { metadata: true },
+        });
+        privateOnly = Object.prototype.hasOwnProperty.call(last?.metadata ?? {}, 'e2ee');
+    }
+    return {
+        storyId: id, senderId, authorId: story.userId, friendshipId: friendship.id,
+        mode: privateOnly ? 'PRIVATE' : 'ORDINARY',
+    };
+}
+
+async function openStory(prisma, id, senderId) {
+    const { story, friendship } = await verifyStory(prisma, id, senderId);
     if (plainWritesPaused(friendship, senderId)) throw new StoryError(409, 'E2EE_REQUIRED', 'Open your private conversation to reply.');
     return { story, friendshipId: friendship.id, expiry: expiryOf(friendship) };
 }
@@ -149,4 +184,4 @@ async function replyToStory(prisma, io, { storyId, senderId, text, reaction, loc
     return friendMessagePayload(shown);
 }
 
-module.exports = { MAX_REPLY_LENGTH, REACTIONS, replyToStory };
+module.exports = { MAX_REPLY_LENGTH, REACTIONS, replyContext, replyToStory };

@@ -215,6 +215,20 @@ exports.deleteStory = async (req, res) => {
 };
 
 // A reply or quick reaction to a person's story: a message in their chat.
+exports.replyContext = async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    try {
+        const { replyContext } = require('../services/storyReplyService');
+        const context = await replyContext(req.app.get('prisma'), {
+            storyId: req.params.id, senderId: req.user.id,
+        });
+        res.status(200).json({ success: true, context });
+    } catch (err) {
+        if (isCannotContact(err)) return refuse(res);
+        answerError(res, err, 'replyContext', 'We could not check this story. Try again.');
+    }
+};
+
 exports.replyToStory = async (req, res) => {
     try {
         // Read here because it brings the push sender with it, which the other

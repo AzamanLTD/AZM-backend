@@ -23,6 +23,7 @@ router.put('/:id/schedule', protect, storyController.manageEvents);
 router.get('/:id/rsvp', protect, storyController.eventResponse);
 router.put('/:id/rsvp', protect, storyController.eventResponse);
 router.post('/:id/view',      protect, storyController.markViewed);
+router.get('/:id/reply-context', protect, storyController.replyContext);
 router.post('/:id/reply',     protect, storyController.replyToStory);
 router.get('/:id/action',     protect, storyController.getAction);
 router.get('/:id/viewers',    protect, storyController.getViewers);
