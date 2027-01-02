@@ -14,12 +14,17 @@
 // =============================================================================
 'use strict';
 
+const { publicStayVenue } = require('../validation/stayVenue');
 const { withTestingTruth } = require('../testingBusiness');
 
 /** The public part of a business's extra settings (showcase photos, no-show policy). */
-function toPublicBusinessMeta(meta) {
+function toPublicBusinessMeta(meta, category) {
     if (!meta || typeof meta !== 'object') return null;
     const publicMeta = {};
+    if (category === 'HOSPITALITY') {
+        const venue = publicStayVenue(meta.stayVenue);
+        if (venue) publicMeta.stayVenue = venue;
+    }
     if (Array.isArray(meta.showcaseUrls)) {
         publicMeta.showcaseUrls = meta.showcaseUrls.filter((url) => typeof url === 'string').slice(0, 20);
     }
@@ -71,7 +76,7 @@ function toPublicBusinessProfile(row) {
     for (const key of PUBLIC_FIELDS) {
         if (row[key] !== undefined) out[key] = row[key];
     }
-    out.businessMeta = toPublicBusinessMeta(row.businessMeta);
+    out.businessMeta = toPublicBusinessMeta(row.businessMeta, row.category);
     if (row.user && typeof row.user === 'object') {
         out.user = { username: row.user.username, profilePictureUrl: row.user.profilePictureUrl };
     }

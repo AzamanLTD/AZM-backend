@@ -189,6 +189,9 @@ exports.updateBusinessProfile = async (req, res) => {
         const actor = await resolveBusinessActor(prisma, req, { anyOf: ['settings.manage'] });
         if (!actor) return res.status(403).json({ success: false, message: 'You do not have permission to edit this business.' });
         const updates = req.body || {};
+        if (Object.hasOwn(updates, 'stayVenue') && actor.isOwner !== true) {
+            return res.status(403).json({ success: false, message: 'Only the hotel owner can update venue settings.' });
+        }
         const businessProfile = await businessService.updateBusinessProfile(prisma, {
             businessProfileId: actor.businessProfileId,
             userId: actor.ownerUserId,
@@ -200,7 +203,7 @@ exports.updateBusinessProfile = async (req, res) => {
         // its logo. Invalidate only when one of those changes so customers see
         // the merchant's current choice immediately.
         const has = (k) => Object.prototype.hasOwnProperty.call(updates, k);
-        const RENDERED_FIELDS = ['offerEscrowProtection', 'brandAccentColor', 'brandNeutralColor', 'logoUrl', 'businessName'];
+        const RENDERED_FIELDS = ['stayVenue', 'offerEscrowProtection', 'brandAccentColor', 'brandNeutralColor', 'logoUrl', 'businessName'];
         if (RENDERED_FIELDS.some(has)) {
             await storefrontRenderService.invalidateCache(businessProfile.id);
         }

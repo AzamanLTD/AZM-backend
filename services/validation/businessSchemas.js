@@ -87,7 +87,9 @@ const businessRegisterSchema = z.object({
 // Partial update. category is a FREE STRING here (see header note): the service
 // silently drops unknown categories, so we must not 400 on them. businessName,
 // when present, keeps the 2–100 rule the service throws on.
+const { stayVenue } = require('./stayVenue');
 const businessUpdateSchema = z.object({
+  stayVenue: stayVenue.optional(),
   businessName: businessName.optional(),
   category: freeString,
   offeredCategories,
