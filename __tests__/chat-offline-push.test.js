@@ -137,6 +137,27 @@ describe('temporary previews in a foreground app', () => {
     };
     const group = { id: 'in-group', groupId: 'g1', senderId: ME, sender: direct.sender, content: '@kofi hello' };
 
+    test('a missed pause cannot suppress friend and group alerts once the foreground lease expires', async () => {
+        const device = phone(FRIEND, 'app');
+        const w = world({ presence: async () => [device] });
+        jest.useFakeTimers({ now: 100_000 });
+        try {
+            device.app_screen_lease(true);
+            await pushDirectMessage({ ...w, message: direct });
+            expect(device.volatile.emit).toHaveBeenCalledTimes(1);
+            expect(pushed()).toEqual([]);
+            jest.setSystemTime(175_000);
+            await pushDirectMessage({ ...w, message: direct });
+            expect(pushed()).toEqual(tokens([FRIEND]));
+            sendPushNotification.mockClear();
+            await pushGroupMessage({ ...w, message: group });
+            expect(pushed()).toContain(`tok-${FRIEND}`);
+            expect(device.volatile.emit).toHaveBeenCalledTimes(1);
+        } finally {
+            jest.useRealTimers();
+        }
+    });
+
     test.each([true, false])('private previews suppress identity and text with messageText=%s', async (messageText) => {
         const message = { ...direct, metadata: { e2ee: { ct: 'opaque' } } };
         const people = { [FRIEND]: { notificationPrefs: { messageText } } };

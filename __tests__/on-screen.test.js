@@ -31,6 +31,8 @@ describe.each([
     ['the app on screen', [app({ onScreen: true })], false],
     ['an older app that never says', [app()], false],
     ['one phone on screen, one put away', [app({ onScreen: false }), app({ onScreen: true })], false],
+    ['a disconnected native socket in a stale room snapshot', [{ ...app({ onScreen: true }), connected: false }], true],
+    ['a suspended phone past its last foreground lease', [app({ onScreen: true, screenLeaseUntil: 1 })], true],
 ])('%s', (_what, sockets, rings) => {
     test(rings ? 'the phone rings' : 'the app shows it itself', async () => {
         await new NotificationService(db, lines(...sockets)).announce({
@@ -59,4 +61,33 @@ test('the app tells whether it is on screen, with a yes or a no and nothing else
     expect(socket.data.onScreen).toBe(false);
     heard.app_on_screen(true);
     expect(socket.data.onScreen).toBe(true);
+});
+
+test('only a fresh native foreground heartbeat can renew the lease and a pause wins immediately', async () => {
+    const heard = {};
+    const socket = { ...app(), on: (event, fn) => { heard[event] = fn; } };
+    const io = lines(socket);
+    followScreen(socket);
+    jest.useFakeTimers({ now: 100_000 });
+    try {
+        heard.app_on_screen(true);
+        heard.app_screen_lease(true);
+        jest.setSystemTime(150_000);
+        heard.app_screen_lease(true);
+        jest.setSystemTime(224_999);
+        expect(await isAppOnScreen(io, PERSON)).toBe(true);
+        heard.app_screen_lease({ until: 999_999 });
+        heard.app_screen_lease('true');
+        jest.setSystemTime(225_000);
+        expect(await isAppOnScreen(io, PERSON)).toBe(false);
+        heard.app_screen_lease(true);
+        expect(await isAppOnScreen(io, PERSON)).toBe(true);
+        heard.app_on_screen(false);
+        heard.app_screen_lease(true);
+        expect(await isAppOnScreen(io, PERSON)).toBe(false);
+        heard.app_on_screen(true);
+        expect(await isAppOnScreen(io, PERSON)).toBe(true);
+    } finally {
+        jest.useRealTimers();
+    }
 });
